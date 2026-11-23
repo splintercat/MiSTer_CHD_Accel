@@ -1,0 +1,11 @@
+# Keep Docker build context fast & minimal while retaining docker/installers/
+# for BuildKit --mount=type=bind during image creation.
+.git
+dist
+sw/build
+sim/obj_dir
+sim/*.vcd
+sim/*.fst
+fpga/db
+fpga/incremental_db
+fpga/output_files

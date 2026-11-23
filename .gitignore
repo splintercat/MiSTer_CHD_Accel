@@ -1,0 +1,26 @@
+# Intel Quartus installers (never commit multi-GB proprietary binaries)
+docker/installers/*.run
+docker/installers/*.qdz
+docker/installers/*.tar*
+docker/installers/*.part
+
+# Quartus build outputs
+fpga/db/
+fpga/incremental_db/
+fpga/output_files/
+fpga/greybox_tmp/
+fpga/*.rpt
+fpga/*.summary
+fpga/*.smsg
+fpga/*.jdi
+fpga/*.pin
+fpga/*.qws
+fpga/*.sof
+fpga/*.rbf
+
+# Simulation & C/C++ build artifacts
+sim/obj_dir/
+sim/*.vcd
+sim/*.fst
+sw/build/
+dist/
