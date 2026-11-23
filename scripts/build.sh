@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# =============================================================================
+# build.sh - Docker-powered build & deploy script for mister-chd-accel
+# Host OS: Linux Mint 22.3 (or any Linux with Docker Engine + BuildKit)
+# =============================================================================
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+IMAGE_NAME="${MISTER_CHD_IMAGE:-mister-chd-accel-toolchain:quartus-17.0.2}"
+INSTALLER_DIR="${REPO_ROOT}/docker/installers"
+REQUIRED_INSTALLERS=(
+    "QuartusLiteSetup-17.0.0.595-linux.run:99ccfb15962febceba64de2dc9b28c47e5a3b8df"
+    "cyclonev-17.0.0.595.qdz:2198dedb99866f38d43ff6c029d4bd668e2bbb59"
+    "QuartusSetup-17.0.2.602-linux.run:cdc0389947ba6d3fb3206ac9840549c9fb38b093"
+)
+
+# Color helpers (disabled if not a tty)
+if [[ -t 1 ]]; then
+    C_INFO='\033[1;34m'
+    C_OK='\033[1;32m'
+    C_WARN='\033[1;33m'
+    C_ERR='\033[1;31m'
+    C_RST='\033[0m'
+else
+    C_INFO=''; C_OK=''; C_WARN=''; C_ERR=''; C_RST=''
+fi
+
+info() { printf "${C_INFO}[INFO]${C_RST} %s\n" "$*"; }
+ok()   { printf "${C_OK}[OK]${C_RST} %s\n" "$*"; }
+warn() { printf "${C_WARN}[WARN]${C_RST} %s\n" "$*" >&2; }
+err()  { printf "${C_ERR}[ERROR]${C_RST} %s\n" "$*" >&2; }
+
+usage() {
+    cat <<EOF
+Usage: ./scripts/build.sh <command> [args...]
+
+Commands:
+  verify-installers     Verify presence and SHA-1 checksums of the 3 Quartus installers in docker/installers/
+  image                 Build the self-contained Docker image (Quartus 17.0.2 + ARM GCC + Verilator)
+  check                 Verify all tools inside the Docker image (quartus_sh, arm-gcc, verilator, iverilog)
+  sim                   Run RTL simulations (Verilator / Icarus Verilog) inside Docker
+  arm                   Cross-compile the ARM Linux TUI & host engine inside Docker
+  fpga                  Compile the Cyclone V .rbf bitstream with Quartus 17.0.2 inside Docker
+  all                   Run sim, arm, fpga, and stage dist/ bundle for MiSTer
+  clean                 Clean build artifacts (fpga/output_files, sim/obj_dir, sw/build, dist)
+  shell                 Open an interactive bash shell inside the Docker container
+  run <cmd...>          Run an arbitrary command inside the Docker container
+  deploy <mister-ip>    Push dist/ bundle to MiSTer over SSH (default user: root)
+
+Environment Variables:
+  MISTER_CHD_IMAGE      Override Docker image tag (default: ${IMAGE_NAME})
+  MISTER_SSH_USER       SSH user for deploy (default: root)
+  JOBS                  Parallel build jobs inside container (default: nproc)
+EOF
+}
+
+require_docker() {
+    if ! command -v docker >/dev/null 2>&1; then
+        err "Docker is not installed. See docs/HOST_TOOLS_MINT.md for Linux Mint 22.3 installation steps."
+        exit 1
+    fi
+    if ! docker info >/dev/null 2>&1; then
+        err "Cannot connect to Docker daemon. Make sure Docker is running and your user is in the 'docker' group."
+        exit 1
+    fi
+}
+
+require_image() {
+    require_docker
+    if ! docker image inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
+        err "Docker image '${IMAGE_NAME}' not found."
+        err "Run './scripts/build.sh image' first to build it."
+        exit 1
+    fi
+}
+
+cmd_verify_installers() {
+    local check_sha1="${1:-1}"
+    local failed=0
+
+    for entry in "${REQUIRED_INSTALLERS[@]}"; do
+        local f="${entry%%:*}"
+        local expected_sha1="${entry##*:}"
+        local filepath="${INSTALLER_DIR}/${f}"
+
+        if [[ ! -f "${filepath}" ]]; then
+            err "Missing required Intel installer: ${filepath}"
+            failed=1
+            continue
+        fi
+
+        if [[ "${check_sha1}" -eq 1 ]]; then
+            info "Verifying SHA-1 for ${f}..."
+            local actual_sha1
+            actual_sha1="$(sha1sum "${filepath}" | awk '{print $1}')"
+            if [[ "${actual_sha1}" != "${expected_sha1}" ]]; then
+                err "SHA-1 mismatch for ${f}!"
+                err "  Expected: ${expected_sha1}"
+                err "  Actual:   ${actual_sha1}"
+                failed=1
+            else
+                ok "${f} (SHA-1 OK)"
+            fi
+        fi
+    done
+
+    if [[ "${failed}" -ne 0 ]]; then
+        echo
+        warn "Sign in to your Intel/Altera account and place the 3 Quartus Prime Lite 17.0.2 files into docker/installers/."
+        warn "See README.md or docker/installers/README.md for the exact download links."
+        return 1
+    fi
+
+    if [[ "${check_sha1}" -eq 1 ]]; then
+        ok "All 3 Quartus Prime Lite 17.0.2 installers are present and verified."
+    fi
+}
+
+cmd_image() {
+    require_docker
+    cmd_verify_installers 0 || exit 1
+
+    info "Building Docker image '${IMAGE_NAME}' using BuildKit..."
+    info "This typically takes 5-15 minutes depending on CPU and SSD speed."
+    DOCKER_BUILDKIT=1 docker build \
+        --progress=plain \
+        -f "${REPO_ROOT}/docker/Dockerfile" \
+        -t "${IMAGE_NAME}" \
+        "${REPO_ROOT}"
+
+    ok "Built Docker image: ${IMAGE_NAME}"
+    info "Run './scripts/build.sh check' to verify the installed toolchain."
+}
+
+docker_exec() {
+    require_image
+    local tty_flags=()
+    if [[ -t 0 && -t 1 ]]; then
+        tty_flags=(-it)
+    fi
+
+    local jobs="${JOBS:-$(nproc)}"
+
+    # Run as host UID:GID so generated .rbf, binaries, and sim artifacts
+    # are owned by your Linux Mint user (never root).
+    docker run --rm \
+        "${tty_flags[@]}" \
+        --user "$(id -u):$(id -g)" \
+        -e "JOBS=${jobs}" \
+        -v "${REPO_ROOT}:/workspace" \
+        -w /workspace \
+        "${IMAGE_NAME}" \
+        "$@"
+}
+
+cmd_check() {
+    info "Verifying toolchain inside '${IMAGE_NAME}'..."
+    docker_exec bash -c '
+        set -e
+        echo "=== Quartus Prime ==="
+        quartus_sh --version
+        echo "=== ARM Cross-Compiler ==="
+        arm-linux-gnueabihf-gcc --version | head -n 1
+        arm-linux-gnueabihf-g++ --version | head -n 1
+        echo "=== RTL Simulation ==="
+        verilator --version
+        iverilog -V | head -n 1
+        echo "=== Reference Compression ==="
+        zstd --version
+    '
+    ok "All container tools are ready."
+}
+
+cmd_deploy() {
+    local target_ip="${1:-}"
+    if [[ -z "${target_ip}" ]]; then
+        err "Usage: ./scripts/build.sh deploy <mister-ip>"
+        exit 1
+    fi
+
+    local ssh_user="${MISTER_SSH_USER:-root}"
+    local dist_dir="${REPO_ROOT}/dist"
+
+    if [[ ! -d "${dist_dir}" ]] || [[ -z "$(ls -A "${dist_dir}" 2>/dev/null)" ]]; then
+        err "dist/ is empty. Run './scripts/build.sh all' first."
+        exit 1
+    fi
+
+    info "Deploying ${dist_dir}/ to ${ssh_user}@${target_ip}:/media/fat/Scripts/ ..."
+    ssh "${ssh_user}@${target_ip}" "mkdir -p /media/fat/Scripts/.chd_accel"
+    if [[ -f "${dist_dir}/chd_converter.sh" ]]; then
+        scp "${dist_dir}/chd_converter.sh" "${ssh_user}@${target_ip}:/media/fat/Scripts/"
+    fi
+    if [[ -d "${dist_dir}/.chd_accel" ]]; then
+        rsync -avz --progress "${dist_dir}/.chd_accel/" "${ssh_user}@${target_ip}:/media/fat/Scripts/.chd_accel/"
+    fi
+    ok "Deployment complete. Launch 'chd_converter' from MiSTer's Scripts menu."
+}
+
+main() {
+    if [[ $# -lt 1 ]]; then
+        usage
+        exit 1
+    fi
+
+    local cmd="$1"
+    shift
+
+    case "${cmd}" in
+        verify-installers)
+            cmd_verify_installers 1
+            ;;
+        image)
+            cmd_image
+            ;;
+        check)
+            cmd_check
+            ;;
+        sim)
+            info "Running RTL simulations in container..."
+            docker_exec make sim
+            ;;
+        arm)
+            info "Cross-compiling ARM Linux host software in container..."
+            docker_exec make arm
+            ;;
+        fpga)
+            info "Compiling Cyclone V FPGA bitstream (.rbf) in container..."
+            docker_exec make fpga
+            ;;
+        all)
+            info "Running full build (sim + arm + fpga + package) in container..."
+            docker_exec make all
+            ;;
+        clean)
+            info "Cleaning build outputs..."
+            docker_exec make clean
+            ;;
+        shell)
+            info "Starting interactive shell in '${IMAGE_NAME}'..."
+            docker_exec /bin/bash
+            ;;
+        run)
+            if [[ $# -lt 1 ]]; then
+                err "Usage: ./scripts/build.sh run <command...>"
+                exit 1
+            fi
+            docker_exec "$@"
+            ;;
+        deploy)
+            cmd_deploy "$@"
+            ;;
+        -h|--help|help)
+            usage
+            ;;
+        *)
+            err "Unknown command: ${cmd}"
+            echo
+            usage
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"
