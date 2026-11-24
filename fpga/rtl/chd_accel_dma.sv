@@ -38,15 +38,16 @@
 //   0x0000_0022 : CMD_SHA1_FINAL -> finalizes SHA-1 -> Words 6..8=digest
 //   0x0000_0030 : CMD_VIDEO_WRITE-> arg0[15:0]=word_count (1..600 -> DMA +0x45000 to text_vram;
 //                                   0 -> return to built-in hardware splash screen)
-//   0x0000_0031 : CMD_READ_OSD   -> resp_val0 = {46'd0, trig_conv, trig_rip, osd_status[15:0]}
-//                                   (sticky rising-edge triggers for status[8] & status[12], auto-cleared on read)
+//   0x0000_0031 : CMD_READ_OSD   -> resp_val0 = {22'd0, joy_edge[11:0], joy_live[11:0],
+//                                                trig_conv, trig_rip, osd_status[15:0]}
+//                                   (sticky rising-edge triggers & pad presses auto-cleared on read)
 // =============================================================================
 `timescale 1ns/1ps
 
 module chd_accel_dma #(
     parameter [28:0] MAILBOX_WORD_BASE = 29'h0600_0000, // 0x3000_0000 >> 3
     parameter  [7:0] VER_MAJ           = 8'd1,
-    parameter  [7:0] VER_MIN           = 8'd2,
+    parameter  [7:0] VER_MIN           = 8'd3,
     parameter int    NUM_LANES         = 4,             // 1..4 parallel Zstd lanes
     parameter  [7:0] CAPS_FLAGS        = 8'h0F,         // b0=mailbox, b1=zstd, b2=sha1+crc16, b3=hdmi_text
     parameter [15:0] POLL_INTERVAL     = 16'd128        // ~1.28 us @ 100 MHz
@@ -65,8 +66,9 @@ module chd_accel_dma #(
     output logic [7:0]  ddram_be,
     output logic        ddram_we,
 
-    // MiSTer Core OSD switches & 80x30 HDMI Text VRAM write port (clk domain)
+    // MiSTer Core OSD switches, unified gamepad/PS2 state & 80x30 HDMI Text VRAM write port
     input  logic [15:0] osd_status,
+    input  logic [11:0] joy_state,
     output logic        vram_wr_en,
     output logic [9:0]  vram_wr_addr,
     output logic [63:0] vram_wr_data,
@@ -308,6 +310,7 @@ module chd_accel_dma #(
     logic [15:0] osd_sync1, osd_sync2;
     logic        osd_prev_rip, osd_prev_conv;
     logic        osd_trig_rip, osd_trig_conv;
+    logic [11:0] joy_sync1, joy_sync2, joy_prev, joy_edge;
     assign vid_bcnt = (vid_words_rem >= 10'd8) ? 4'd8 : vid_words_rem[3:0];
 
     // Helper: select byte `byte_in_burst` from `burst_buf[0..7]`
@@ -509,6 +512,10 @@ module chd_accel_dma #(
             osd_prev_conv     <= 1'b0;
             osd_trig_rip      <= 1'b0;
             osd_trig_conv     <= 1'b0;
+            joy_sync1         <= 12'd0;
+            joy_sync2         <= 12'd0;
+            joy_prev          <= 12'd0;
+            joy_edge          <= 12'd0;
         end else begin
             osd_sync1         <= osd_status;
             osd_sync2         <= osd_sync1;
@@ -516,6 +523,10 @@ module chd_accel_dma #(
             osd_prev_conv     <= osd_sync2[12];
             if (osd_sync2[8]  && !osd_prev_rip)  osd_trig_rip  <= 1'b1;
             if (osd_sync2[12] && !osd_prev_conv) osd_trig_conv <= 1'b1;
+            joy_sync1         <= joy_state;
+            joy_sync2         <= joy_sync1;
+            joy_prev          <= joy_sync2;
+            joy_edge          <= joy_edge | (joy_sync2 & ~joy_prev);
             vram_wr_en        <= 1'b0;
             // Pipeline armed -> launched (2 cycles after lane_start so old lane_done has cleared)
             z_lane_launched <= z_lane_launched | z_lane_armed;
@@ -787,9 +798,10 @@ module chd_accel_dma #(
                         end
 
                         CMD_READ_OSD: begin
-                            resp_val0     <= {46'd0, osd_trig_conv, osd_trig_rip, osd_sync2};
+                            resp_val0     <= {22'd0, joy_edge, joy_sync2, osd_trig_conv, osd_trig_rip, osd_sync2};
                             osd_trig_rip  <= 1'b0;
                             osd_trig_conv <= 1'b0;
+                            joy_edge      <= (joy_sync2 & ~joy_prev);
                             state         <= S_WR_RESP;
                         end
 

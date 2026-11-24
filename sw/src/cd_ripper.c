@@ -252,9 +252,53 @@ int cd_drive_eject(const char *dev_path) {
 	const char *path = (dev_path && dev_path[0]) ? dev_path : "/dev/sr0";
 	int fd = open(path, O_RDONLY | O_NONBLOCK);
 	if (fd < 0) return -1;
-	int r = ioctl(fd, CDROMEJECT, 0);
+
+	// 1. Explicitly unlock tray (Linux /proc/sys/dev/cdrom/lock defaults to 1)
+	(void)ioctl(fd, CDROM_LOCKDOOR, 0);
+
+	// 2. Standard Linux CD-ROM eject ioctl
+	if (ioctl(fd, CDROMEJECT, 0) == 0) {
+		close(fd);
+		return 0;
+	}
+
+	// 3. Direct SCSI SG_IO fallback for USB-SATA optical drives (e.g. HL-DT-ST GUD1N):
+	//    PREVENT/ALLOW MEDIUM REMOVAL (0x1E, allow=0) + START STOP UNIT (0x1B, LoEj=1)
+	uint8_t sense[32];
+	sg_io_hdr_t io;
+
+	uint8_t allow_cdb[6] = { 0x1E, 0x00, 0x00, 0x00, 0x00, 0x00 };
+	memset(sense, 0, sizeof(sense));
+	memset(&io, 0, sizeof(io));
+	io.interface_id    = 'S';
+	io.dxfer_direction = SG_DXFER_NONE;
+	io.cmd_len         = sizeof(allow_cdb);
+	io.mx_sb_len       = sizeof(sense);
+	io.cmdp            = allow_cdb;
+	io.sbp             = sense;
+	io.timeout         = 5000;
+	(void)ioctl(fd, SG_IO, &io);
+
+	uint8_t eject_cdb[6] = { 0x1B, 0x00, 0x00, 0x00, 0x02, 0x00 }; // LoEj=1, Start=0
+	memset(sense, 0, sizeof(sense));
+	memset(&io, 0, sizeof(io));
+	io.interface_id    = 'S';
+	io.dxfer_direction = SG_DXFER_NONE;
+	io.cmd_len         = sizeof(eject_cdb);
+	io.mx_sb_len       = sizeof(sense);
+	io.cmdp            = eject_cdb;
+	io.sbp             = sense;
+	io.timeout         = 10000;
+	int sgr = ioctl(fd, SG_IO, &io);
 	close(fd);
-	return (r == 0) ? 0 : -1;
+	if (sgr == 0 && (io.info & SG_INFO_OK_MASK) == SG_INFO_OK) {
+		return 0;
+	}
+
+	// 4. Final fallback: BusyBox /usr/bin/eject
+	char cmd[320];
+	snprintf(cmd, sizeof(cmd), "/usr/bin/eject '%s' >/dev/null 2>&1", path);
+	return (system(cmd) == 0) ? 0 : -1;
 }
 
 void cd_drive_to_cue_disc(const cd_drive_t *drv,

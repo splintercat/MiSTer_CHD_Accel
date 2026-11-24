@@ -57,13 +57,19 @@ localparam CONF_STR = {
 	"O[4],Hunk Size,8 frames (std),4 frames (fast);",
 	"-;",
 	"R[0],Reset Accelerator;",
+	"J1,A,B,Select,Start;",
+	"jn,A,B,Select,Start;",
 	"v,0;",
 	"V,v",`BUILD_DATE
 };
 
-wire        forced_scandoubler;
-wire  [1:0] buttons;
+wire         forced_scandoubler;
+wire   [1:0] buttons;
 wire [127:0] status;
+wire  [31:0] joystick_0;
+wire  [31:0] joystick_1;
+wire  [15:0] joystick_l_analog_0;
+wire  [10:0] ps2_key;
 
 hps_io #(.CONF_STR(CONF_STR)) hps_io
 (
@@ -74,8 +80,70 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 
 	.forced_scandoubler(forced_scandoubler),
 	.buttons(buttons),
-	.status(status)
+	.status(status),
+	.joystick_0(joystick_0),
+	.joystick_1(joystick_1),
+	.joystick_l_analog_0(joystick_l_analog_0),
+	.ps2_key(ps2_key)
 );
+
+// Decode PS/2 keyboard navigation keys from Main_MiSTer (works even when evdev is grabbed!)
+reg       ps2_old_stb = 1'b0;
+reg [6:0] kbd_nav     = 7'd0; // [0]=R, [1]=L, [2]=D, [3]=U, [4]=Enter/Space, [5]=Esc/BS, [6]=Q
+always @(posedge clk_sys) begin
+	if (raw_reset) begin
+		ps2_old_stb <= ps2_key[10];
+		kbd_nav     <= 7'd0;
+	end else if (ps2_old_stb != ps2_key[10]) begin
+		ps2_old_stb <= ps2_key[10];
+		if (ps2_key[8]) begin
+			// Extended keys (arrow keys + keypad Enter)
+			case (ps2_key[7:0])
+				8'h74: kbd_nav[0] <= ps2_key[9]; // Right
+				8'h6B: kbd_nav[1] <= ps2_key[9]; // Left
+				8'h72: kbd_nav[2] <= ps2_key[9]; // Down
+				8'h75: kbd_nav[3] <= ps2_key[9]; // Up
+				8'h5A: kbd_nav[4] <= ps2_key[9]; // Keypad Enter
+				default: ;
+			endcase
+		end else begin
+			case (ps2_key[7:0])
+				8'h23: kbd_nav[0] <= ps2_key[9]; // D -> Right
+				8'h1C: kbd_nav[1] <= ps2_key[9]; // A -> Left
+				8'h1B: kbd_nav[2] <= ps2_key[9]; // S -> Down
+				8'h1D: kbd_nav[3] <= ps2_key[9]; // W -> Up
+				8'h5A,
+				8'h29: kbd_nav[4] <= ps2_key[9]; // Enter / Space -> Select
+				8'h76,
+				8'h66: kbd_nav[5] <= ps2_key[9]; // Esc / Backspace -> Back
+				8'h15: kbd_nav[6] <= ps2_key[9]; // Q -> Quit
+				default: ;
+			endcase
+		end
+	end
+end
+
+// Left analog stick digital thresholds (signed -127..+127)
+wire signed [7:0] ana_x = joystick_l_analog_0[7:0];
+wire signed [7:0] ana_y = joystick_l_analog_0[15:8];
+wire ana_r = (ana_x >  8'sd64);
+wire ana_l = (ana_x < -8'sd64);
+wire ana_d = (ana_y >  8'sd64);
+wire ana_u = (ana_y < -8'sd64);
+
+// Unified 12-bit pad state forwarded into DDR3 mailbox (Main_MiSTer automatically
+// mutes joystick_0 & ps2_key while the Core OSD menu is open — zero ghost inputs!)
+wire [11:0] pad_state = {
+	joystick_0[11:8] | joystick_1[11:8],
+	joystick_0[7]    | joystick_1[7],
+	joystick_0[6]    | joystick_1[6] | kbd_nav[6],
+	joystick_0[5]    | joystick_1[5] | kbd_nav[5],
+	joystick_0[4]    | joystick_1[4] | kbd_nav[4],
+	joystick_0[3]    | joystick_1[3] | ana_u | kbd_nav[3],
+	joystick_0[2]    | joystick_1[2] | ana_d | kbd_nav[2],
+	joystick_0[1]    | joystick_1[1] | ana_l | kbd_nav[1],
+	joystick_0[0]    | joystick_1[0] | ana_r | kbd_nav[0]
+};
 
 ///////// Clocks & Reset /////////
 wire clk_sys;  // 20 MHz for hps_io + fallback video sync
@@ -110,7 +178,7 @@ assign DDRAM_CLK = clk_accel;
 chd_accel_dma #(
 	.MAILBOX_WORD_BASE(29'h0600_0000), // Physical DDR3 0x3000_0000
 	.VER_MAJ          (8'd1),
-	.VER_MIN          (8'd2),
+	.VER_MIN          (8'd3),
 	.NUM_LANES        (4),
 	.CAPS_FLAGS       (8'h0F),
 	.POLL_INTERVAL    (16'd128)
@@ -129,6 +197,7 @@ chd_accel_dma #(
 	.ddram_we        (DDRAM_WE),
 
 	.osd_status      (status[15:0]),
+	.joy_state       (pad_state),
 	.vram_wr_en      (vram_wr_en),
 	.vram_wr_addr    (vram_wr_addr),
 	.vram_wr_data    (vram_wr_data),

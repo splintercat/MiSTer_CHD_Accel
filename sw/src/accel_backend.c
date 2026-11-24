@@ -570,21 +570,31 @@ int accel_video_reset_splash(accel_backend_t *b) {
 #endif
 }
 
-int accel_read_osd(accel_backend_t *b, uint16_t *osd_out, uint8_t *trigs_out) {
-	if (osd_out)   *osd_out   = 0;
-	if (trigs_out) *trigs_out = 0;
+int accel_read_osd_pad(accel_backend_t *b,
+                       uint16_t *osd_out, uint8_t *trigs_out,
+                       uint16_t *joy_live_out, uint16_t *joy_edge_out) {
+	if (osd_out)      *osd_out      = 0;
+	if (trigs_out)    *trigs_out    = 0;
+	if (joy_live_out) *joy_live_out = 0;
+	if (joy_edge_out) *joy_edge_out = 0;
 #if defined(__arm__) || defined(__aarch64__)
 	if (!b || !b->fpga_has_video || !b->ddr_map) return -1;
 	if (b->inflight_active) return -1;
 	uint64_t resp = 0;
 	if (fpga_exec_cmd(b, CMD_READ_OSD, 0, 0, &resp) != 0) return -1;
-	if (osd_out)   *osd_out   = (uint16_t)(resp & 0xFFFFU);
-	if (trigs_out) *trigs_out = (uint8_t)((resp >> 16) & 0x03U);
+	if (osd_out)      *osd_out      = (uint16_t)(resp & 0xFFFFU);
+	if (trigs_out)    *trigs_out    = (uint8_t)((resp >> 16) & 0x03U);
+	if (joy_live_out) *joy_live_out = (uint16_t)((resp >> 18) & 0x0FFFU);
+	if (joy_edge_out) *joy_edge_out = (uint16_t)((resp >> 30) & 0x0FFFU);
 	return 0;
 #else
 	(void)b;
 	return -1;
 #endif
+}
+
+int accel_read_osd(accel_backend_t *b, uint16_t *osd_out, uint8_t *trigs_out) {
+	return accel_read_osd_pad(b, osd_out, trigs_out, NULL, NULL);
 }
 
 int accel_fpga_alive(accel_backend_t *b) {

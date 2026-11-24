@@ -215,7 +215,9 @@ static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
 		telemetry_print_report(stdout, id.resolved_title, &dt);
 		if (cfg->rip_eject) {
 			printf("  [INFO] Ejecting disc from %s...\n", cfg->rip_device);
-			cd_drive_eject(cfg->rip_device);
+			if (cd_drive_eject(cfg->rip_device) != 0) {
+				fprintf(stderr, "  [WARN] Could not eject %s (tray may be busy or manual)\n", cfg->rip_device);
+			}
 		}
 		return 0;
 	} else if (r == CONVERT_SKIPPED_EXISTS) {

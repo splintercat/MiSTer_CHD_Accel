@@ -260,15 +260,22 @@ typedef enum {
 
 typedef struct {
 	int            ev_fds[MAX_EVDEV_FDS];
+	ino_t          ev_inos[MAX_EVDEV_FDS];
 	int            num_ev;
+	int            use_fpga_pad; // 1 on FPGA v1.3+ (uses hps_io joystick/ps2_key + tty stdin)
 	struct termios orig_term;
 	int            term_raw;
 	int            stdin_is_tty;
 	int            hat_x;
 	int            hat_y;
+	int            ana_x;
+	int            ana_y;
+	uint64_t       last_ev_rescan_ms;
 	uint16_t       last_osd;
 	int            osd_valid;
 	uint64_t       osd_quiet_until_ms;
+	nav_key_t      pad_hold_dir;
+	uint64_t       pad_repeat_next_ms;
 } input_ctx_t;
 
 static void input_drain(input_ctx_t *in) {
@@ -282,8 +289,70 @@ static void input_drain(input_ctx_t *in) {
 	}
 }
 
-static void input_init(input_ctx_t *in) {
+static void input_close_evdev(input_ctx_t *in) {
+	for (int i = 0; i < in->num_ev; i++) {
+		close(in->ev_fds[i]);
+	}
+	in->num_ev = 0;
+}
+
+static void input_rescan_evdev(input_ctx_t *in, int force) {
+	if (in->use_fpga_pad) return;
+	uint64_t now = tui_now_ms();
+	if (!force && (now - in->last_ev_rescan_ms) < 1500ULL) return;
+	in->last_ev_rescan_ms = now;
+
+	// Check if current /dev/input/event* inode set differs from open fds (handles wireless reconnects!)
+	ino_t cur_inos[MAX_EVDEV_FDS];
+	int cur_cnt = 0;
+	DIR *d = opendir("/dev/input");
+	if (!d) return;
+	struct dirent *ent;
+	while ((ent = readdir(d)) != NULL && cur_cnt < MAX_EVDEV_FDS) {
+		if (strncmp(ent->d_name, "event", 5) != 0) continue;
+		char path[300];
+		snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
+		struct stat st;
+		if (stat(path, &st) == 0) {
+			cur_inos[cur_cnt++] = st.st_ino;
+		}
+	}
+	closedir(d);
+
+	int same = (!force && cur_cnt == in->num_ev);
+	if (same) {
+		for (int i = 0; i < cur_cnt; i++) {
+			int found = 0;
+			for (int j = 0; j < in->num_ev; j++) {
+				if (in->ev_inos[j] == cur_inos[i]) { found = 1; break; }
+			}
+			if (!found) { same = 0; break; }
+		}
+	}
+	if (same) return;
+
+	input_close_evdev(in);
+	d = opendir("/dev/input");
+	if (!d) return;
+	while ((ent = readdir(d)) != NULL && in->num_ev < MAX_EVDEV_FDS) {
+		if (strncmp(ent->d_name, "event", 5) != 0) continue;
+		char path[300];
+		snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
+		struct stat st;
+		if (stat(path, &st) != 0) continue;
+		int fd = open(path, O_RDONLY | O_NONBLOCK);
+		if (fd >= 0) {
+			in->ev_fds[in->num_ev]  = fd;
+			in->ev_inos[in->num_ev] = st.st_ino;
+			in->num_ev++;
+		}
+	}
+	closedir(d);
+}
+
+static void input_init(input_ctx_t *in, int use_fpga_pad) {
 	memset(in, 0, sizeof(*in));
+	in->use_fpga_pad = use_fpga_pad;
 	in->stdin_is_tty = isatty(STDIN_FILENO);
 	if (in->stdin_is_tty && tcgetattr(STDIN_FILENO, &in->orig_term) == 0) {
 		struct termios raw = in->orig_term;
@@ -295,20 +364,8 @@ static void input_init(input_ctx_t *in) {
 		}
 	}
 
-	// Open available /dev/input/event* devices non-blocking for controller/USB keyboard support
-	DIR *d = opendir("/dev/input");
-	if (d) {
-		struct dirent *ent;
-		while ((ent = readdir(d)) != NULL && in->num_ev < MAX_EVDEV_FDS) {
-			if (strncmp(ent->d_name, "event", 5) != 0) continue;
-			char path[128];
-			snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
-			int fd = open(path, O_RDONLY | O_NONBLOCK);
-			if (fd >= 0) {
-				in->ev_fds[in->num_ev++] = fd;
-			}
-		}
-		closedir(d);
+	if (!in->use_fpga_pad) {
+		input_rescan_evdev(in, 1);
 	}
 
 	// Drain any stale button/key presses left over from launching via MiSTer Scripts menu
@@ -321,10 +378,19 @@ static void input_close(input_ctx_t *in) {
 		tcsetattr(STDIN_FILENO, TCSANOW, &in->orig_term);
 		in->term_raw = 0;
 	}
-	for (int i = 0; i < in->num_ev; i++) {
-		close(in->ev_fds[i]);
-	}
-	in->num_ev = 0;
+	input_close_evdev(in);
+}
+
+static nav_key_t decode_fpga_pad_bits(uint16_t bits) {
+	if (bits & ACCEL_PAD_UP)     return NAV_UP;
+	if (bits & ACCEL_PAD_DOWN)   return NAV_DOWN;
+	if (bits & ACCEL_PAD_LEFT)   return NAV_LEFT;
+	if (bits & ACCEL_PAD_RIGHT)  return NAV_RIGHT;
+	if (bits & ACCEL_PAD_A)      return NAV_SELECT;
+	if (bits & ACCEL_PAD_START)  return NAV_SELECT;
+	if (bits & ACCEL_PAD_B)      return NAV_BACK;
+	if (bits & ACCEL_PAD_SELECT) return NAV_QUIT;
+	return NAV_NONE;
 }
 
 static nav_key_t input_poll_raw(input_ctx_t *in, int timeout_ms) {
@@ -379,14 +445,19 @@ static nav_key_t input_poll_raw(input_ctx_t *in, int timeout_ms) {
 		}
 	}
 
-	// 2. Gamepad / USB keyboard evdev input
+	// 2. Gamepad / USB keyboard evdev input (fallback when not using FPGA hps_io pad)
 	int quiet_ev = (tui_now_ms() < in->osd_quiet_until_ms);
+	int need_rescan = 0;
 	for (int i = 0; i < in->num_ev; i++) {
+		if (pfds[ev_base + i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+			need_rescan = 1;
+			continue;
+		}
 		if (!(pfds[ev_base + i].revents & POLLIN)) continue;
 		struct input_event ev;
-		while (read(in->ev_fds[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+		ssize_t n;
+		while ((n = read(in->ev_fds[i], &ev, sizeof(ev))) == (ssize_t)sizeof(ev)) {
 			if (ev.type == EV_KEY && ev.value == 1) {
-				// If the user presses the MiSTer OSD menu button, pause evdev briefly
 				if (ev.code == KEY_F12 || ev.code == BTN_MODE) {
 					in->osd_quiet_until_ms = tui_now_ms() + 1200ULL;
 					continue;
@@ -428,49 +499,94 @@ static nav_key_t input_poll_raw(input_ctx_t *in, int timeout_ms) {
 						if (prev == 0 && ev.value < 0) return NAV_LEFT;
 						if (prev == 0 && ev.value > 0) return NAV_RIGHT;
 					}
+				} else if (ev.code == ABS_Y) {
+					int dir = (ev.value < -16000) ? -1 : (ev.value > 16000) ? 1 : 0;
+					int prev = in->ana_y;
+					in->ana_y = dir;
+					if (!quiet_ev && prev == 0 && dir != 0) {
+						return (dir < 0) ? NAV_UP : NAV_DOWN;
+					}
+				} else if (ev.code == ABS_X) {
+					int dir = (ev.value < -16000) ? -1 : (ev.value > 16000) ? 1 : 0;
+					int prev = in->ana_x;
+					in->ana_x = dir;
+					if (!quiet_ev && prev == 0 && dir != 0) {
+						return (dir < 0) ? NAV_LEFT : NAV_RIGHT;
+					}
 				}
 			}
 		}
+		if (n < 0 && errno == ENODEV) need_rescan = 1;
+	}
+	if (need_rescan) {
+		input_rescan_evdev(in, 1);
 	}
 	return NAV_NONE;
 }
 
-// Unified wait loop: polls keyboard/gamepad AND live Core OSD AND core-daemon exit checks!
+// Unified wait loop: polls tty stdin + FPGA hps_io gamepad/keyboard + Core OSD + daemon exit!
 static nav_key_t tui_wait_event(input_ctx_t *in, chd_app_config_t *cfg,
                                 accel_backend_t *accel, int *need_rescan_out,
                                 int allow_osd_triggers) {
+	int poll_ms = in->use_fpga_pad ? 30 : 120;
 	for (;;) {
 		if (tui_daemon_should_exit(cfg, accel)) return NAV_DAEMON_EXIT;
 
-		nav_key_t k = input_poll_raw(in, 150);
+		nav_key_t k = input_poll_raw(in, poll_ms);
 		if (k != NAV_NONE) return k;
+
+		if (!in->use_fpga_pad) {
+			input_rescan_evdev(in, 0);
+		}
 
 		if (tui_daemon_should_exit(cfg, accel)) return NAV_DAEMON_EXIT;
 
 		if (accel && accel->fpga_has_video && accel_fpga_alive(accel)) {
-			uint16_t osd = 0;
+			uint16_t osd = 0, joy_live = 0, joy_edge = 0;
 			uint8_t trigs = 0;
-			if (accel_read_osd(accel, &osd, &trigs) == 0) {
+			if (accel_read_osd_pad(accel, &osd, &trigs, &joy_live, &joy_edge) == 0) {
+				int osd_changed = (in->osd_valid && osd != in->last_osd);
+				if (osd_changed) {
+					tui_apply_osd_bits(cfg, osd, in->last_osd, 0, need_rescan_out);
+				}
+				in->last_osd = osd;
+				in->osd_valid = 1;
+
 				if (allow_osd_triggers && (trigs & ACCEL_OSD_TRIG_RIP)) {
-					in->last_osd = osd;
-					in->osd_valid = 1;
 					in->osd_quiet_until_ms = tui_now_ms() + 900ULL;
 					return NAV_OSD_TRIG_RIP;
 				}
 				if (allow_osd_triggers && (trigs & ACCEL_OSD_TRIG_CONV)) {
-					in->last_osd = osd;
-					in->osd_valid = 1;
 					in->osd_quiet_until_ms = tui_now_ms() + 900ULL;
 					return NAV_OSD_TRIG_CONV;
 				}
-				if (in->osd_valid && osd != in->last_osd) {
-					tui_apply_osd_bits(cfg, osd, in->last_osd, 0, need_rescan_out);
-					in->last_osd = osd;
+				if (osd_changed) {
 					in->osd_quiet_until_ms = tui_now_ms() + 900ULL;
 					return NAV_OSD_CHANGED;
 				}
-				in->last_osd = osd;
-				in->osd_valid = 1;
+
+				// FPGA v1.3+ hps_io gamepad / analog stick / PS2 keyboard input
+				if (in->use_fpga_pad) {
+					uint64_t now = tui_now_ms();
+					nav_key_t pk = decode_fpga_pad_bits(joy_edge);
+					if (pk != NAV_NONE) {
+						if (pk == NAV_UP || pk == NAV_DOWN || pk == NAV_LEFT || pk == NAV_RIGHT) {
+							in->pad_hold_dir = pk;
+							in->pad_repeat_next_ms = now + 400ULL;
+						} else {
+							in->pad_hold_dir = NAV_NONE;
+						}
+						return pk;
+					}
+					// Smooth auto-repeat when holding a D-pad / analog direction
+					nav_key_t held_dir = decode_fpga_pad_bits((uint16_t)(joy_live & 0x000FU));
+					if (held_dir == NAV_NONE) {
+						in->pad_hold_dir = NAV_NONE;
+					} else if (held_dir == in->pad_hold_dir && now >= in->pad_repeat_next_ms) {
+						in->pad_repeat_next_ms = now + 140ULL;
+						return held_dir;
+					}
+				}
 			}
 		}
 	}
@@ -798,8 +914,9 @@ static int run_rip_now(input_ctx_t *in, chd_app_config_t *cfg,
 	uint32_t gap = drv.blanked_gap_sectors;
 	cd_drive_close(&drv);
 
+	int eject_rc = -2; // -2 = not requested, 0 = ok, -1 = failed
 	if (r == CONVERT_OK && cfg->rip_eject) {
-		cd_drive_eject(cfg->rip_device);
+		eject_rc = cd_drive_eject(cfg->rip_device);
 	}
 
 	tui_clear();
@@ -808,6 +925,11 @@ static int run_rip_now(input_ctx_t *in, chd_app_config_t *cfg,
 		tui_printf("\033[1;32m  SuperDock Rip Complete & Verified!\033[0m\n");
 		tui_printf("\033[1;36m====================================================================\033[0m\n");
 		tui_printf("  Saved : %.58s\n", out_chd);
+		tui_printf("  Opts  : cdzs%s | %u frames/hunk%s\n",
+		           cfg->opts.audio_codec == AUDIO_CODEC_FLAC ? "+cdfl" : " (all)",
+		           cfg->opts.frames_per_hunk,
+		           eject_rc == 0 ? " | Tray ejected" :
+		           eject_rc == -1 ? " | Eject failed!" : "");
 		if (rec > 0 || gap > 0) {
 			tui_printf("  Notes : %u retried sector(s), %u boundary gap sector(s) blanked\n", rec, gap);
 		}
@@ -915,7 +1037,7 @@ static int run_page_home(input_ctx_t *in, chd_app_config_t *cfg,
 
 		tui_clear();
 		tui_printf("\033[1;36m====================================================================\033[0m\n");
-		tui_printf("\033[1;36m  MiSTer FPGA CHD Utility v1.2 — %s\033[0m\n", fpga_banner);
+		tui_printf("\033[1;36m  MiSTer FPGA CHD Utility — %s\033[0m\n", fpga_banner);
 		tui_printf("\033[1;36m====================================================================\033[0m\n");
 		tui_printf("  Choose a mode below, or use MiSTer Core OSD (P1 Rip / P2 Convert):\n");
 		tui_printf("--------------------------------------------------------------------\n");
@@ -990,7 +1112,8 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 	int need_disc_scan = 1;
 	int sel = 0;
 	int first_scan = 1;
-	const int num_items = 9;
+	const int num_items = 10;
+	char eject_msg[96] = {0};
 
 	for (;;) {
 		if (need_disc_scan) {
@@ -1015,7 +1138,7 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 				cd_drive_close(&drv);
 				has_disc = 1;
 				if (first_scan && !cfg->core_daemon) {
-					sel = 6; // Focus "START FPGA DISC RIP" when launched directly with a disc ready!
+					sel = 7; // Focus "START FPGA DISC RIP" when launched directly with a disc ready!
 				}
 			} else {
 				has_disc = 0;
@@ -1055,7 +1178,7 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 		}
 		tui_printf("--------------------------------------------------------------------\n");
 
-		char labels[9][96];
+		char labels[10][96];
 		snprintf(labels[0], sizeof(labels[0]), "Rip Destination : %.38s [L/R,A]", rip_dest_sum);
 		snprintf(labels[1], sizeof(labels[1]), "Audio Codec     : %s",
 		         cfg->opts.audio_codec == AUDIO_CODEC_FLAC ? "FLAC (cdfl, smaller)" : "Zstd (cdzs, pure FPGA)");
@@ -1066,16 +1189,18 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 		snprintf(labels[4], sizeof(labels[4]), "Redump Lookup   : %s",
 		         cfg->rip_offline ? "OFF (offline header only)" : "ON (online + local cache)");
 		snprintf(labels[5], sizeof(labels[5]), "Rescan Optical Drive (%.24s)", cfg->rip_device);
-		snprintf(labels[6], sizeof(labels[6]), "%s",
+		snprintf(labels[6], sizeof(labels[6]), "Eject Optical Tray Now (%.22s)%s",
+		         cfg->rip_device, eject_msg);
+		snprintf(labels[7], sizeof(labels[7]), "%s",
 		         has_disc ? ">>> START FPGA DISC RIP <<<" : ">>> SCAN & START FPGA DISC RIP <<<");
-		snprintf(labels[7], sizeof(labels[7]), "Switch to CUE / BIN / ISO Batch Converter ->");
-		snprintf(labels[8], sizeof(labels[8]), "%s",
+		snprintf(labels[8], sizeof(labels[8]), "Switch to CUE / BIN / ISO Batch Converter ->");
+		snprintf(labels[9], sizeof(labels[9]), "%s",
 		         (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) ? "Back to Home" : "Quit");
 
 		for (int i = 0; i < num_items; i++) {
 			const char *color = "";
-			if (i == 6) color = has_disc ? "\033[1;32m" : "\033[1;33m";
-			if (i == 7) color = "\033[1;36m";
+			if (i == 7) color = has_disc ? "\033[1;32m" : "\033[1;33m";
+			if (i == 8) color = "\033[1;36m";
 			if (i == sel) tui_printf("  \033[7m > %-62.62s \033[0m\n", labels[i]);
 			else          tui_printf("   %s  %-62.62s\033[0m\n", color, labels[i]);
 		}
@@ -1127,14 +1252,24 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 				cfg->rip_offline = !cfg->rip_offline;
 				need_disc_scan = 1;
 			} else if (sel == 5 && k == NAV_SELECT) {
+				eject_msg[0] = '\0';
 				need_disc_scan = 1;
 			} else if (sel == 6 && k == NAV_SELECT) {
+				if (cd_drive_eject(cfg->rip_device) == 0) {
+					snprintf(eject_msg, sizeof(eject_msg), " [Ejected]");
+					has_disc = 0;
+					snprintf(scan_err, sizeof(scan_err), "Tray ejected — insert next disc & Rescan");
+				} else {
+					snprintf(eject_msg, sizeof(eject_msg), " [Failed]");
+				}
+			} else if (sel == 7 && k == NAV_SELECT) {
+				eject_msg[0] = '\0';
 				if (run_rip_now(in, cfg, accel, fpga_banner) != 0) return 1;
 				need_disc_scan = 1;
-			} else if (sel == 7 && k == NAV_SELECT) {
+			} else if (sel == 8 && k == NAV_SELECT) {
 				*page_io = TUI_PAGE_CONVERT;
 				return 0;
-			} else if (sel == 8 && k == NAV_SELECT) {
+			} else if (sel == 9 && k == NAV_SELECT) {
 				if (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) {
 					*page_io = TUI_PAGE_HOME;
 					return 0;
@@ -1283,14 +1418,17 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 	s_tui_accel  = accel;
 	s_stdout_tty = isatty(STDOUT_FILENO);
 
-	input_ctx_t in;
-	input_init(&in);
+	int use_fpga_pad = (accel && accel->fpga_has_video &&
+	                    (accel->fpga_ver_maj > 1 || (accel->fpga_ver_maj == 1 && accel->fpga_ver_min >= 3)));
 
-	// Read initial MiSTer Core OSD switches and clear any stale trigger pulses
+	input_ctx_t in;
+	input_init(&in, use_fpga_pad);
+
+	// Read initial MiSTer Core OSD switches and clear any stale trigger/pad edges
 	if (accel && accel->fpga_has_video && accel_fpga_alive(accel)) {
-		uint16_t osd = 0;
+		uint16_t osd = 0, jlive = 0, jedge = 0;
 		uint8_t trigs = 0;
-		if (accel_read_osd(accel, &osd, &trigs) == 0) {
+		if (accel_read_osd_pad(accel, &osd, &trigs, &jlive, &jedge) == 0) {
 			tui_apply_osd_bits(cfg, osd, 0, 1, NULL);
 			in.last_osd  = osd;
 			in.osd_valid = 1;

@@ -32,6 +32,7 @@ STARTUP_FILE="/media/fat/linux/user-startup.sh"
 CORENAME_FILE="/tmp/CORENAME"
 BUSY_FLAG="/var/run/chd_accel.busy"
 WATCHER_PID_FILE="/var/run/chd_watcher.pid"
+WATCHER_LOCK_FILE="/var/run/chd_watcher.lock"
 DAEMON_PID_FILE="/var/run/chd_daemon.pid"
 
 BEGIN_MARK="# BEGIN mister-chd-accel watcher"
@@ -68,21 +69,23 @@ stop_watcher() {
         wp="$(cat "${WATCHER_PID_FILE}")"
         kill -TERM "${wp}" 2>/dev/null || true
     fi
+    # Also clean up any stray watcher instances (e.g. from older versions)
+    for p in $(ps w | awk '/chd_watcher\.sh --daemon/ && !/awk/ {print $1}'); do
+        [[ "${p}" != "$$" ]] && kill -TERM "${p}" 2>/dev/null || true
+    done
     if pid_alive "${DAEMON_PID_FILE}"; then
         local dp
         dp="$(cat "${DAEMON_PID_FILE}")"
         kill -TERM "${dp}" 2>/dev/null || true
     fi
-    rm -f "${WATCHER_PID_FILE}" "${DAEMON_PID_FILE}" 2>/dev/null || true
+    rm -f "${WATCHER_PID_FILE}" "${DAEMON_PID_FILE}" "${WATCHER_LOCK_FILE}" 2>/dev/null || true
 }
 
 run_daemon() {
-    if pid_alive "${WATCHER_PID_FILE}"; then
-        local existing
-        existing="$(cat "${WATCHER_PID_FILE}")"
-        if [[ "${existing}" != "$$" ]]; then
-            exit 0
-        fi
+    # Atomic single-instance lock so parallel --start calls can never spawn duplicates
+    exec 9>"${WATCHER_LOCK_FILE}"
+    if ! flock -n 9 2>/dev/null; then
+        exit 0
     fi
 
     printf '%s\n' "$$" > "${WATCHER_PID_FILE}"
