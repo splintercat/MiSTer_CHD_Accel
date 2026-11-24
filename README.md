@@ -4,6 +4,23 @@ A utility for the **MiSTer FPGA** ecosystem — specifically targeting the **Ret
 
 > **Disclosure — AI-Assisted Development:** The SystemVerilog RTL, ARM Linux host engine, scripts, and documentation in this project were developed with substantial AI assistance and iteratively tested, verified, and refined on real **SuperStationᵒⁿᵉ + SuperDock** hardware. Every hardware engine is checked against reference testbenches (`libzstd`, `dr_flac`, NIST SHA-1 / CCITT CRC-16), and every generated `.chd` is verified end-to-end via full `libchdr` read-back decompression + SHA-1 checking before committing (or deleting any source files when `--delete` is enabled).
 
+## Installing From a Prebuilt Release Zip
+
+If you downloaded a prebuilt `mister-chd-accel-v*.zip` release archive (no Docker or Quartus required):
+
+1. **Extract the zip directly onto the root of your MiSTer SD card (`/media/fat/`).** This places:
+   - `Scripts/chd_converter.sh`, `Scripts/chd_ripper.sh`, and `Scripts/.chd_accel/*`
+   - `_Utility/chd_accel.rbf`
+2. **Launch immediately** from **`Scripts -> chd_converter`**, **`Scripts -> chd_ripper`**, or over SSH.
+3. *(Optional)* If you also want launching **`_Utility -> chd_accel`** directly from the Core Menu to auto-attach the interactive Neutral Home HDMI UI & Core OSD triggers, run once over SSH:
+   ```bash
+   /media/fat/Scripts/.chd_accel/chd_watcher.sh --install
+   ```  
+
+   :warning: `--install` will modify your user_startup.sh.  It should append only not overwriting any modifications, and can be cleanly uninstalled.  It installs a watcher to help manage the core when the core is launced directly.
+
+
+
 ## Design Summary
 
 | Aspect | Choice |
@@ -84,19 +101,6 @@ mister-chd-accel/
 7. **Deploy to SuperStationᵒⁿᵉ over SSH**:
    ```bash
    ./scripts/build.sh deploy mister
-   ```
-
-## Installing From a Prebuilt Release Zip
-
-If you downloaded a prebuilt `mister-chd-accel-v*.zip` release archive (no Docker or Quartus required):
-
-1. **Extract the zip directly onto the root of your MiSTer SD card (`/media/fat/`).** This places:
-   - `Scripts/chd_converter.sh`, `Scripts/chd_ripper.sh`, and `Scripts/.chd_accel/*`
-   - `_Utility/chd_accel.rbf`
-2. **Launch immediately** from **`Scripts -> chd_converter`**, **`Scripts -> chd_ripper`**, or over SSH.
-3. *(Optional)* If you also want launching **`_Utility -> chd_accel`** directly from the Core Menu to auto-attach the interactive Neutral Home HDMI UI & Core OSD triggers, run once over SSH:
-   ```bash
-   /media/fat/Scripts/.chd_accel/chd_watcher.sh --install
    ```
 
 ## Usage on MiSTer / SuperStationᵒⁿᵉ
