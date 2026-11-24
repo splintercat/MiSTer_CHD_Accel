@@ -36,7 +36,11 @@ static void usage(const char *prog) {
 		"\n"
 		"SuperDock Rip Options:\n"
 		"  --device <dev>         Optical drive device (default: /dev/sr0)\n"
-		"  --dest <dir>           Override destination base folder (default: auto /media/usb0/games/<Sys>)\n"
+		"  --drive <drv>          Rip to specific drive root + auto <System> folder\n"
+		"                         (e.g. usb0..usb5, fat/sd, cifs, network, or /media/usb0)\n"
+		"  --dest <dir>           Rip to an explicit base folder (skips auto <System> folder)\n"
+		"                         (default without --drive/--dest: MiSTer priority order:\n"
+		"                          /media/usb0..5 -> /media/network -> /media/fat/cifs -> /media/fat)\n"
 		"  --name <title>         Override game title (skips online Redump lookup)\n"
 		"  --offline              Skip online Redump lookup (use local cache / disc header only)\n"
 		"  --eject                Eject disc tray after verified rip completes\n"
@@ -129,22 +133,14 @@ static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
 		disc_resolve_title(&id, cfg->lookup_script, !cfg->rip_offline);
 	}
 
-	// Build destination game subfolder:
-	//   auto: /media/usb0/games/<System>/<GameFolder>/<DiscTitle>.chd
-	//   --dest <dir>: <dir>/<GameFolder>/<DiscTitle>.chd
+	// Build destination game subfolder using selected mode:
+	//   - RIP_DEST_MISTER_AUTO: MiSTer priority (/media/usb0..5 -> network -> fat/cifs -> fat)
+	//   - RIP_DEST_DRIVE:       Selected drive root + auto-detected <System>
+	//   - RIP_DEST_EXPLICIT:    Exact user folder (no <System> appended)
 	char out_dir[CUE_PATH_MAX];
-	if (cfg->rip_dest[0]) {
-		snprintf(out_dir, sizeof(out_dir), "%s/%s", cfg->rip_dest, id.folder_name);
-	} else {
-		struct stat st;
-		const char *groot = "/media/fat/games";
-		if (stat("/media/usb0/games", &st) == 0 && S_ISDIR(st.st_mode)) {
-			groot = "/media/usb0/games";
-		} else if (stat("/media/fat/games", &st) != 0) {
-			groot = ".";
-		}
-		snprintf(out_dir, sizeof(out_dir), "%s/%s/%s", groot, id.mister_folder, id.folder_name);
-	}
+	char mode_desc[192];
+	disc_resolve_rip_dir(&id, cfg->rip_dest_mode, cfg->rip_drive_root, cfg->rip_dest,
+	                     out_dir, sizeof(out_dir), mode_desc, sizeof(mode_desc));
 
 	cue_disc_t disc;
 	cd_drive_to_cue_disc(&drv, out_dir, id.resolved_title, &disc);
@@ -155,6 +151,7 @@ static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
 		printf("  Volume ID   : %s\n", id.volume_id);
 	}
 	printf("  Game Title  : %s  [%s]\n", id.resolved_title, id.lookup_source);
+	printf("  Dest Mode   : %s\n", mode_desc);
 	printf("  Subfolder   : %s\n", out_dir);
 	printf("  Output CHD  : %s/%s.chd\n", out_dir, id.resolved_title);
 	printf("  Disc Layout : %d track(s) | %u frames (%.2f MiB raw)\n",
@@ -253,7 +250,11 @@ int main(int argc, char **argv) {
 			rip_info = 1;
 		} else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
 			snprintf(cfg.rip_device, sizeof(cfg.rip_device), "%s", argv[++i]);
+		} else if (strcmp(argv[i], "--drive") == 0 && i + 1 < argc) {
+			cfg.rip_dest_mode = RIP_DEST_DRIVE;
+			disc_normalize_drive_arg(argv[++i], cfg.rip_drive_root, sizeof(cfg.rip_drive_root));
 		} else if (strcmp(argv[i], "--dest") == 0 && i + 1 < argc) {
+			cfg.rip_dest_mode = RIP_DEST_EXPLICIT;
 			snprintf(cfg.rip_dest, sizeof(cfg.rip_dest), "%s", argv[++i]);
 		} else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
 			snprintf(name_override, sizeof(name_override), "%s", argv[++i]);

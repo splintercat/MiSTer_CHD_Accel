@@ -337,6 +337,118 @@ static void tui_progress_cb(const char *phase, uint32_t done, uint32_t total,
 	fflush(stdout);
 }
 
+// ============================================================================
+// Rip Destination Picker & Cycling Helpers (MiSTer Priority / Drive / Explicit)
+// ============================================================================
+
+static void format_rip_dest_summary(const chd_app_config_t *cfg, char *out, size_t out_sz) {
+	if (cfg->rip_dest_mode == RIP_DEST_MISTER_AUTO) {
+		snprintf(out, out_sz, "Auto (MiSTer Priority)");
+	} else if (cfg->rip_dest_mode == RIP_DEST_DRIVE) {
+		snprintf(out, out_sz, "Drive: %.26s (+Auto-Sys)", cfg->rip_drive_root);
+	} else {
+		const char *p = cfg->rip_dest[0] ? cfg->rip_dest : cfg->target_dir;
+		snprintf(out, out_sz, "Explicit: %.32s", p);
+	}
+}
+
+static void cycle_rip_dest(chd_app_config_t *cfg, int step) {
+	rip_drive_info_t drives[RIP_MAX_DRIVES];
+	int nd = disc_enumerate_mister_drives(drives, RIP_MAX_DRIVES);
+	// Options: [0] = Auto, [1..nd] = each drive, [nd+1] = Explicit
+	int total = nd + 2;
+	int cur = 0;
+	if (cfg->rip_dest_mode == RIP_DEST_DRIVE) {
+		cur = 1;
+		for (int i = 0; i < nd; i++) {
+			if (strcmp(cfg->rip_drive_root, drives[i].root_path) == 0) {
+				cur = 1 + i;
+				break;
+			}
+		}
+	} else if (cfg->rip_dest_mode == RIP_DEST_EXPLICIT) {
+		cur = nd + 1;
+	}
+
+	int nxt = (cur + step + total) % total;
+	if (nxt == 0) {
+		cfg->rip_dest_mode = RIP_DEST_MISTER_AUTO;
+	} else if (nxt <= nd) {
+		cfg->rip_dest_mode = RIP_DEST_DRIVE;
+		snprintf(cfg->rip_drive_root, sizeof(cfg->rip_drive_root), "%s", drives[nxt - 1].root_path);
+	} else {
+		cfg->rip_dest_mode = RIP_DEST_EXPLICIT;
+		if (!cfg->rip_dest[0]) {
+			snprintf(cfg->rip_dest, sizeof(cfg->rip_dest), "%s", cfg->target_dir);
+		}
+	}
+}
+
+static void choose_rip_dest(input_ctx_t *in, chd_app_config_t *cfg) {
+	rip_drive_info_t drives[RIP_MAX_DRIVES];
+	int nd = disc_enumerate_mister_drives(drives, RIP_MAX_DRIVES);
+	int total = nd + 2; // 0=Auto, 1..nd=Drives, nd+1=Explicit Browse
+
+	int sel = 0;
+	if (cfg->rip_dest_mode == RIP_DEST_DRIVE) {
+		for (int i = 0; i < nd; i++) {
+			if (strcmp(cfg->rip_drive_root, drives[i].root_path) == 0) {
+				sel = 1 + i;
+				break;
+			}
+		}
+	} else if (cfg->rip_dest_mode == RIP_DEST_EXPLICIT) {
+		sel = nd + 1;
+	}
+
+	for (;;) {
+		term_clear();
+		printf("\033[1;36m====================================================================\033[0m\n");
+		printf("\033[1;36m  Select SuperDock Rip Destination  (A/Enter=Choose, B/Esc=Back)\033[0m\n");
+		printf("\033[1;36m====================================================================\033[0m\n");
+		printf("  MiSTer priority order: usb0..5 -> network -> fat/cifs -> fat\n");
+		printf("--------------------------------------------------------------------\n");
+
+		for (int i = 0; i < total; i++) {
+			char line[96];
+			if (i == 0) {
+				snprintf(line, sizeof(line), "Auto (MiSTer Priority + Auto-System Folder)");
+			} else if (i <= nd) {
+				snprintf(line, sizeof(line), "Drive + Auto-System : %.40s", drives[i - 1].label);
+			} else {
+				const char *curp = cfg->rip_dest[0] ? cfg->rip_dest : cfg->target_dir;
+				snprintf(line, sizeof(line), "Explicit Folder...  : %.40s", curp);
+			}
+			if (i == sel) printf("  \033[7m > %-62s \033[0m\n", line);
+			else          printf("     %-62s\n", line);
+		}
+		printf("--------------------------------------------------------------------\n");
+		fflush(stdout);
+
+		nav_key_t k = input_poll(in, 250);
+		if (k == NAV_UP)        sel = (sel + total - 1) % total;
+		else if (k == NAV_DOWN) sel = (sel + 1) % total;
+		else if (k == NAV_BACK || k == NAV_QUIT) break;
+		else if (k == NAV_SELECT) {
+			if (sel == 0) {
+				cfg->rip_dest_mode = RIP_DEST_MISTER_AUTO;
+				break;
+			} else if (sel <= nd) {
+				cfg->rip_dest_mode = RIP_DEST_DRIVE;
+				snprintf(cfg->rip_drive_root, sizeof(cfg->rip_drive_root), "%s", drives[sel - 1].root_path);
+				break;
+			} else {
+				if (!cfg->rip_dest[0]) {
+					snprintf(cfg->rip_dest, sizeof(cfg->rip_dest), "%s", cfg->target_dir);
+				}
+				browse_folder(in, cfg->rip_dest, sizeof(cfg->rip_dest));
+				cfg->rip_dest_mode = RIP_DEST_EXPLICIT;
+				break;
+			}
+		}
+	}
+}
+
 static void tui_rip_superdock(input_ctx_t *in, chd_app_config_t *cfg,
                               accel_backend_t *accel, const char *fpga_banner) {
 	term_clear();
@@ -363,25 +475,17 @@ static void tui_rip_superdock(input_ctx_t *in, chd_app_config_t *cfg,
 	disc_resolve_title(&id, cfg->lookup_script, !cfg->rip_offline);
 
 	char out_dir[CUE_PATH_MAX];
-	if (cfg->rip_dest[0]) {
-		snprintf(out_dir, sizeof(out_dir), "%s/%s", cfg->rip_dest, id.folder_name);
-	} else {
-		struct stat st;
-		const char *groot = "/media/fat/games";
-		if (stat("/media/usb0/games", &st) == 0 && S_ISDIR(st.st_mode)) {
-			groot = "/media/usb0/games";
-		} else if (stat("/media/fat/games", &st) != 0) {
-			groot = ".";
-		}
-		snprintf(out_dir, sizeof(out_dir), "%s/%s/%s", groot, id.mister_folder, id.folder_name);
-	}
-
+	char mode_desc[192];
 	cue_disc_t disc;
-	cd_drive_to_cue_disc(&drv, out_dir, id.resolved_title, &disc);
 
-	// Confirmation screen
+	// Confirmation screen (default selected on START FPGA RIP; Row 0 lets user change drive/path!)
 	int confirmed = 0;
+	int csel = 1;
 	for (;;) {
+		disc_resolve_rip_dir(&id, cfg->rip_dest_mode, cfg->rip_drive_root, cfg->rip_dest,
+		                     out_dir, sizeof(out_dir), mode_desc, sizeof(mode_desc));
+		cd_drive_to_cue_disc(&drv, out_dir, id.resolved_title, &disc);
+
 		term_clear();
 		printf("\033[1;36m====================================================================\033[0m\n");
 		printf("\033[1;36m  SuperDock Disc Identified — Ready to Rip\033[0m\n");
@@ -393,15 +497,34 @@ static void tui_rip_superdock(input_ctx_t *in, chd_app_config_t *cfg,
 		printf("  Tracks      : %d | Frames: %u (%.2f MiB raw)\n",
 		       disc.num_tracks, disc.total_frames,
 		       (double)((uint64_t)disc.total_frames * 2448ULL) / (1024.0 * 1024.0));
-		printf("  Destination : %s/%s.chd\n", out_dir, id.resolved_title);
+		printf("  Dest Mode   : %s\n", mode_desc);
+		printf("  Output CHD  : %s/%s.chd\n", out_dir, id.resolved_title);
 		printf("--------------------------------------------------------------------\n");
-		printf("  \033[1;32mA / Enter = START FPGA RIP\033[0m     B / Esc / Q = Cancel\n");
+
+		char dest_sum[64];
+		format_rip_dest_summary(cfg, dest_sum, sizeof(dest_sum));
+		char clabels[3][96];
+		snprintf(clabels[0], sizeof(clabels[0]), "Rip Destination : %s  [L/R or A=Pick]", dest_sum);
+		snprintf(clabels[1], sizeof(clabels[1]), ">>> START FPGA RIP <<<");
+		snprintf(clabels[2], sizeof(clabels[2]), "Cancel");
+
+		for (int i = 0; i < 3; i++) {
+			const char *color = (i == 1) ? "\033[1;32m" : "";
+			if (i == csel) printf("  \033[7m > %-62s \033[0m\n", clabels[i]);
+			else           printf("   %s  %-62s\033[0m\n", color, clabels[i]);
+		}
 		printf("====================================================================\n");
 		fflush(stdout);
 
 		nav_key_t k = input_poll(in, 250);
-		if (k == NAV_SELECT) { confirmed = 1; break; }
-		if (k == NAV_BACK || k == NAV_QUIT) break;
+		if (k == NAV_UP)        csel = (csel + 2) % 3;
+		else if (k == NAV_DOWN) csel = (csel + 1) % 3;
+		else if (k == NAV_BACK || k == NAV_QUIT) break;
+		else if (csel == 0 && k == NAV_LEFT)  cycle_rip_dest(cfg, -1);
+		else if (csel == 0 && k == NAV_RIGHT) cycle_rip_dest(cfg, +1);
+		else if (csel == 0 && k == NAV_SELECT) choose_rip_dest(in, cfg);
+		else if (csel == 1 && k == NAV_SELECT) { confirmed = 1; break; }
+		else if (csel == 2 && k == NAV_SELECT) break;
 	}
 
 	if (!confirmed) {
@@ -469,7 +592,7 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 	}
 
 	int sel = 0;
-	const int num_items = 9;
+	const int num_items = 10;
 	cue_list_t scan;
 	memset(&scan, 0, sizeof(scan));
 	int need_rescan = 1;
@@ -490,7 +613,10 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 		printf("  Controls: D-Pad / Arrows = Move   A / Enter = Toggle / Select   Q = Quit\n");
 		printf("--------------------------------------------------------------------\n");
 
-		char labels[9][96];
+		char rip_dest_sum[64];
+		format_rip_dest_summary(cfg, rip_dest_sum, sizeof(rip_dest_sum));
+
+		char labels[10][96];
 		snprintf(labels[0], sizeof(labels[0]), "Target Folder       : %.44s", cfg->target_dir);
 		snprintf(labels[1], sizeof(labels[1]), "Recursive Subfolders: %s", cfg->recursive ? "ON" : "OFF");
 		snprintf(labels[2], sizeof(labels[2]), "Audio Track Codec   : %s",
@@ -501,16 +627,17 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 		snprintf(labels[4], sizeof(labels[4]), "Zstd Level (SW)     : %d", cfg->opts.zstd_level);
 		snprintf(labels[5], sizeof(labels[5]), "Delete Originals    : %s",
 		         cfg->opts.delete_originals ? "ON (ONLY after full libchdr verify!)" : "OFF (keep .bin/.cue/.iso)");
-		snprintf(labels[6], sizeof(labels[6]), ">>> START CONVERSION (%zu .cue/.iso disc%s found) <<<",
+		snprintf(labels[6], sizeof(labels[6]), "Rip Destination     : %.44s", rip_dest_sum);
+		snprintf(labels[7], sizeof(labels[7]), ">>> START CONVERSION (%zu .cue/.iso disc%s found) <<<",
 		         scan.count, scan.count == 1 ? "" : "s");
-		snprintf(labels[7], sizeof(labels[7]), ">>> RIP DISC FROM SUPERDOCK (%s) <<<", cfg->rip_device);
-		snprintf(labels[8], sizeof(labels[8]), "Quit");
+		snprintf(labels[8], sizeof(labels[8]), ">>> RIP DISC FROM SUPERDOCK (%s) <<<", cfg->rip_device);
+		snprintf(labels[9], sizeof(labels[9]), "Quit");
 
 		for (int i = 0; i < num_items; i++) {
 			const char *color = "";
 			if (i == 5 && cfg->opts.delete_originals) color = "\033[1;31m";
-			if (i == 6 && scan.count > 0)             color = "\033[1;32m";
-			if (i == 7)                               color = "\033[1;36m";
+			if (i == 7 && scan.count > 0)             color = "\033[1;32m";
+			if (i == 8)                               color = "\033[1;36m";
 			if (i == sel) printf("  \033[7m > %-62s \033[0m\n", labels[i]);
 			else          printf("   %s  %-62s\033[0m\n", color, labels[i]);
 		}
@@ -539,12 +666,16 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 				accel->zstd_level = cfg->opts.zstd_level;
 			} else if (sel == 5) {
 				cfg->opts.delete_originals = !cfg->opts.delete_originals;
-			} else if (sel == 7 && k == NAV_SELECT) {
+			} else if (sel == 6) {
+				if (k == NAV_LEFT)       cycle_rip_dest(cfg, -1);
+				else if (k == NAV_RIGHT) cycle_rip_dest(cfg, +1);
+				else                     choose_rip_dest(&in, cfg);
+			} else if (sel == 8 && k == NAV_SELECT) {
 				tui_rip_superdock(&in, cfg, accel, fpga_banner);
 				need_rescan = 1;
-			} else if (sel == 8 && k == NAV_SELECT) {
+			} else if (sel == 9 && k == NAV_SELECT) {
 				break;
-			} else if (sel == 6 && k == NAV_SELECT && scan.count > 0) {
+			} else if (sel == 7 && k == NAV_SELECT && scan.count > 0) {
 				// Execute batch conversion!
 				chd_telemetry_t batch_t;
 				telemetry_reset(&batch_t);

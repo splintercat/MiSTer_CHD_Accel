@@ -93,8 +93,14 @@ mister-chd-accel/
 # Identify an inserted SuperDock optical disc (console, serial, Redump title, destination folder)
 /media/fat/Scripts/chd_converter.sh --rip-info
 
-# Rip a physical disc from the SuperDock directly to a verified .chd in its game subfolder & eject
+# Rip a physical disc using MiSTer drive priority (usb0..5 -> network -> fat/cifs -> fat) & eject
 /media/fat/Scripts/chd_converter.sh --rip --eject
+
+# Rip to a specific drive (still auto-detects console folder, e.g. /media/fat/games/PSX/...)
+/media/fat/Scripts/chd_converter.sh --rip --drive fat
+
+# Rip to an explicit destination folder (skips auto <System> folder)
+/media/fat/Scripts/chd_converter.sh --rip --dest /media/usb0/my_rips
 ```
 
 ## Documentation Index

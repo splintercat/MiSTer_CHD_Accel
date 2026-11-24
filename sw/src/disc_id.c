@@ -8,6 +8,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -433,4 +434,191 @@ void disc_resolve_title(disc_identity_t *id, const char *lookup_script_path, int
 	}
 
 	disc_sanitize_names(id);
+}
+
+// ============================================================================
+// MiSTer Drive Priority & Rip Destination Resolution
+// ============================================================================
+
+static const char *const k_mister_roots[] = {
+	"/media/usb0",
+	"/media/usb1",
+	"/media/usb2",
+	"/media/usb3",
+	"/media/usb4",
+	"/media/usb5",
+	"/media/network",
+	"/media/fat/cifs",
+	"/media/fat"
+};
+static const int k_num_mister_roots = (int)(sizeof(k_mister_roots) / sizeof(k_mister_roots[0]));
+
+static int is_dir(const char *path) {
+	struct stat st;
+	return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+// Check whether `path` is a distinct mount point from its parent (or has a games/ subdir).
+// Prevents treating an empty unmounted /media/usb1 stub directory on rootfs as an active USB drive.
+static int is_active_mister_root(const char *root) {
+	struct stat st, pst;
+	if (stat(root, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
+
+	// If <root>/games exists, definitely active!
+	char gpath[256];
+	snprintf(gpath, sizeof(gpath), "%s/games", root);
+	if (is_dir(gpath)) return 1;
+
+	// Otherwise check if it's a mounted filesystem (different st_dev from parent dir)
+	char parent[256];
+	snprintf(parent, sizeof(parent), "%s", root);
+	char *sl = strrchr(parent, '/');
+	if (sl && sl != parent) {
+		*sl = '\0';
+	} else {
+		snprintf(parent, sizeof(parent), "/");
+	}
+	if (stat(parent, &pst) == 0 && st.st_dev != pst.st_dev) {
+		return 1;
+	}
+	return 0;
+}
+
+static uint64_t get_free_bytes(const char *path) {
+	struct statvfs sv;
+	if (statvfs(path, &sv) != 0) return 0;
+	return (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+}
+
+int disc_enumerate_mister_drives(rip_drive_info_t *out, int max_out) {
+	int count = 0;
+	for (int i = 0; i < k_num_mister_roots && count < max_out; i++) {
+		const char *root = k_mister_roots[i];
+		if (!is_active_mister_root(root)) continue;
+		uint64_t fb = get_free_bytes(root);
+		double gib = (double)fb / (1024.0 * 1024.0 * 1024.0);
+		snprintf(out[count].root_path, sizeof(out[count].root_path), "%s", root);
+		out[count].free_bytes = fb;
+		if (gib >= 1.0) {
+			snprintf(out[count].label, sizeof(out[count].label), "%s (%.1f GiB free)", root, gib);
+		} else {
+			double mib = (double)fb / (1024.0 * 1024.0);
+			snprintf(out[count].label, sizeof(out[count].label), "%s (%.0f MiB free)", root, mib);
+		}
+		count++;
+	}
+	return count;
+}
+
+void disc_normalize_drive_arg(const char *arg, char *out, size_t out_sz) {
+	if (!arg || !arg[0]) {
+		out[0] = '\0';
+		return;
+	}
+	if (strcasecmp(arg, "fat") == 0 || strcasecmp(arg, "sd") == 0 || strcasecmp(arg, "sdcard") == 0) {
+		snprintf(out, out_sz, "/media/fat");
+	} else if (strcasecmp(arg, "cifs") == 0) {
+		snprintf(out, out_sz, "/media/fat/cifs");
+	} else if (strcasecmp(arg, "network") == 0 || strcasecmp(arg, "net") == 0) {
+		snprintf(out, out_sz, "/media/network");
+	} else if (strncasecmp(arg, "usb", 3) == 0 && arg[3] >= '0' && arg[3] <= '5' && arg[4] == '\0') {
+		snprintf(out, out_sz, "/media/usb%c", arg[3]);
+	} else {
+		snprintf(out, out_sz, "%s", arg);
+		size_t l = strlen(out);
+		while (l > 1 && out[l - 1] == '/') out[--l] = '\0';
+	}
+}
+
+// Given a specific drive root (e.g. "/media/usb0" or "/media/fat"), pick the system directory:
+//   1) <root>/<System> if it already exists
+//   2) <root>/games/<System> otherwise
+static void resolve_under_drive_root(const char *root, const char *sys_folder,
+                                     char *sys_dir_out, size_t sys_dir_sz) {
+	char direct[CUE_PATH_MAX];
+	snprintf(direct, sizeof(direct), "%s/%s", root, sys_folder);
+	if (is_dir(direct)) {
+		snprintf(sys_dir_out, sys_dir_sz, "%s", direct);
+		return;
+	}
+	snprintf(sys_dir_out, sys_dir_sz, "%s/games/%s", root, sys_folder);
+}
+
+void disc_resolve_rip_dir(const disc_identity_t *id,
+                          rip_dest_mode_t mode,
+                          const char *drive_root,
+                          const char *explicit_dir,
+                          char *out_dir, size_t out_dir_sz,
+                          char *mode_desc, size_t mode_desc_sz) {
+	// 1. Explicit exact folder mode (never appends <System>)
+	if (mode == RIP_DEST_EXPLICIT && explicit_dir && explicit_dir[0]) {
+		char clean_base[CUE_PATH_MAX];
+		snprintf(clean_base, sizeof(clean_base), "%s", explicit_dir);
+		size_t l = strlen(clean_base);
+		while (l > 1 && clean_base[l - 1] == '/') clean_base[--l] = '\0';
+		snprintf(out_dir, out_dir_sz, "%s/%s", clean_base, id->folder_name);
+		if (mode_desc && mode_desc_sz > 0) {
+			snprintf(mode_desc, mode_desc_sz, "Explicit Path (%s)", clean_base);
+		}
+		return;
+	}
+
+	// 2. Specific drive root + auto-detected console <System>
+	if (mode == RIP_DEST_DRIVE && drive_root && drive_root[0]) {
+		char norm_root[CUE_PATH_MAX];
+		disc_normalize_drive_arg(drive_root, norm_root, sizeof(norm_root));
+		char sys_dir[CUE_PATH_MAX];
+		resolve_under_drive_root(norm_root, id->mister_folder, sys_dir, sizeof(sys_dir));
+		snprintf(out_dir, out_dir_sz, "%s/%s", sys_dir, id->folder_name);
+		if (mode_desc && mode_desc_sz > 0) {
+			snprintf(mode_desc, mode_desc_sz, "Drive (%s) + Auto-System (%s)",
+			         norm_root, id->mister_folder);
+		}
+		return;
+	}
+
+	// 3. Official MiSTer Main_MiSTer Priority Order:
+	//    /media/usb0..5 -> /media/network -> /media/fat/cifs -> /media/fat
+	//    Pass A: first root where <root>/<System> or <root>/games/<System> already exists
+	for (int i = 0; i < k_num_mister_roots; i++) {
+		const char *root = k_mister_roots[i];
+		if (!is_active_mister_root(root)) continue;
+		char cand[CUE_PATH_MAX];
+		snprintf(cand, sizeof(cand), "%s/%s", root, id->mister_folder);
+		if (is_dir(cand)) {
+			snprintf(out_dir, out_dir_sz, "%s/%s", cand, id->folder_name);
+			if (mode_desc && mode_desc_sz > 0) {
+				snprintf(mode_desc, mode_desc_sz, "MiSTer Priority (%s -> %s)", root, id->mister_folder);
+			}
+			return;
+		}
+		snprintf(cand, sizeof(cand), "%s/games/%s", root, id->mister_folder);
+		if (is_dir(cand)) {
+			snprintf(out_dir, out_dir_sz, "%s/%s", cand, id->folder_name);
+			if (mode_desc && mode_desc_sz > 0) {
+				snprintf(mode_desc, mode_desc_sz, "MiSTer Priority (%s/games -> %s)", root, id->mister_folder);
+			}
+			return;
+		}
+	}
+
+	// Pass B: first active root with a games/ directory (e.g. for new system folder like AudioCD)
+	for (int i = 0; i < k_num_mister_roots; i++) {
+		const char *root = k_mister_roots[i];
+		char gdir[CUE_PATH_MAX];
+		snprintf(gdir, sizeof(gdir), "%s/games", root);
+		if (is_dir(gdir)) {
+			snprintf(out_dir, out_dir_sz, "%s/%s/%s", gdir, id->mister_folder, id->folder_name);
+			if (mode_desc && mode_desc_sz > 0) {
+				snprintf(mode_desc, mode_desc_sz, "MiSTer Priority (%s/games -> new %s)", root, id->mister_folder);
+			}
+			return;
+		}
+	}
+
+	// Pass C: host / non-MiSTer fallback
+	snprintf(out_dir, out_dir_sz, "./%s/%s", id->mister_folder, id->folder_name);
+	if (mode_desc && mode_desc_sz > 0) {
+		snprintf(mode_desc, mode_desc_sz, "Local Fallback (./%s)", id->mister_folder);
+	}
 }
