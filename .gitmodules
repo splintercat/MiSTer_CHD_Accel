@@ -1,0 +1,9 @@
+[submodule "sw/third_party/zstd"]
+	path = sw/third_party/zstd
+	url = https://github.com/facebook/zstd.git
+[submodule "sw/third_party/libchdr"]
+	path = sw/third_party/libchdr
+	url = https://github.com/rtissera/libchdr.git
+[submodule "sw/third_party/flac"]
+	path = sw/third_party/flac
+	url = https://github.com/xiph/flac.git

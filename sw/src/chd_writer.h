@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "accel_backend.h"
+#include "cd_ripper.h"
 #include "cue_parser.h"
 #include "telemetry.h"
 
@@ -31,8 +32,7 @@ typedef enum {
 	CONVERT_ERROR = -1
 } chd_convert_result_t;
 
-// Convert one parsed CUE disc into a CHD v5 file (atomic .chd.tmp -> verify -> rename -> optional delete).
-// `all_cues` is optional (used to ensure we never delete a .bin shared by another .cue in the same folder).
+// Convert one parsed CUE/ISO disc into a CHD v5 file (atomic .chd.tmp -> verify -> rename -> optional delete).
 chd_convert_result_t chd_convert_disc(const cue_disc_t *disc,
                                       const chd_convert_opts_t *opts,
                                       accel_backend_t *accel,
@@ -41,5 +41,17 @@ chd_convert_result_t chd_convert_disc(const cue_disc_t *disc,
                                       void *progress_userdata,
                                       char *out_chd_path, size_t out_chd_path_sz,
                                       char *errbuf, size_t errlen);
+
+// Stream-rip a physical CD-ROM from `drv` directly through the FPGA/ARM CHD v5 pipeline
+// into `disc->base_dir/disc->disc_name.chd` (creating parent dirs as needed, zero intermediate .bin).
+chd_convert_result_t chd_rip_disc(cd_drive_t *drv,
+                                  const cue_disc_t *disc,
+                                  const chd_convert_opts_t *opts,
+                                  accel_backend_t *accel,
+                                  chd_telemetry_t *telem_out,
+                                  chd_progress_cb progress_cb,
+                                  void *progress_userdata,
+                                  char *out_chd_path, size_t out_chd_path_sz,
+                                  char *errbuf, size_t errlen);
 
 #endif

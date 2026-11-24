@@ -109,6 +109,8 @@ add_executable(mister-chd-accel
     src/telemetry.c
     src/accel_backend.c
     src/cue_parser.c
+    src/cd_ripper.c
+    src/disc_id.c
     src/chd_writer.c
     src/tui.c
 )

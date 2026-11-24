@@ -1,0 +1,45 @@
+#ifndef CHD_ACCEL_DISC_ID_H
+#define CHD_ACCEL_DISC_ID_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "cd_ripper.h"
+
+typedef enum {
+	SYS_UNKNOWN = 0,
+	SYS_PSX,
+	SYS_SATURN,
+	SYS_MEGACD,
+	SYS_TGFX16_CD,
+	SYS_NEOGEO_CD,
+	SYS_3DO,
+	SYS_CDI,
+	SYS_AUDIO_CD
+} disc_system_t;
+
+typedef struct {
+	disc_system_t system;
+	char          system_name[32];    // e.g. "Sony PlayStation"
+	char          mister_folder[32];  // e.g. "PSX", "Saturn", "MegaCD", "TGFX16-CD", "NeoGeo-CD", "3DO", "CD-i"
+	char          serial[64];         // normalized serial, e.g. "SCUS-94182"
+	char          volume_id[64];      // ISO9660 volume label (trimmed)
+	char          internal_title[128];// internal header title (Saturn/MegaCD/PCE/NeoGeo)
+	char          resolved_title[256];// online Redump title (or cleaned fallback)
+	char          folder_name[256];   // subfolder name (strips trailing "(Disc N)" so multi-disc shares folder)
+	char          lookup_source[64];  // e.g. "Redump Online", "Redump Cache", "Disc Header", "Volume Label"
+	uint64_t      data_track_bytes;   // Track 1 (or first data track) raw 2352-byte size for revision disambiguation
+	int           num_tracks;
+} disc_identity_t;
+
+// Inspect the inserted optical disc via `drv` to identify console system, serial, and internal title.
+int disc_identify(cd_drive_t *drv, disc_identity_t *id_out);
+
+// Resolve a clean online Redump game title via chd_lookup.py (if available),
+// sanitize filename & derive multi-disc-friendly subfolder name.
+void disc_resolve_title(disc_identity_t *id, const char *lookup_script_path, int allow_online);
+
+// Sanitize a string for FAT/exFAT filenames and derive folder_name from resolved_title.
+void disc_sanitize_names(disc_identity_t *id);
+
+#endif

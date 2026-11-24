@@ -3,6 +3,7 @@
 .git
 dist
 sw/build
+sw/build_host
 sim/obj_dir
 sim/*.vcd
 sim/*.fst

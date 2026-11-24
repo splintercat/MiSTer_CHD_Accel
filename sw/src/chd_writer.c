@@ -82,9 +82,8 @@ static void put_be64(uint8_t *p, uint64_t v) {
 	p[7] = (uint8_t)(v);
 }
 
-// 256-entry lookup tables for CCITT CRC16 (0x1021) and CD-ROM Mode 1 EDC (0xD8018001)
+// 256-entry lookup table for CCITT CRC16 (0x1021)
 static uint16_t s_crc16_tbl[256];
-static uint32_t s_edc_tbl[256];
 static int      s_crc_tables_ready = 0;
 
 static void init_crc_tables(void) {
@@ -95,12 +94,6 @@ static void init_crc_tables(void) {
 			c16 = (c16 & 0x8000U) ? (uint16_t)((c16 << 1) ^ 0x1021U) : (uint16_t)(c16 << 1);
 		}
 		s_crc16_tbl[i] = c16;
-
-		uint32_t c32 = i;
-		for (int b = 0; b < 8; b++) {
-			c32 = (c32 & 1U) ? ((c32 >> 1) ^ 0xD8018001U) : (c32 >> 1);
-		}
-		s_edc_tbl[i] = c32;
 	}
 	s_crc_tables_ready = 1;
 }
@@ -117,36 +110,6 @@ static uint16_t calc_crc16(const uint8_t *data, size_t len) {
 static const uint8_t s_cd_sync[12] = {
 	0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00
 };
-
-// CD-ROM Mode 1 EDC (CRC-32 polynomial 0xD8018001 reflected) for expanding MODE1/2048 -> 2352
-static uint32_t cd_edc_calc(const uint8_t *data, size_t len) {
-	uint32_t crc = 0;
-	for (size_t i = 0; i < len; i++) {
-		crc = (crc >> 8) ^ s_edc_tbl[(crc ^ data[i]) & 0xFFU];
-	}
-	return crc;
-}
-
-static uint8_t to_bcd(uint32_t v) {
-	return (uint8_t)(((v / 10U) << 4) | (v % 10U));
-}
-
-static void expand_mode1_2048(const uint8_t *in2048, uint8_t *out2352, uint32_t abs_lba) {
-	memcpy(out2352, s_cd_sync, 12);
-	uint32_t lba = abs_lba + 150U; // 2-second MSF offset
-	out2352[12] = to_bcd(lba / (60U * 75U));
-	out2352[13] = to_bcd((lba / 75U) % 60U);
-	out2352[14] = to_bcd(lba % 75U);
-	out2352[15] = 0x01; // Mode 1
-	memcpy(out2352 + 16, in2048, 2048);
-	uint32_t edc = cd_edc_calc(out2352, 2064);
-	out2352[2064] = (uint8_t)(edc & 0xFFU);
-	out2352[2065] = (uint8_t)((edc >> 8) & 0xFFU);
-	out2352[2066] = (uint8_t)((edc >> 16) & 0xFFU);
-	out2352[2067] = (uint8_t)((edc >> 24) & 0xFFU);
-	memset(out2352 + 2068, 0, 8);
-	ecc_generate(out2352);
-}
 
 // ============================================================================
 // Bitstream writer + CHD v5 canonical Huffman map encoder
@@ -583,21 +546,26 @@ static uint32_t dedup_lookup_or_insert(dedup_table_t *dt, uint64_t h0, uint64_t 
 }
 
 // ============================================================================
-// 2 MiB Double-Buffered Asynchronous Raw-FD BIN Reader (hides SSD read I/O!)
+// 2 MiB Double-Buffered Asynchronous Raw-FD BIN / Optical CD Reader
 // ============================================================================
 
-#define BIN_READ_BUF_SIZE (2U * 1024U * 1024U)
-#define BIN_FADVISE_STEP  (16ULL * 1024ULL * 1024ULL)
+#define BIN_READ_BUF_SIZE      (2U * 1024U * 1024U)
+#define BIN_FADVISE_STEP       (16ULL * 1024ULL * 1024ULL)
+#define CD_PREFETCH_SECTORS    256U // ~602 KiB per optical async prefetch chunk
+#define CD_BURST_SECTORS       16U  // 37.6 KiB per SCSI SG_IO READ CD burst
 
 typedef struct {
 	int             fds[CUE_MAX_FILES];
 	uint64_t        fadvise_off[CUE_MAX_FILES];
 	int             num_files;
+	cd_drive_t     *cd_drv;     // non-NULL when streaming directly from SuperDock optical drive
+	char            cd_err[256];
 
 	uint8_t        *buf[2];
 	int             buf_file[2];
 	uint64_t        buf_off[2];
 	size_t          buf_len[2];
+	size_t          chunk_size; // BIN_READ_BUF_SIZE for files, CD_PREFETCH_SECTORS*2352 for optical
 	int             cur_idx;
 
 	// Background prefetch request (operates on buf[cur_idx ^ 1])
@@ -616,6 +584,19 @@ typedef struct {
 	int             started;
 } bin_reader_t;
 
+static int cd_lba_near_boundary(const cd_drive_t *drv, uint32_t lba, uint32_t count) {
+	uint32_t end_lba = lba + count;
+	if (end_lba + 152U >= drv->leadout_lba) return 1;
+	for (int i = 0; i < drv->num_tracks; i++) {
+		uint32_t tstart = drv->track_start_lba[i];
+		uint32_t tend   = tstart + drv->track_frames[i];
+		// Allow blanking unreadable run-out/postgap sectors within 152 frames of track boundaries
+		if (lba < tstart + 4U && end_lba > tstart) return 1;
+		if (end_lba + 152U >= tend && lba < tend + 4U) return 1;
+	}
+	return 0;
+}
+
 static void *br_thread_main(void *arg) {
 	bin_reader_t *r = (bin_reader_t *)arg;
 	pthread_mutex_lock(&r->mu);
@@ -625,25 +606,53 @@ static void *br_thread_main(void *arg) {
 		}
 		if (!r->req_active && r->stop) break;
 
-		int      slot  = r->req_slot;
-		int      fidx  = r->req_file;
-		uint64_t off   = r->req_off;
-		uint8_t *dst   = r->buf[slot];
-		int      fd    = r->fds[fidx];
+		int         slot  = r->req_slot;
+		int         fidx  = r->req_file;
+		uint64_t    off   = r->req_off;
+		uint8_t    *dst   = r->buf[slot];
+		int         fd    = r->fds[fidx];
+		cd_drive_t *cd    = r->cd_drv;
+		size_t      csz   = r->chunk_size;
 		pthread_mutex_unlock(&r->mu);
 
 		uint64_t t0 = telemetry_now_ns();
 		size_t got = 0;
 		int err = 0;
-		while (got < BIN_READ_BUF_SIZE) {
-			ssize_t n = pread(fd, dst + got, BIN_READ_BUF_SIZE - got, (off_t)(off + got));
-			if (n < 0) {
-				if (errno == EINTR) continue;
-				err = errno;
-				break;
+		char local_err[256] = {0};
+
+		if (cd != NULL) {
+			uint32_t start_lba = (uint32_t)(off / 2352ULL);
+			uint32_t want_secs = (uint32_t)(csz / 2352U);
+			if (start_lba < cd->leadout_lba) {
+				if (start_lba + want_secs > cd->leadout_lba) {
+					want_secs = cd->leadout_lba - start_lba;
+				}
+				uint32_t done_s = 0;
+				while (done_s < want_secs) {
+					uint32_t burst = want_secs - done_s;
+					if (burst > CD_BURST_SECTORS) burst = CD_BURST_SECTORS;
+					int near_bnd = cd_lba_near_boundary(cd, start_lba + done_s, burst);
+					if (cd_drive_read_raw(cd, start_lba + done_s, burst,
+					                      dst + (size_t)done_s * 2352U, near_bnd,
+					                      local_err, sizeof(local_err)) != 0) {
+						err = EIO;
+						break;
+					}
+					done_s += burst;
+				}
+				got = (size_t)done_s * 2352U;
 			}
-			if (n == 0) break; // EOF
-			got += (size_t)n;
+		} else {
+			while (got < csz) {
+				ssize_t n = pread(fd, dst + got, csz - got, (off_t)(off + got));
+				if (n < 0) {
+					if (errno == EINTR) continue;
+					err = errno;
+					break;
+				}
+				if (n == 0) break; // EOF
+				got += (size_t)n;
+			}
 		}
 		uint64_t dt = telemetry_now_ns() - t0;
 
@@ -652,7 +661,10 @@ static void *br_thread_main(void *arg) {
 		r->buf_file[slot] = fidx;
 		r->buf_off[slot]  = off;
 		r->buf_len[slot]  = err ? 0 : got;
-		if (err && !r->io_err) r->io_err = err;
+		if (err && !r->io_err) {
+			r->io_err = err;
+			if (local_err[0]) snprintf(r->cd_err, sizeof(r->cd_err), "%s", local_err);
+		}
 		r->req_active = 0;
 		pthread_cond_signal(&r->cv_done);
 	}
@@ -668,9 +680,12 @@ static void br_kick_prefetch_locked(bin_reader_t *r, int slot, int file_idx, uin
 	pthread_cond_signal(&r->cv_work);
 }
 
-static int bin_reader_init(bin_reader_t *r, const cue_disc_t *disc, char *errbuf, size_t errlen) {
+static int bin_reader_init_ex(bin_reader_t *r, const cue_disc_t *disc, cd_drive_t *cd_drv,
+                              char *errbuf, size_t errlen) {
 	memset(r, 0, sizeof(*r));
 	r->num_files   = disc->num_files;
+	r->cd_drv      = cd_drv;
+	r->chunk_size  = cd_drv ? ((size_t)CD_PREFETCH_SECTORS * 2352U) : BIN_READ_BUF_SIZE;
 	r->cur_idx     = 0;
 	r->buf_file[0] = -1;
 	r->buf_file[1] = -1;
@@ -681,27 +696,29 @@ static int bin_reader_init(bin_reader_t *r, const cue_disc_t *disc, char *errbuf
 	    posix_memalign(&m1, 4096, BIN_READ_BUF_SIZE) != 0 || !m0 || !m1) {
 		free(m0);
 		free(m1);
-		snprintf(errbuf, errlen, "Out of memory allocating async BIN read buffers");
+		snprintf(errbuf, errlen, "Out of memory allocating async read buffers");
 		return -1;
 	}
 	r->buf[0] = (uint8_t *)m0;
 	r->buf[1] = (uint8_t *)m1;
 
-	for (int i = 0; i < disc->num_files; i++) {
-		int fd = open(disc->files[i].path, O_RDONLY);
-		if (fd < 0) {
-			snprintf(errbuf, errlen, "Cannot open BIN '%s': %s", disc->files[i].path, strerror(errno));
-			for (int j = 0; j < i; j++) {
-				close(r->fds[j]);
-				r->fds[j] = -1;
+	if (!cd_drv) {
+		for (int i = 0; i < disc->num_files; i++) {
+			int fd = open(disc->files[i].path, O_RDONLY);
+			if (fd < 0) {
+				snprintf(errbuf, errlen, "Cannot open BIN '%s': %s", disc->files[i].path, strerror(errno));
+				for (int j = 0; j < i; j++) {
+					close(r->fds[j]);
+					r->fds[j] = -1;
+				}
+				free(r->buf[0]);
+				free(r->buf[1]);
+				r->buf[0] = r->buf[1] = NULL;
+				return -1;
 			}
-			free(r->buf[0]);
-			free(r->buf[1]);
-			r->buf[0] = r->buf[1] = NULL;
-			return -1;
+			posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+			r->fds[i] = fd;
 		}
-		posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-		r->fds[i] = fd;
 	}
 
 	pthread_mutex_init(&r->mu, NULL);
@@ -709,13 +726,12 @@ static int bin_reader_init(bin_reader_t *r, const cue_disc_t *disc, char *errbuf
 	pthread_cond_init(&r->cv_done, NULL);
 
 	if (pthread_create(&r->tid, NULL, br_thread_main, r) != 0) {
-		snprintf(errbuf, errlen, "Failed to start background BIN reader thread");
+		snprintf(errbuf, errlen, "Failed to start background reader thread");
 		pthread_cond_destroy(&r->cv_done);
 		pthread_cond_destroy(&r->cv_work);
 		pthread_mutex_destroy(&r->mu);
 		for (int i = 0; i < disc->num_files; i++) {
-			close(r->fds[i]);
-			r->fds[i] = -1;
+			if (r->fds[i] >= 0) { close(r->fds[i]); r->fds[i] = -1; }
 		}
 		free(r->buf[0]);
 		free(r->buf[1]);
@@ -724,10 +740,11 @@ static int bin_reader_init(bin_reader_t *r, const cue_disc_t *disc, char *errbuf
 	}
 	r->started = 1;
 
-	// Kick immediate prefetch of file 0 offset 0 into slot 1 while setup finishes!
+	// Kick immediate prefetch of start offset into slot 1 while setup finishes!
 	if (disc->num_files > 0) {
+		uint64_t init_off = (disc->num_tracks > 0) ? disc->tracks[0].file_offset_bytes : 0ULL;
 		pthread_mutex_lock(&r->mu);
-		br_kick_prefetch_locked(r, 1, 0, 0);
+		br_kick_prefetch_locked(r, 1, 0, init_off);
 		pthread_mutex_unlock(&r->mu);
 	}
 	return 0;
@@ -791,16 +808,16 @@ static int bin_reader_read(bin_reader_t *r, int file_idx, uint64_t want_off,
 		if (r->buf_len[pre] >= second_part) {
 			memcpy(dst, r->buf[cur] + (size_t)(want_off - r->buf_off[cur]), first_part);
 			memcpy(dst + first_part, r->buf[pre], second_part);
-			// Swap cur <-> pre and kick prefetch of next 2 MiB into old cur!
+			// Swap cur <-> pre and kick prefetch of next chunk into old cur!
 			r->cur_idx = pre;
 			uint64_t next_off = r->buf_off[pre] + r->buf_len[pre];
-			if (r->buf_len[pre] == BIN_READ_BUF_SIZE) {
+			if (r->buf_len[pre] == r->chunk_size) {
 				br_kick_prefetch_locked(r, cur, file_idx, next_off);
 			}
 			pthread_mutex_unlock(&r->mu);
 			*read_ns_out += (telemetry_now_ns() - t0);
-			// Evict older pages periodically
-			if (want_off > r->fadvise_off[file_idx] + BIN_FADVISE_STEP) {
+			// Evict older pages periodically (regular files only)
+			if (!r->cd_drv && want_off > r->fadvise_off[file_idx] + BIN_FADVISE_STEP) {
 				posix_fadvise(r->fds[file_idx], (off_t)r->fadvise_off[file_idx],
 				              (off_t)(want_off - r->fadvise_off[file_idx]), POSIX_FADV_DONTNEED);
 				r->fadvise_off[file_idx] = want_off;
@@ -815,13 +832,13 @@ static int bin_reader_read(bin_reader_t *r, int file_idx, uint64_t want_off,
 	    want_off + nbytes <= r->buf_off[pre] + r->buf_len[pre]) {
 		r->cur_idx = pre;
 		uint64_t next_off = r->buf_off[pre] + r->buf_len[pre];
-		if (r->buf_len[pre] == BIN_READ_BUF_SIZE) {
+		if (r->buf_len[pre] == r->chunk_size) {
 			br_kick_prefetch_locked(r, cur, file_idx, next_off);
 		}
 		pthread_mutex_unlock(&r->mu);
 		*read_ns_out += (telemetry_now_ns() - t0);
 		memcpy(dst, r->buf[pre] + (size_t)(want_off - r->buf_off[pre]), nbytes);
-		if (want_off > r->fadvise_off[file_idx] + BIN_FADVISE_STEP) {
+		if (!r->cd_drv && want_off > r->fadvise_off[file_idx] + BIN_FADVISE_STEP) {
 			posix_fadvise(r->fds[file_idx], (off_t)r->fadvise_off[file_idx],
 			              (off_t)(want_off - r->fadvise_off[file_idx]), POSIX_FADV_DONTNEED);
 			r->fadvise_off[file_idx] = want_off;
@@ -835,7 +852,7 @@ static int bin_reader_read(bin_reader_t *r, int file_idx, uint64_t want_off,
 		pthread_cond_wait(&r->cv_done, &r->mu);
 	}
 	size_t got = r->buf_len[cur];
-	if (got == BIN_READ_BUF_SIZE) {
+	if (got == r->chunk_size) {
 		br_kick_prefetch_locked(r, pre, file_idx, want_off + got);
 	}
 	pthread_mutex_unlock(&r->mu);
@@ -1435,16 +1452,43 @@ static int finalize_and_commit_slot(batch_slot_t *s,
 	return 0;
 }
 
-chd_convert_result_t chd_convert_disc(const cue_disc_t *disc,
-                                      const chd_convert_opts_t *opts,
-                                      accel_backend_t *accel,
-                                      chd_telemetry_t *telem_out,
-                                      chd_progress_cb progress_cb,
-                                      void *progress_userdata,
-                                      char *out_chd_path, size_t out_chd_path_sz,
-                                      char *errbuf, size_t errlen) {
+static int mkdir_p(const char *path) {
+	char tmp[CUE_PATH_MAX];
+	snprintf(tmp, sizeof(tmp), "%s", path);
+	size_t len = strlen(tmp);
+	if (len == 0) return -1;
+	while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
+
+	for (char *p = tmp + 1; *p; p++) {
+		if (*p == '/') {
+			*p = '\0';
+			if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+			*p = '/';
+		}
+	}
+	if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+	return 0;
+}
+
+static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
+                                                      cd_drive_t *cd_drv,
+                                                      const chd_convert_opts_t *opts,
+                                                      accel_backend_t *accel,
+                                                      chd_telemetry_t *telem_out,
+                                                      chd_progress_cb progress_cb,
+                                                      void *progress_userdata,
+                                                      char *out_chd_path, size_t out_chd_path_sz,
+                                                      char *errbuf, size_t errlen) {
 	telemetry_reset(telem_out);
 	init_crc_tables();
+
+	if (cd_drv != NULL) {
+		if (mkdir_p(disc->base_dir) != 0) {
+			snprintf(errbuf, errlen, "Cannot create destination folder '%s': %s",
+			         disc->base_dir, strerror(errno));
+			return CONVERT_ERROR;
+		}
+	}
 
 	char final_path[CUE_PATH_MAX];
 	char tmp_path[CUE_PATH_MAX];
@@ -1468,9 +1512,9 @@ chd_convert_result_t chd_convert_disc(const cue_disc_t *disc,
 	telem_out->raw_bytes_in = logicalbytes;
 	telem_out->total_hunks  = total_hunks;
 
-	// Open all referenced .bin files with a shared 2 MiB raw-FD sequential buffer
+	// Open all referenced .bin files (or attach optical drive) with async double-buffered reader
 	bin_reader_t br;
-	if (bin_reader_init(&br, disc, errbuf, errlen) != 0) {
+	if (bin_reader_init_ex(&br, disc, cd_drv, errbuf, errlen) != 0) {
 		return CONVERT_ERROR;
 	}
 
@@ -1614,29 +1658,26 @@ chd_convert_result_t chd_convert_disc(const cue_disc_t *disc,
 					uint64_t want_off = tr->file_offset_bytes + (uint64_t)track_frame * tr->sector_size;
 					if (bin_reader_read(&br, tr->file_index, want_off,
 					                    sector_tmp, tr->sector_size, &telem_out->disk_read_ns) != 0) {
-						snprintf(errbuf, errlen, "Read failed on '%s' at offset %" PRIu64,
-						         disc->files[tr->file_index].path, want_off);
+						if (cd_drv && br.cd_err[0]) {
+							snprintf(errbuf, errlen, "%s", br.cd_err);
+						} else {
+							snprintf(errbuf, errlen, "Read failed on '%s' at offset %" PRIu64,
+							         disc->files[tr->file_index].path, want_off);
+						}
 						goto fail;
 					}
 
 					uint64_t ep0 = telemetry_now_ns();
-					if (tr->type == TRACK_MODE1_2048) {
-						expand_mode1_2048(sector_tmp, dst_frame, tr->chd_start_frame + track_frame);
-					} else if (tr->type == TRACK_MODE2_2336) {
-						memcpy(dst_frame, s_cd_sync, 12);
-						uint32_t lba = tr->chd_start_frame + track_frame + 150U;
-						dst_frame[12] = to_bcd(lba / (60U * 75U));
-						dst_frame[13] = to_bcd((lba / 75U) % 60U);
-						dst_frame[14] = to_bcd(lba % 75U);
-						dst_frame[15] = 0x02;
-						memcpy(dst_frame + 16, sector_tmp, 2336);
-					} else if (tr->type == TRACK_AUDIO) {
+					if (tr->type == TRACK_AUDIO) {
+						// CHD v5 stores CDDA samples big-endian (chdman convention)
 						for (uint32_t b = 0; b < 2352; b += 2) {
 							dst_frame[b]     = sector_tmp[b + 1];
 							dst_frame[b + 1] = sector_tmp[b];
 						}
 					} else {
-						memcpy(dst_frame, sector_tmp, 2352);
+						// Matches chdman createcd: MODE1 (2048), MODE2 (2336), and *_RAW (2352)
+						// are stored verbatim at byte 0 of the 2448-byte CHD frame (rest zeroed).
+						memcpy(dst_frame, sector_tmp, tr->sector_size);
 					}
 					telem_out->prep_ecc_ns += (telemetry_now_ns() - ep0);
 				}
@@ -1815,7 +1856,7 @@ chd_convert_result_t chd_convert_disc(const cue_disc_t *disc,
 		{
 			uint64_t now = telemetry_now_ns();
 			if (progress_cb && (h_base == total_hunks || now - last_cb_ns > 150000000ULL)) {
-				progress_cb("CONVERTING", telem_out->hunks_done, total_hunks, telem_out, progress_userdata);
+				progress_cb(cd_drv ? "RIPPING" : "CONVERTING", telem_out->hunks_done, total_hunks, telem_out, progress_userdata);
 				last_cb_ns = now;
 			}
 		}
@@ -1836,7 +1877,7 @@ chd_convert_result_t chd_convert_disc(const cue_disc_t *disc,
 		}
 		inflight = NULL;
 		if (progress_cb) {
-			progress_cb("CONVERTING", total_hunks, total_hunks, telem_out, progress_userdata);
+			progress_cb(cd_drv ? "RIPPING" : "CONVERTING", total_hunks, total_hunks, telem_out, progress_userdata);
 		}
 	}
 
@@ -1862,11 +1903,10 @@ chd_convert_result_t chd_convert_disc(const cue_disc_t *disc,
 	for (int i = 0; i < disc->num_tracks; i++) {
 		const cue_track_t *tr = &disc->tracks[i];
 		int n = snprintf(meta_strings[i], sizeof(meta_strings[i]),
-		                 "TRACK:%d TYPE:%s SUBTYPE:NONE FRAMES:%u PAD:%u PREGAP:%u PGTYPE:%s PGSUB:NONE POSTGAP:%u",
+		                 "TRACK:%d TYPE:%s SUBTYPE:NONE FRAMES:%u PREGAP:%u PGTYPE:%s PGSUB:NONE POSTGAP:%u",
 		                 tr->track_num,
 		                 cue_track_type_str(tr->type),
 		                 tr->frames,
-		                 tr->pad_frames,
 		                 tr->pregap_frames,
 		                 cue_track_pgtype_str(tr->type),
 		                 tr->postgap_frames);
@@ -2110,14 +2150,16 @@ chd_convert_result_t chd_convert_disc(const cue_disc_t *disc,
 	}
 	fsync_parent_dir(disc->base_dir);
 
-	// 12. Safe original deletion (ONLY after verified atomic commit!)
-	if (opts->delete_originals) {
+	// 12. Safe original deletion (ONLY after verified atomic commit, never for optical drive!)
+	if (opts->delete_originals && cd_drv == NULL) {
 		for (int i = 0; i < disc->num_files; i++) {
 			if (!bin_referenced_by_other_cue(disc, disc->files[i].path)) {
 				unlink(disc->files[i].path);
 			}
 		}
-		unlink(disc->cue_path);
+		if (!disc->is_iso) {
+			unlink(disc->cue_path);
+		}
 		fsync_parent_dir(disc->base_dir);
 	}
 
@@ -2139,4 +2181,31 @@ fail:
 	batch_slot_free(&slots[0]);
 	batch_slot_free(&slots[1]);
 	return CONVERT_ERROR;
+}
+
+chd_convert_result_t chd_convert_disc(const cue_disc_t *disc,
+                                      const chd_convert_opts_t *opts,
+                                      accel_backend_t *accel,
+                                      chd_telemetry_t *telem_out,
+                                      chd_progress_cb progress_cb,
+                                      void *progress_userdata,
+                                      char *out_chd_path, size_t out_chd_path_sz,
+                                      char *errbuf, size_t errlen) {
+	return chd_convert_disc_internal(disc, NULL, opts, accel, telem_out,
+	                                 progress_cb, progress_userdata,
+	                                 out_chd_path, out_chd_path_sz, errbuf, errlen);
+}
+
+chd_convert_result_t chd_rip_disc(cd_drive_t *drv,
+                                  const cue_disc_t *disc,
+                                  const chd_convert_opts_t *opts,
+                                  accel_backend_t *accel,
+                                  chd_telemetry_t *telem_out,
+                                  chd_progress_cb progress_cb,
+                                  void *progress_userdata,
+                                  char *out_chd_path, size_t out_chd_path_sz,
+                                  char *errbuf, size_t errlen) {
+	return chd_convert_disc_internal(disc, drv, opts, accel, telem_out,
+	                                 progress_cb, progress_userdata,
+	                                 out_chd_path, out_chd_path_sz, errbuf, errlen);
 }

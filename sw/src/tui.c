@@ -13,7 +13,9 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include "cd_ripper.h"
 #include "cue_parser.h"
+#include "disc_id.h"
 #include "telemetry.h"
 
 // ============================================================================
@@ -335,6 +337,117 @@ static void tui_progress_cb(const char *phase, uint32_t done, uint32_t total,
 	fflush(stdout);
 }
 
+static void tui_rip_superdock(input_ctx_t *in, chd_app_config_t *cfg,
+                              accel_backend_t *accel, const char *fpga_banner) {
+	term_clear();
+	printf("\033[1;36m====================================================================\033[0m\n");
+	printf("\033[1;36m  SuperDock Optical Disc Ripper — Scanning Drive...\033[0m\n");
+	printf("\033[1;36m====================================================================\033[0m\n");
+	printf("  Device : %s\n", cfg->rip_device);
+	printf("  Reading TOC, identifying console, and checking Redump database...\n");
+	fflush(stdout);
+
+	cd_drive_t drv;
+	char err[256] = {0};
+	if (cd_drive_open(&drv, cfg->rip_device, err, sizeof(err)) != 0) {
+		printf("\n  \033[1;31mERROR: %s\033[0m\n", err);
+		printf("\n  Insert a CD-ROM into the SuperDock and try again.\n");
+		printf("  Press any key / button to return...\n");
+		fflush(stdout);
+		while (input_poll(in, 250) == NAV_NONE) {}
+		return;
+	}
+
+	disc_identity_t id;
+	disc_identify(&drv, &id);
+	disc_resolve_title(&id, cfg->lookup_script, !cfg->rip_offline);
+
+	char out_dir[CUE_PATH_MAX];
+	if (cfg->rip_dest[0]) {
+		snprintf(out_dir, sizeof(out_dir), "%s/%s", cfg->rip_dest, id.folder_name);
+	} else {
+		struct stat st;
+		const char *groot = "/media/fat/games";
+		if (stat("/media/usb0/games", &st) == 0 && S_ISDIR(st.st_mode)) {
+			groot = "/media/usb0/games";
+		} else if (stat("/media/fat/games", &st) != 0) {
+			groot = ".";
+		}
+		snprintf(out_dir, sizeof(out_dir), "%s/%s/%s", groot, id.mister_folder, id.folder_name);
+	}
+
+	cue_disc_t disc;
+	cd_drive_to_cue_disc(&drv, out_dir, id.resolved_title, &disc);
+
+	// Confirmation screen
+	int confirmed = 0;
+	for (;;) {
+		term_clear();
+		printf("\033[1;36m====================================================================\033[0m\n");
+		printf("\033[1;36m  SuperDock Disc Identified — Ready to Rip\033[0m\n");
+		printf("\033[1;36m====================================================================\033[0m\n");
+		printf("  System      : \033[1;32m%s\033[0m  (Folder: %s)\n", id.system_name, id.mister_folder);
+		printf("  Serial      : %s\n", id.serial[0] ? id.serial : "(none)");
+		printf("  Game Title  : \033[1;33m%s\033[0m\n", id.resolved_title);
+		printf("  Title Source: %s\n", id.lookup_source);
+		printf("  Tracks      : %d | Frames: %u (%.2f MiB raw)\n",
+		       disc.num_tracks, disc.total_frames,
+		       (double)((uint64_t)disc.total_frames * 2448ULL) / (1024.0 * 1024.0));
+		printf("  Destination : %s/%s.chd\n", out_dir, id.resolved_title);
+		printf("--------------------------------------------------------------------\n");
+		printf("  \033[1;32mA / Enter = START FPGA RIP\033[0m     B / Esc / Q = Cancel\n");
+		printf("====================================================================\n");
+		fflush(stdout);
+
+		nav_key_t k = input_poll(in, 250);
+		if (k == NAV_SELECT) { confirmed = 1; break; }
+		if (k == NAV_BACK || k == NAV_QUIT) break;
+	}
+
+	if (!confirmed) {
+		cd_drive_close(&drv);
+		return;
+	}
+
+	chd_telemetry_t dt;
+	tui_prog_ctx_t pctx = { 0, 1, id.resolved_title, fpga_banner };
+	char out_chd[CUE_PATH_MAX];
+	chd_convert_result_t r = chd_rip_disc(
+		&drv, &disc, &cfg->opts, accel, &dt,
+		tui_progress_cb, &pctx,
+		out_chd, sizeof(out_chd), err, sizeof(err));
+	uint32_t rec = drv.recovered_sectors;
+	uint32_t gap = drv.blanked_gap_sectors;
+	cd_drive_close(&drv);
+
+	if (r == CONVERT_OK && cfg->rip_eject) {
+		cd_drive_eject(cfg->rip_device);
+	}
+
+	term_clear();
+	printf("\033[1;36m====================================================================\033[0m\n");
+	if (r == CONVERT_OK) {
+		printf("\033[1;32m  SuperDock Rip Complete & Verified!\033[0m\n");
+		printf("\033[1;36m====================================================================\033[0m\n");
+		printf("  Saved : %s\n", out_chd);
+		if (rec > 0 || gap > 0) {
+			printf("  Notes : %u retried sector(s), %u boundary gap sector(s) blanked\n", rec, gap);
+		}
+		telemetry_print_report(stdout, id.resolved_title, &dt);
+	} else if (r == CONVERT_SKIPPED_EXISTS) {
+		printf("\033[1;33m  Skipped — CHD Already Exists\033[0m\n");
+		printf("\033[1;36m====================================================================\033[0m\n");
+		printf("  Existing: %s\n", out_chd);
+	} else {
+		printf("\033[1;31m  SuperDock Rip Failed\033[0m\n");
+		printf("\033[1;36m====================================================================\033[0m\n");
+		printf("  Error: %s\n", err);
+	}
+	printf("\n  Press A / Enter / B / Q to return to menu...\n");
+	fflush(stdout);
+	while (input_poll(in, 250) == NAV_NONE) {}
+}
+
 // ============================================================================
 // Main TUI Entry Point
 // ============================================================================
@@ -356,7 +469,7 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 	}
 
 	int sel = 0;
-	const int num_items = 8;
+	const int num_items = 9;
 	cue_list_t scan;
 	memset(&scan, 0, sizeof(scan));
 	int need_rescan = 1;
@@ -377,7 +490,7 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 		printf("  Controls: D-Pad / Arrows = Move   A / Enter = Toggle / Select   Q = Quit\n");
 		printf("--------------------------------------------------------------------\n");
 
-		char labels[8][96];
+		char labels[9][96];
 		snprintf(labels[0], sizeof(labels[0]), "Target Folder       : %.44s", cfg->target_dir);
 		snprintf(labels[1], sizeof(labels[1]), "Recursive Subfolders: %s", cfg->recursive ? "ON" : "OFF");
 		snprintf(labels[2], sizeof(labels[2]), "Audio Track Codec   : %s",
@@ -387,15 +500,17 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 		         cfg->opts.frames_per_hunk == 4 ? "9.8 KB, MiSTer fast-seek" : "19.6 KB, chdman std");
 		snprintf(labels[4], sizeof(labels[4]), "Zstd Level (SW)     : %d", cfg->opts.zstd_level);
 		snprintf(labels[5], sizeof(labels[5]), "Delete Originals    : %s",
-		         cfg->opts.delete_originals ? "ON (ONLY after full libchdr verify!)" : "OFF (keep .bin/.cue)");
-		snprintf(labels[6], sizeof(labels[6]), ">>> START CONVERSION (%zu .cue disc%s found) <<<",
+		         cfg->opts.delete_originals ? "ON (ONLY after full libchdr verify!)" : "OFF (keep .bin/.cue/.iso)");
+		snprintf(labels[6], sizeof(labels[6]), ">>> START CONVERSION (%zu .cue/.iso disc%s found) <<<",
 		         scan.count, scan.count == 1 ? "" : "s");
-		snprintf(labels[7], sizeof(labels[7]), "Quit");
+		snprintf(labels[7], sizeof(labels[7]), ">>> RIP DISC FROM SUPERDOCK (%s) <<<", cfg->rip_device);
+		snprintf(labels[8], sizeof(labels[8]), "Quit");
 
 		for (int i = 0; i < num_items; i++) {
 			const char *color = "";
 			if (i == 5 && cfg->opts.delete_originals) color = "\033[1;31m";
 			if (i == 6 && scan.count > 0)             color = "\033[1;32m";
+			if (i == 7)                               color = "\033[1;36m";
 			if (i == sel) printf("  \033[7m > %-62s \033[0m\n", labels[i]);
 			else          printf("   %s  %-62s\033[0m\n", color, labels[i]);
 		}
@@ -425,6 +540,9 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 			} else if (sel == 5) {
 				cfg->opts.delete_originals = !cfg->opts.delete_originals;
 			} else if (sel == 7 && k == NAV_SELECT) {
+				tui_rip_superdock(&in, cfg, accel, fpga_banner);
+				need_rescan = 1;
+			} else if (sel == 8 && k == NAV_SELECT) {
 				break;
 			} else if (sel == 6 && k == NAV_SELECT && scan.count > 0) {
 				// Execute batch conversion!

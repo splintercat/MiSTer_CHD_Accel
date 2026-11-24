@@ -1,6 +1,23 @@
 # Host Tools & Environment Setup (Linux Mint 22.3)
 
-This guide covers everything you need on **Linux Mint 22.3** (based on Ubuntu 24.04 LTS `noble`) to build the self-contained Docker toolchain, simulate RTL, compile Cyclone V `.rbf` bitstreams, and cross-compile the ARM Linux MiSTer binary.
+This guide covers everything you need on **Linux Mint 22.3** (based on Ubuntu 24.04 LTS `noble`) to clone the repo (with submodules), build the self-contained Docker toolchain, simulate RTL, compile Cyclone V `.rbf` bitstreams, and cross-compile the ARM Linux MiSTer binary.
+
+---
+
+## 0. Clone Repository & Third-Party Submodules
+
+The ARM software and Verilator testbenches depend on three Git submodules under `sw/third_party/` (`zstd`, `libchdr`, and `flac`). Clone with `--recurse-submodules`:
+
+```bash
+git clone --recurse-submodules <repo-url>
+cd mister-chd-accel
+```
+
+If you already cloned without `--recurse-submodules`, pull them in before running any `sim`, `arm`, or `all` build:
+
+```bash
+git submodule update --init --recursive
+```
 
 ---
 

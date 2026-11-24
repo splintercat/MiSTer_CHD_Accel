@@ -69,6 +69,24 @@ require_docker() {
     fi
 }
 
+require_submodules() {
+    local missing=0
+    for req in \
+        "sw/third_party/zstd/lib/zstd.h" \
+        "sw/third_party/libchdr/CMakeLists.txt" \
+        "sw/third_party/flac/src/libFLAC/stream_encoder.c"; do
+        if [[ ! -f "${REPO_ROOT}/${req}" ]]; then
+            missing=1
+            break
+        fi
+    done
+    if [[ "${missing}" -ne 0 ]]; then
+        err "Missing third-party git submodules under sw/third_party/ (zstd, libchdr, flac)."
+        err "Run 'git submodule update --init --recursive' and try again."
+        exit 1
+    fi
+}
+
 require_image() {
     require_docker
     if ! docker image inspect "${IMAGE_NAME}" >/dev/null 2>&1; then
@@ -318,10 +336,12 @@ main() {
             cmd_check
             ;;
         sim)
+            require_submodules
             info "Running RTL simulations in container..."
             docker_exec make sim
             ;;
         arm)
+            require_submodules
             info "Cross-compiling ARM Linux host software in container..."
             docker_exec make arm
             ;;
@@ -330,6 +350,7 @@ main() {
             docker_exec make fpga
             ;;
         all)
+            require_submodules
             info "Running full build (sim + arm + fpga + package) in container..."
             docker_exec make all
             ;;

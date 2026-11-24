@@ -9,7 +9,8 @@
 #
 # Usage:
 #   chd_converter.sh                       # Interactive TUI (HDMI / SSH)
-#   chd_converter.sh --cli [opts] <path>   # Non-interactive CLI batch mode
+#   chd_converter.sh --cli [opts] <path>   # Non-interactive CLI batch mode (auto-restores menu.rbf)
+#   chd_converter.sh --cli --keep-core ... # Keep chd_accel.rbf loaded after CLI batch
 #   chd_converter.sh --help                # Show converter CLI help
 #   chd_converter.sh --probe [--restore-menu]  # Run Phase 0 FPGA hardware probe
 # =============================================================================
@@ -116,27 +117,57 @@ if [[ ! -x "${APP_BIN}" ]]; then
     exit 1
 fi
 
-restore_tty() {
-    printf '\033[?25h\033[0m' 2>/dev/null || true
-}
-trap restore_tty EXIT
-
-# Auto-load chd_accel.rbf for FPGA acceleration unless --sw or --help was passed
+# Parse launcher-specific flags (--restore-menu / --keep-core) and inspect mode
 USE_FPGA=1
+IS_CLI=0
+FORCE_RESTORE_MENU=0
+KEEP_CORE=0
+AUTO_LOADED_FPGA=0
+PASS_ARGS=()
+
 for arg in "$@"; do
-    if [[ "${arg}" == "--sw" || "${arg}" == "-h" || "${arg}" == "--help" ]]; then
-        USE_FPGA=0
-        break
-    fi
+    case "${arg}" in
+        --restore-menu)
+            FORCE_RESTORE_MENU=1
+            ;;
+        --keep-core)
+            KEEP_CORE=1
+            ;;
+        --sw|-h|--help|--rip-info)
+            USE_FPGA=0
+            PASS_ARGS+=("${arg}")
+            ;;
+        --cli|--rip)
+            IS_CLI=1
+            PASS_ARGS+=("${arg}")
+            ;;
+        *)
+            PASS_ARGS+=("${arg}")
+            ;;
+    esac
 done
+
+on_exit() {
+    printf '\033[?25h\033[0m' 2>/dev/null || true
+    # Restore MiSTer menu after CLI batch (or whenever we auto-loaded chd_accel.rbf),
+    # unless the user explicitly passed --keep-core.
+    if [[ "${KEEP_CORE}" -eq 0 && -f "${MENU_RBF}" ]]; then
+        if [[ "${FORCE_RESTORE_MENU}" -eq 1 || "${AUTO_LOADED_FPGA}" -eq 1 || ( "${IS_CLI}" -eq 1 && "${USE_FPGA}" -eq 1 ) ]]; then
+            echo "[INFO] Restoring MiSTer menu (${MENU_RBF})..."
+            send_mister_cmd "load_core ${MENU_RBF}" || true
+        fi
+    fi
+}
+trap on_exit EXIT
 
 if [[ "${USE_FPGA}" -eq 1 && -x "${PROBE_BIN}" && -f "${RBF_PATH}" ]]; then
     if ! "${PROBE_BIN}" --quiet 2>/dev/null; then
         if send_mister_cmd "load_core ${RBF_PATH}"; then
+            AUTO_LOADED_FPGA=1
             wait_for_fpga || true
         fi
     fi
 fi
 
 # Launch interactive TUI (no args) or pass CLI flags directly to mister-chd-accel
-"${APP_BIN}" "$@"
+"${APP_BIN}" "${PASS_ARGS[@]+"${PASS_ARGS[@]}"}"

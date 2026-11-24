@@ -86,31 +86,102 @@ const char *cue_track_pgtype_str(cue_track_type_t t) {
 	}
 }
 
-int cue_parse(const char *cue_path, cue_disc_t *disc, char *errbuf, size_t errlen) {
-	memset(disc, 0, sizeof(*disc));
-	snprintf(disc->cue_path, sizeof(disc->cue_path), "%s", cue_path);
-
-	// Split base_dir and disc_name
-	const char *slash = strrchr(cue_path, '/');
+static void split_path_and_name(const char *src_path, cue_disc_t *disc, const char *ext) {
+	const char *slash = strrchr(src_path, '/');
 	if (slash) {
-		size_t dlen = (size_t)(slash - cue_path);
+		size_t dlen = (size_t)(slash - src_path);
 		if (dlen == 0) {
 			snprintf(disc->base_dir, sizeof(disc->base_dir), "/");
 		} else {
 			if (dlen >= sizeof(disc->base_dir)) dlen = sizeof(disc->base_dir) - 1;
-			memcpy(disc->base_dir, cue_path, dlen);
+			memcpy(disc->base_dir, src_path, dlen);
 			disc->base_dir[dlen] = '\0';
 		}
 		snprintf(disc->disc_name, sizeof(disc->disc_name), "%s", slash + 1);
 	} else {
 		snprintf(disc->base_dir, sizeof(disc->base_dir), ".");
-		snprintf(disc->disc_name, sizeof(disc->disc_name), "%s", cue_path);
+		snprintf(disc->disc_name, sizeof(disc->disc_name), "%s", src_path);
 	}
-	// Strip .cue extension from disc_name
 	size_t nlen = strlen(disc->disc_name);
-	if (nlen > 4 && strcasecmp(disc->disc_name + nlen - 4, ".cue") == 0) {
-		disc->disc_name[nlen - 4] = '\0';
+	size_t elen = strlen(ext);
+	if (nlen > elen && strcasecmp(disc->disc_name + nlen - elen, ext) == 0) {
+		disc->disc_name[nlen - elen] = '\0';
 	}
+}
+
+static int iso_parse(const char *iso_path, cue_disc_t *disc, char *errbuf, size_t errlen) {
+	memset(disc, 0, sizeof(*disc));
+	snprintf(disc->cue_path, sizeof(disc->cue_path), "%s", iso_path);
+	split_path_and_name(iso_path, disc, ".iso");
+	disc->is_iso = 1;
+
+	struct stat st;
+	if (stat(iso_path, &st) != 0) {
+		snprintf(errbuf, errlen, "Cannot stat ISO '%s': %s", iso_path, strerror(errno));
+		return -1;
+	}
+	uint64_t fsize = (uint64_t)st.st_size;
+	if (fsize < 2048ULL) {
+		snprintf(errbuf, errlen, "ISO file '%s' is too small (%llu bytes)",
+		         iso_path, (unsigned long long)fsize);
+		return -1;
+	}
+
+	// Inspect first 16 bytes to detect raw 2352-byte CD images vs standard 2048-byte ISO
+	static const uint8_t cd_sync[12] = {
+		0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00
+	};
+	uint8_t hdr16[16];
+	memset(hdr16, 0, sizeof(hdr16));
+	FILE *fp = fopen(iso_path, "rb");
+	if (!fp) {
+		snprintf(errbuf, errlen, "Cannot open ISO '%s': %s", iso_path, strerror(errno));
+		return -1;
+	}
+	size_t got = fread(hdr16, 1, sizeof(hdr16), fp);
+	fclose(fp);
+	if (got < 16) {
+		snprintf(errbuf, errlen, "Failed reading header of ISO '%s'", iso_path);
+		return -1;
+	}
+
+	cue_track_type_t tr_type = TRACK_MODE1_2048;
+	uint32_t sector_size = 2048U;
+	if (memcmp(hdr16, cd_sync, 12) == 0 && fsize >= 2352ULL && (fsize % 2352ULL) == 0) {
+		sector_size = 2352U;
+		tr_type = (hdr16[15] == 0x02) ? TRACK_MODE2_2352 : TRACK_MODE1_2352;
+	}
+
+	disc->num_files = 1;
+	snprintf(disc->files[0].path, sizeof(disc->files[0].path), "%s", iso_path);
+	disc->files[0].size_bytes = fsize;
+	disc->total_source_bytes  = fsize;
+
+	disc->num_tracks = 1;
+	cue_track_t *tr  = &disc->tracks[0];
+	memset(tr, 0, sizeof(*tr));
+	tr->track_num         = 1;
+	tr->type              = tr_type;
+	tr->file_index        = 0;
+	tr->file_offset_bytes = 0;
+	tr->sector_size       = sector_size;
+	tr->frames            = (uint32_t)(fsize / sector_size);
+	uint32_t rem          = tr->frames % 4U;
+	tr->pad_frames        = (rem == 0U) ? 0U : (4U - rem);
+	tr->chd_start_frame   = 0;
+
+	disc->total_frames = tr->frames + tr->pad_frames;
+	return 0;
+}
+
+int cue_parse(const char *cue_path, cue_disc_t *disc, char *errbuf, size_t errlen) {
+	if (ends_with_ci(cue_path, ".iso")) {
+		return iso_parse(cue_path, disc, errbuf, errlen);
+	}
+
+	memset(disc, 0, sizeof(*disc));
+	snprintf(disc->cue_path, sizeof(disc->cue_path), "%s", cue_path);
+	split_path_and_name(cue_path, disc, ".cue");
 
 	FILE *fp = fopen(cue_path, "r");
 	if (!fp) {
@@ -354,8 +425,14 @@ static int scan_walk(const char *dir_path, int recursive, cue_list_t *list) {
 	DIR *d = opendir(dir_path);
 	if (!d) return -1;
 
+	cue_list_t local_cues;
+	cue_list_t local_isos;
+	memset(&local_cues, 0, sizeof(local_cues));
+	memset(&local_isos, 0, sizeof(local_isos));
+
 	struct dirent *ent;
 	char child[CUE_PATH_MAX];
+	int rc = 0;
 	while ((ent = readdir(d)) != NULL) {
 		if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
 		if (ent->d_name[0] == '.') continue; // skip hidden dirs like .chd_accel
@@ -368,15 +445,54 @@ static int scan_walk(const char *dir_path, int recursive, cue_list_t *list) {
 			if (recursive) {
 				scan_walk(child, recursive, list);
 			}
-		} else if (S_ISREG(st.st_mode) && ends_with_ci(ent->d_name, ".cue")) {
-			if (cue_list_push(list, child) != 0) {
-				closedir(d);
-				return -1;
+		} else if (S_ISREG(st.st_mode)) {
+			if (ends_with_ci(ent->d_name, ".cue")) {
+				if (cue_list_push(&local_cues, child) != 0) { rc = -1; break; }
+			} else if (ends_with_ci(ent->d_name, ".iso")) {
+				if (cue_list_push(&local_isos, child) != 0) { rc = -1; break; }
 			}
 		}
 	}
 	closedir(d);
-	return 0;
+
+	if (rc == 0) {
+		// Push all .cue files in this directory
+		for (size_t i = 0; i < local_cues.count; i++) {
+			if (cue_list_push(list, local_cues.paths[i]) != 0) { rc = -1; break; }
+		}
+	}
+
+	// Push standalone .iso files (skip any .iso already referenced by a .cue in this folder)
+	if (rc == 0 && local_isos.count > 0) {
+		uint8_t *iso_owned = (uint8_t *)calloc(local_isos.count, 1);
+		if (!iso_owned) {
+			rc = -1;
+		} else {
+			for (size_t c = 0; c < local_cues.count; c++) {
+				cue_disc_t tmp_disc;
+				char dummy_err[128];
+				if (cue_parse(local_cues.paths[c], &tmp_disc, dummy_err, sizeof(dummy_err)) == 0) {
+					for (int f = 0; f < tmp_disc.num_files; f++) {
+						for (size_t k = 0; k < local_isos.count; k++) {
+							if (strcmp(tmp_disc.files[f].path, local_isos.paths[k]) == 0) {
+								iso_owned[k] = 1;
+							}
+						}
+					}
+				}
+			}
+			for (size_t k = 0; k < local_isos.count; k++) {
+				if (!iso_owned[k]) {
+					if (cue_list_push(list, local_isos.paths[k]) != 0) { rc = -1; break; }
+				}
+			}
+			free(iso_owned);
+		}
+	}
+
+	cue_list_free(&local_cues);
+	cue_list_free(&local_isos);
+	return rc;
 }
 
 int cue_scan_dir(const char *root_dir, int recursive, cue_list_t *list) {
@@ -385,7 +501,7 @@ int cue_scan_dir(const char *root_dir, int recursive, cue_list_t *list) {
 	struct stat st;
 	if (stat(root_dir, &st) != 0) return -1;
 	if (S_ISREG(st.st_mode)) {
-		if (ends_with_ci(root_dir, ".cue")) {
+		if (ends_with_ci(root_dir, ".cue") || ends_with_ci(root_dir, ".iso")) {
 			return cue_list_push(list, root_dir);
 		}
 		return -1;

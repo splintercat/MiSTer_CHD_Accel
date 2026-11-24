@@ -6,28 +6,44 @@
 #include <unistd.h>
 
 #include "accel_backend.h"
+#include "cd_ripper.h"
 #include "chd_writer.h"
 #include "cue_parser.h"
+#include "disc_id.h"
 #include "telemetry.h"
 #include "tui.h"
 
 static void usage(const char *prog) {
 	printf(
-		"Usage: %s [options] [target_folder_or_cue]\n"
+		"Usage: %s [options] [target_folder_or_disc]\n"
 		"\n"
 		"Modes:\n"
 		"  (default)              Launch interactive HDMI/Console TUI (keyboard + gamepad)\n"
-		"  --cli <path>           Non-interactive CLI conversion of folder or .cue file\n"
+		"  --cli <path>           Non-interactive CLI conversion of folder, .cue, or .iso\n"
+		"  --rip                  Rip physical CD-ROM from SuperDock directly to .chd\n"
+		"  --rip-info             Identify inserted SuperDock disc & destination without ripping\n"
 		"\n"
-		"Options:\n"
-		"  -r, --recursive        Recursively scan subdirectories for .cue files\n"
+		"Conversion Options:\n"
+		"  -r, --recursive        Recursively scan subdirectories for .cue and .iso files\n"
+		"  --no-recursive         Scan only the target directory\n"
 		"  --audio flac|zstd      Audio track codec: flac (cdfl, default) or zstd (cdzs)\n"
 		"  --hunk-frames 8|4      Frames per hunk: 8 (19584 B, default) or 4 (9792 B)\n"
 		"  --level <1..9>         Zstd compression level for SW backend (default: 3)\n"
-		"  --delete               Delete original .bin/.cue ONLY after verified CHD creation\n"
+		"  --delete               Delete original .bin/.cue/.iso ONLY after verified CHD creation\n"
 		"  --overwrite            Overwrite existing .chd files (default: skip existing)\n"
 		"  --no-verify            Skip libchdr read-back verification (ignored if --delete)\n"
 		"  --sw                   Force ARM/Host software engine (skip FPGA offload)\n"
+		"\n"
+		"SuperDock Rip Options:\n"
+		"  --device <dev>         Optical drive device (default: /dev/sr0)\n"
+		"  --dest <dir>           Override destination base folder (default: auto /media/usb0/games/<Sys>)\n"
+		"  --name <title>         Override game title (skips online Redump lookup)\n"
+		"  --offline              Skip online Redump lookup (use local cache / disc header only)\n"
+		"  --eject                Eject disc tray after verified rip completes\n"
+		"\n"
+		"Launcher Options (chd_converter.sh):\n"
+		"  --restore-menu         Restore MiSTer menu.rbf on exit (default in --cli / --rip)\n"
+		"  --keep-core            Keep chd_accel.rbf loaded after exit\n"
 		"  -h, --help             Show this help\n",
 		prog);
 }
@@ -42,6 +58,154 @@ static void cli_progress_cb(const char *phase, uint32_t done, uint32_t total,
 	fflush(stdout);
 }
 
+static void find_lookup_script(const char *argv0, char *out, size_t out_sz) {
+	struct stat st;
+	const char *mister_default = "/media/fat/Scripts/.chd_accel/chd_lookup.py";
+	if (stat(mister_default, &st) == 0 && S_ISREG(st.st_mode)) {
+		snprintf(out, out_sz, "%s", mister_default);
+		return;
+	}
+	// Try sibling of executable or ../scripts/chd_lookup.py (host dev builds)
+	const char *sl = strrchr(argv0, '/');
+	if (sl) {
+		size_t dlen = (size_t)(sl - argv0);
+		if (dlen > 0 && dlen < 700) {
+			char cand[CUE_PATH_MAX];
+			snprintf(cand, sizeof(cand), "%.*s/chd_lookup.py", (int)dlen, argv0);
+			if (stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
+				snprintf(out, out_sz, "%s", cand);
+				return;
+			}
+			snprintf(cand, sizeof(cand), "%.*s/../scripts/chd_lookup.py", (int)dlen, argv0);
+			if (stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
+				snprintf(out, out_sz, "%s", cand);
+				return;
+			}
+		}
+	}
+	out[0] = '\0';
+}
+
+static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
+                       const char *name_override, int info_only, int force_sw) {
+	printf("============================================================\n");
+	printf("  MiSTer SuperDock Optical Ripper — %s\n", info_only ? "Disc Identify" : "Direct-to-CHD");
+	printf("  Device    : %s\n", cfg->rip_device);
+	if (!info_only) {
+		printf("  Codecs    : cdzs%s | hunk=%u frames | zstd_lvl=%d\n",
+		       cfg->opts.audio_codec == AUDIO_CODEC_FLAC ? ",cdfl" : " (all tracks)",
+		       cfg->opts.frames_per_hunk, cfg->opts.zstd_level);
+		printf("  Safety    : verify=%s | eject=%s\n",
+		       cfg->opts.verify_after ? "ON" : "OFF",
+		       cfg->rip_eject ? "ON" : "OFF");
+		if (accel && (accel->fpga_has_zstd || accel->fpga_has_sha1)) {
+			printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s)\n",
+			       accel->fpga_ver_maj, accel->fpga_ver_min, accel->fpga_lanes,
+			       accel->fpga_has_sha1 ? " + HW SHA-1/CRC16" : "");
+		} else if (accel && accel->fpga_detected) {
+			printf("  Hardware  : FPGA CHDZ v%u.%u (%s -> ARM SW engine)\n",
+			       accel->fpga_ver_maj, accel->fpga_ver_min,
+			       force_sw ? "--sw forced" : "no Zstd lanes");
+		} else {
+			printf("  Hardware  : ARM/Host Software Engine\n");
+		}
+	}
+	printf("============================================================\n");
+
+	cd_drive_t drv;
+	char err[256] = {0};
+	if (cd_drive_open(&drv, cfg->rip_device, err, sizeof(err)) != 0) {
+		fprintf(stderr, "ERROR: %s\n", err);
+		return 1;
+	}
+
+	disc_identity_t id;
+	disc_identify(&drv, &id);
+	if (name_override && name_override[0]) {
+		snprintf(id.resolved_title, sizeof(id.resolved_title), "%s", name_override);
+		snprintf(id.lookup_source, sizeof(id.lookup_source), "User Override");
+		disc_sanitize_names(&id);
+	} else {
+		disc_resolve_title(&id, cfg->lookup_script, !cfg->rip_offline);
+	}
+
+	// Build destination game subfolder:
+	//   auto: /media/usb0/games/<System>/<GameFolder>/<DiscTitle>.chd
+	//   --dest <dir>: <dir>/<GameFolder>/<DiscTitle>.chd
+	char out_dir[CUE_PATH_MAX];
+	if (cfg->rip_dest[0]) {
+		snprintf(out_dir, sizeof(out_dir), "%s/%s", cfg->rip_dest, id.folder_name);
+	} else {
+		struct stat st;
+		const char *groot = "/media/fat/games";
+		if (stat("/media/usb0/games", &st) == 0 && S_ISDIR(st.st_mode)) {
+			groot = "/media/usb0/games";
+		} else if (stat("/media/fat/games", &st) != 0) {
+			groot = ".";
+		}
+		snprintf(out_dir, sizeof(out_dir), "%s/%s/%s", groot, id.mister_folder, id.folder_name);
+	}
+
+	cue_disc_t disc;
+	cd_drive_to_cue_disc(&drv, out_dir, id.resolved_title, &disc);
+
+	printf("  System      : %s (MiSTer folder: %s)\n", id.system_name, id.mister_folder);
+	printf("  Serial      : %s\n", id.serial[0] ? id.serial : "(none)");
+	if (id.volume_id[0]) {
+		printf("  Volume ID   : %s\n", id.volume_id);
+	}
+	printf("  Game Title  : %s  [%s]\n", id.resolved_title, id.lookup_source);
+	printf("  Subfolder   : %s\n", out_dir);
+	printf("  Output CHD  : %s/%s.chd\n", out_dir, id.resolved_title);
+	printf("  Disc Layout : %d track(s) | %u frames (%.2f MiB raw)\n",
+	       disc.num_tracks, disc.total_frames,
+	       (double)((uint64_t)disc.total_frames * 2448ULL) / (1024.0 * 1024.0));
+	for (int i = 0; i < disc.num_tracks; i++) {
+		const cue_track_t *tr = &disc.tracks[i];
+		printf("    Track %02d : %-9s | start LBA %6u | %6u frames (pregap %u)\n",
+		       tr->track_num, cue_track_type_str(tr->type),
+		       drv.track_start_lba[i], tr->frames, tr->pregap_frames);
+	}
+	printf("------------------------------------------------------------\n");
+
+	if (info_only) {
+		cd_drive_close(&drv);
+		return 0;
+	}
+
+	chd_telemetry_t dt;
+	char out_chd[CUE_PATH_MAX];
+	chd_convert_result_t r = chd_rip_disc(
+		&drv, &disc, &cfg->opts, accel, &dt,
+		cli_progress_cb, NULL,
+		out_chd, sizeof(out_chd), err, sizeof(err));
+	printf("\n");
+
+	uint32_t rec = drv.recovered_sectors;
+	uint32_t gap = drv.blanked_gap_sectors;
+	cd_drive_close(&drv);
+
+	if (r == CONVERT_OK) {
+		printf("  [OK] Ripped & Verified: %s\n", out_chd);
+		if (rec > 0 || gap > 0) {
+			printf("  [INFO] Optical notes: %u retried sector(s), %u boundary gap sector(s) blanked\n",
+			       rec, gap);
+		}
+		telemetry_print_report(stdout, id.resolved_title, &dt);
+		if (cfg->rip_eject) {
+			printf("  [INFO] Ejecting disc from %s...\n", cfg->rip_device);
+			cd_drive_eject(cfg->rip_device);
+		}
+		return 0;
+	} else if (r == CONVERT_SKIPPED_EXISTS) {
+		printf("  [SKIP] Already exists: %s (pass --overwrite to re-rip)\n", out_chd);
+		return 0;
+	} else {
+		fprintf(stderr, "  [FAIL] %s\n", err);
+		return 1;
+	}
+}
+
 int main(int argc, char **argv) {
 	chd_app_config_t cfg;
 	memset(&cfg, 0, sizeof(cfg));
@@ -52,10 +216,14 @@ int main(int argc, char **argv) {
 	cfg.opts.verify_after      = 1;
 	cfg.opts.delete_originals  = 0;
 	cfg.opts.overwrite         = 0;
+	snprintf(cfg.rip_device, sizeof(cfg.rip_device), "/dev/sr0");
+	find_lookup_script(argv[0], cfg.lookup_script, sizeof(cfg.lookup_script));
 
-	// Default target directory on MiSTer / SuperStation One
+	// Default target directory on MiSTer / SuperStation One (prefer SuperDock SSD)
 	struct stat st;
-	if (stat("/media/fat/games", &st) == 0 && S_ISDIR(st.st_mode)) {
+	if (stat("/media/usb0/games", &st) == 0 && S_ISDIR(st.st_mode)) {
+		snprintf(cfg.target_dir, sizeof(cfg.target_dir), "/media/usb0/games");
+	} else if (stat("/media/fat/games", &st) == 0 && S_ISDIR(st.st_mode)) {
 		snprintf(cfg.target_dir, sizeof(cfg.target_dir), "/media/fat/games");
 	} else if (stat("/media/fat", &st) == 0 && S_ISDIR(st.st_mode)) {
 		snprintf(cfg.target_dir, sizeof(cfg.target_dir), "/media/fat");
@@ -63,8 +231,11 @@ int main(int argc, char **argv) {
 		snprintf(cfg.target_dir, sizeof(cfg.target_dir), ".");
 	}
 
-	int cli_mode = 0;
-	int force_sw = 0;
+	int cli_mode  = 0;
+	int rip_mode  = 0;
+	int rip_info  = 0;
+	int force_sw  = 0;
+	char name_override[256] = {0};
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -75,6 +246,21 @@ int main(int argc, char **argv) {
 			if (i + 1 < argc && argv[i + 1][0] != '-') {
 				snprintf(cfg.target_dir, sizeof(cfg.target_dir), "%s", argv[++i]);
 			}
+		} else if (strcmp(argv[i], "--rip") == 0) {
+			rip_mode = 1;
+		} else if (strcmp(argv[i], "--rip-info") == 0) {
+			rip_mode = 1;
+			rip_info = 1;
+		} else if (strcmp(argv[i], "--device") == 0 && i + 1 < argc) {
+			snprintf(cfg.rip_device, sizeof(cfg.rip_device), "%s", argv[++i]);
+		} else if (strcmp(argv[i], "--dest") == 0 && i + 1 < argc) {
+			snprintf(cfg.rip_dest, sizeof(cfg.rip_dest), "%s", argv[++i]);
+		} else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
+			snprintf(name_override, sizeof(name_override), "%s", argv[++i]);
+		} else if (strcmp(argv[i], "--offline") == 0) {
+			cfg.rip_offline = 1;
+		} else if (strcmp(argv[i], "--eject") == 0) {
+			cfg.rip_eject = 1;
 		} else if (strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--recursive") == 0) {
 			cfg.recursive = 1;
 		} else if (strcmp(argv[i], "--no-recursive") == 0) {
@@ -108,10 +294,21 @@ int main(int argc, char **argv) {
 		}
 	}
 
+	// Fast path for --rip-info: no FPGA/accelerator init needed
+	if (rip_mode && rip_info) {
+		return run_rip_cli(&cfg, NULL, name_override, 1, force_sw);
+	}
+
 	accel_backend_t accel;
 	if (accel_init_ex(&accel, cfg.opts.zstd_level, force_sw) != 0) {
 		fprintf(stderr, "ERROR: Failed to initialize accelerator backend\n");
 		return 1;
+	}
+
+	if (rip_mode) {
+		int rc = run_rip_cli(&cfg, &accel, name_override, 0, force_sw);
+		accel_free(&accel);
+		return rc;
 	}
 
 	if (!cli_mode) {
@@ -150,7 +347,7 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 
-	printf("Found %zu .cue file(s).\n\n", list.count);
+	printf("Found %zu disc image(s) (.cue/.iso).\n\n", list.count);
 	chd_telemetry_t batch_t;
 	telemetry_reset(&batch_t);
 
@@ -160,7 +357,7 @@ int main(int argc, char **argv) {
 		cue_disc_t disc;
 		char err[256] = {0};
 		if (cue_parse(list.paths[i], &disc, err, sizeof(err)) != 0) {
-			fprintf(stderr, "  [FAIL] CUE parse error: %s\n\n", err);
+			fprintf(stderr, "  [FAIL] CUE/ISO parse error: %s\n\n", err);
 			fail_cnt++;
 			continue;
 		}

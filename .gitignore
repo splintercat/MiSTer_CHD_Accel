@@ -23,4 +23,14 @@ sim/obj_dir/
 sim/*.vcd
 sim/*.fst
 sw/build/
+sw/build_host/
 dist/
+
+# Python bytecode & runtime lookup cache
+__pycache__/
+*.py[cod]
+sw/scripts/cache/
+
+# Editor swap files
+*.swp
+*.swo

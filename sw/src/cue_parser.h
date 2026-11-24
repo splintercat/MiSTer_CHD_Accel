@@ -42,12 +42,13 @@ typedef struct {
 	char        cue_path[CUE_PATH_MAX];
 	char        base_dir[CUE_PATH_MAX];
 	char        disc_name[256];
+	int         is_iso;             // 1 if parsed directly from a standalone .iso file
 	cue_file_t  files[CUE_MAX_FILES];
 	int         num_files;
 	cue_track_t tracks[CUE_MAX_TRACKS];
 	int         num_tracks;
 	uint32_t    total_frames;       // sum of (frames + pad_frames)
-	uint64_t    total_source_bytes; // sum of .bin sizes
+	uint64_t    total_source_bytes; // sum of .bin/.iso sizes
 } cue_disc_t;
 
 typedef struct {
@@ -56,11 +57,12 @@ typedef struct {
 	size_t  cap;
 } cue_list_t;
 
-// Parse a .cue sheet and validate all referenced .bin files exist.
+// Parse a .cue sheet (or standalone .iso image) and validate all referenced files exist.
 // Returns 0 on success, -1 on error (with reason written to errbuf).
 int cue_parse(const char *cue_path, cue_disc_t *disc, char *errbuf, size_t errlen);
 
-// Recursively (or non-recursively) find all *.cue files under root_dir, sorted alphabetically.
+// Recursively (or non-recursively) find all *.cue and standalone *.iso files under root_dir,
+// sorted alphabetically. Any .iso already referenced by a .cue in the same folder is skipped.
 int  cue_scan_dir(const char *root_dir, int recursive, cue_list_t *list);
 void cue_list_free(cue_list_t *list);
 

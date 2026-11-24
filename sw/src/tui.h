@@ -6,6 +6,11 @@
 
 typedef struct {
 	char              target_dir[CUE_PATH_MAX];
+	char              rip_device[256];
+	char              rip_dest[CUE_PATH_MAX];
+	char              lookup_script[CUE_PATH_MAX];
+	int               rip_offline;
+	int               rip_eject;
 	int               recursive;
 	chd_convert_opts_t opts;
 } chd_app_config_t;
