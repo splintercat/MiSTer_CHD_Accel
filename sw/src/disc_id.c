@@ -3,14 +3,18 @@
 
 #include <ctype.h>
 #include <fcntl.h>
+#include <scsi/sg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#include "sha1.h"
 
 static uint32_t get_le32(const uint8_t *p) {
 	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -148,6 +152,110 @@ static void set_system(disc_identity_t *id, disc_system_t sys,
 	snprintf(id->mister_folder, sizeof(id->mister_folder), "%s", folder);
 }
 
+// Compute official MusicBrainz DiscID from an Audio CD's TOC (only called for SYS_AUDIO_CD)
+static void compute_musicbrainz_discid(const cd_drive_t *drv, char *discid_out, size_t out_sz) {
+	char toc_hex[816];
+	int pos = snprintf(toc_hex, sizeof(toc_hex), "%02X%02X%08X",
+	                   1U, (unsigned)drv->num_tracks, (unsigned)(drv->leadout_lba + 150U));
+	for (int i = 0; i < 99; i++) {
+		uint32_t off = (i < drv->num_tracks) ? (drv->track_start_lba[i] + 150U) : 0U;
+		pos += snprintf(toc_hex + pos, sizeof(toc_hex) - (size_t)pos, "%08X", (unsigned)off);
+	}
+
+	sha1_ctx_t ctx;
+	uint8_t digest[20];
+	sha1_init(&ctx);
+	sha1_update(&ctx, (const uint8_t *)toc_hex, (size_t)pos);
+	sha1_final(&ctx, digest);
+
+	// MusicBrainz Base64 alphabet: standard base64 with '+'->'.', '/'->'_', '='->'-'
+	static const char b64[65] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._";
+	char enc[32];
+	size_t o = 0;
+	for (size_t i = 0; i < 20; i += 3) {
+		uint32_t v = ((uint32_t)digest[i] << 16);
+		if (i + 1 < 20) v |= ((uint32_t)digest[i + 1] << 8);
+		if (i + 2 < 20) v |= (uint32_t)digest[i + 2];
+		enc[o++] = b64[(v >> 18) & 0x3FU];
+		enc[o++] = b64[(v >> 12) & 0x3FU];
+		enc[o++] = (i + 1 < 20) ? b64[(v >> 6) & 0x3FU] : '-';
+		enc[o++] = (i + 2 < 20) ? b64[v & 0x3FU] : '-';
+	}
+	enc[o] = '\0';
+	snprintf(discid_out, out_sz, "%s", enc);
+}
+
+// Read on-disc CD-Text (SCSI READ TOC 0x43, format 0x05) for album title & performer.
+// Strictly only invoked when the disc has already been identified as an Audio CD.
+static int read_audio_cdtext(cd_drive_t *drv, char *artist_out, size_t artist_sz,
+                             char *album_out, size_t album_sz) {
+	artist_out[0] = '\0';
+	album_out[0]  = '\0';
+	if (!drv || drv->fd < 0) return -1;
+
+	uint8_t buf[4096];
+	memset(buf, 0, sizeof(buf));
+	uint8_t cdb[10];
+	memset(cdb, 0, sizeof(cdb));
+	cdb[0] = 0x43; // READ TOC/PMA/ATIP
+	cdb[2] = 0x05; // Format 0x05: CD-TEXT
+	cdb[7] = (uint8_t)((sizeof(buf) >> 8) & 0xFFU);
+	cdb[8] = (uint8_t)(sizeof(buf) & 0xFFU);
+
+	uint8_t sense[32];
+	memset(sense, 0, sizeof(sense));
+	sg_io_hdr_t io;
+	memset(&io, 0, sizeof(io));
+	io.interface_id    = 'S';
+	io.dxfer_direction = SG_DXFER_FROM_DEV;
+	io.cmd_len         = sizeof(cdb);
+	io.mx_sb_len       = sizeof(sense);
+	io.dxfer_len       = sizeof(buf);
+	io.dxferp          = buf;
+	io.cmdp            = cdb;
+	io.sbp             = sense;
+	io.timeout         = 5000;
+
+	if (ioctl(drv->fd, SG_IO, &io) < 0 || (io.info & SG_INFO_OK_MASK) != SG_INFO_OK) {
+		return -1;
+	}
+
+	uint16_t data_len = (uint16_t)(((uint16_t)buf[0] << 8) | buf[1]);
+	if (data_len < 20) return -1;
+	size_t total = (size_t)data_len + 2U;
+	if (total > sizeof(buf)) total = sizeof(buf);
+
+	// Accumulate track-0 (album-level) strings for pack types 0x80 (Title) and 0x81 (Performer)
+	uint8_t raw_album[256], raw_artist[256];
+	size_t al_len = 0, ar_len = 0;
+	int al_done = 0, ar_done = 0;
+
+	for (size_t off = 4; off + 18 <= total; off += 18) {
+		const uint8_t *pk = buf + off;
+		uint8_t ptype = pk[0];
+		uint8_t id2   = pk[1] & 0x7FU;      // track number (0 = disc/album)
+		uint8_t blk   = (pk[3] >> 4) & 0x07U; // language block (0 = primary)
+		uint8_t dbcc  = (pk[3] >> 7) & 0x01U; // double-byte char flag
+		if (blk != 0 || dbcc != 0 || id2 != 0) continue;
+
+		if (ptype == 0x80 && !al_done) {
+			for (int j = 4; j < 16; j++) {
+				if (pk[j] == 0x00) { al_done = 1; break; }
+				if (al_len + 1 < sizeof(raw_album)) raw_album[al_len++] = pk[j];
+			}
+		} else if (ptype == 0x81 && !ar_done) {
+			for (int j = 4; j < 16; j++) {
+				if (pk[j] == 0x00) { ar_done = 1; break; }
+				if (ar_len + 1 < sizeof(raw_artist)) raw_artist[ar_len++] = pk[j];
+			}
+		}
+	}
+
+	if (al_len > 0) copy_trimmed_ascii(raw_album, al_len, album_out, album_sz);
+	if (ar_len > 0) copy_trimmed_ascii(raw_artist, ar_len, artist_out, artist_sz);
+	return (album_out[0] != '\0' || artist_out[0] != '\0') ? 0 : -1;
+}
+
 int disc_identify(cd_drive_t *drv, disc_identity_t *id_out) {
 	memset(id_out, 0, sizeof(*id_out));
 	id_out->num_tracks = drv->num_tracks;
@@ -165,8 +273,31 @@ int disc_identify(cd_drive_t *drv, disc_identity_t *id_out) {
 
 	if (data_idx < 0) {
 		set_system(id_out, SYS_AUDIO_CD, "Audio CD (CD-DA)", "AudioCD");
-		snprintf(id_out->internal_title, sizeof(id_out->internal_title),
-		         "Audio CD (%d Tracks)", drv->num_tracks);
+		// Compute MusicBrainz DiscID + serialize TOC offsets for online lookup
+		compute_musicbrainz_discid(drv, id_out->serial, sizeof(id_out->serial));
+		size_t tpos = (size_t)snprintf(id_out->audio_toc, sizeof(id_out->audio_toc),
+		                               "%u", (unsigned)(drv->leadout_lba + 150U));
+		for (int i = 0; i < drv->num_tracks && tpos + 12 < sizeof(id_out->audio_toc); i++) {
+			tpos += (size_t)snprintf(id_out->audio_toc + tpos, sizeof(id_out->audio_toc) - tpos,
+			                         " %u", (unsigned)(drv->track_start_lba[i] + 150U));
+		}
+
+		// Try offline on-disc CD-Text first (only for Audio CDs)
+		char artist[128], album[128];
+		if (read_audio_cdtext(drv, artist, sizeof(artist), album, sizeof(album)) == 0) {
+			id_out->has_cdtext = 1;
+			if (artist[0] && album[0]) {
+				snprintf(id_out->internal_title, sizeof(id_out->internal_title),
+				         "%.58s - %.64s", artist, album);
+			} else if (album[0]) {
+				snprintf(id_out->internal_title, sizeof(id_out->internal_title), "%s", album);
+			} else {
+				snprintf(id_out->internal_title, sizeof(id_out->internal_title), "%s", artist);
+			}
+		} else {
+			snprintf(id_out->internal_title, sizeof(id_out->internal_title),
+			         "Audio CD (%d Tracks)", drv->num_tracks);
+		}
 		return 0;
 	}
 
@@ -352,7 +483,8 @@ void disc_resolve_title(disc_identity_t *id, const char *lookup_script_path, int
 	// Default fallback title before online lookup
 	if (id->internal_title[0]) {
 		snprintf(id->resolved_title, sizeof(id->resolved_title), "%s", id->internal_title);
-		snprintf(id->lookup_source, sizeof(id->lookup_source), "Disc Header");
+		snprintf(id->lookup_source, sizeof(id->lookup_source), "%s",
+		         id->has_cdtext ? "CD-Text" : "Disc Header");
 	} else if (id->volume_id[0]) {
 		snprintf(id->resolved_title, sizeof(id->resolved_title), "%s", id->volume_id);
 		snprintf(id->lookup_source, sizeof(id->lookup_source), "ISO9660 Volume");
@@ -367,7 +499,7 @@ void disc_resolve_title(disc_identity_t *id, const char *lookup_script_path, int
 	// Invoke chd_lookup.py (via fork+exec pipe, no shell injection!) if present
 	struct stat st;
 	if (lookup_script_path && lookup_script_path[0] && stat(lookup_script_path, &st) == 0 &&
-	    id->system != SYS_UNKNOWN && id->system != SYS_AUDIO_CD) {
+	    id->system != SYS_UNKNOWN) {
 		int pfd[2];
 		if (pipe(pfd) == 0) {
 			pid_t pid = fork();
@@ -384,7 +516,7 @@ void disc_resolve_title(disc_identity_t *id, const char *lookup_script_path, int
 				snprintf(size_str, sizeof(size_str), "%llu", (unsigned long long)id->data_track_bytes);
 				snprintf(trk_str, sizeof(trk_str), "%d", id->num_tracks);
 
-				const char *argv[16];
+				const char *argv[20];
 				int a = 0;
 				argv[a++] = "python3";
 				argv[a++] = lookup_script_path;
@@ -398,6 +530,10 @@ void disc_resolve_title(disc_identity_t *id, const char *lookup_script_path, int
 				argv[a++] = size_str;
 				argv[a++] = "--tracks";
 				argv[a++] = trk_str;
+				if (id->system == SYS_AUDIO_CD && id->audio_toc[0]) {
+					argv[a++] = "--toc";
+					argv[a++] = id->audio_toc;
+				}
 				if (!allow_online) argv[a++] = "--offline";
 				argv[a++] = NULL;
 				execvp("python3", (char *const *)argv);

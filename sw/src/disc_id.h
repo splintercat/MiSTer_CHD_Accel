@@ -30,6 +30,8 @@ typedef struct {
 	char          lookup_source[64];  // e.g. "Redump Online", "Redump Cache", "Disc Header", "Volume Label"
 	uint64_t      data_track_bytes;   // Track 1 (or first data track) raw 2352-byte size for revision disambiguation
 	int           num_tracks;
+	int           has_cdtext;         // 1 if internal_title came from on-disc CD-Text (Audio CD only)
+	char          audio_toc[1024];    // Audio CD only: "<leadout+150> <t1+150> ... <tn+150>" for MusicBrainz/GnuDB
 } disc_identity_t;
 
 // Inspect the inserted optical disc via `drv` to identify console system, serial, and internal title.

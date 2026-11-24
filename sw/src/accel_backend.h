@@ -99,6 +99,7 @@ int accel_read_osd(accel_backend_t *b, uint16_t *osd_out, uint8_t *trigs_out);
 int accel_read_osd_pad(accel_backend_t *b,
                        uint16_t *osd_out, uint8_t *trigs_out,
                        uint16_t *joy_live_out, uint16_t *joy_edge_out);
+int accel_write_osd(accel_backend_t *b, uint16_t osd_val);
 int accel_fpga_alive(accel_backend_t *b);
 
 // Diagnostic benchmark helper (used by chd_probe to measure pure DDR3 burst copy MB/s)

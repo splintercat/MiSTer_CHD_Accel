@@ -33,6 +33,7 @@ static constexpr uint32_t CMD_SHA1_UPDATE   = 0x00000021U;
 static constexpr uint32_t CMD_SHA1_FINAL    = 0x00000022U;
 static constexpr uint32_t CMD_VIDEO_WRITE   = 0x00000030U;
 static constexpr uint32_t CMD_READ_OSD      = 0x00000031U;
+static constexpr uint32_t CMD_WRITE_OSD     = 0x00000032U;
 
 struct PendingRead {
     uint64_t ready_cycle;
@@ -201,7 +202,7 @@ int main(int argc, char **argv) {
     uint8_t  lanes = (uint8_t)((ident >> 40) & 0xFF);
     uint8_t  vmin  = (uint8_t)((ident >> 48) & 0xFF);
     uint8_t  vmaj  = (uint8_t)((ident >> 56) & 0xFF);
-    if (magic != 0x4348445AU || vmaj != 1 || vmin != 3 || lanes != 4 || caps != 0x0F) {
+    if (magic != 0x4348445AU || vmaj != 1 || vmin != 4 || lanes != 4 || caps != 0x0F) {
         std::fprintf(stderr, "[FAIL] Bad ident: 0x%016llX\n", (unsigned long long)ident);
         return 1;
     }
@@ -423,6 +424,16 @@ int main(int argc, char **argv) {
         }
         dut->joy_state = 0;
         std::printf("[PASS] CMD_READ_OSD verified (osd_status + sticky rip trigger + live/edge gamepad)\n");
+
+        // Test CMD_WRITE_OSD (masks momentary reset/trigger bits [0],[8],[12] via & 0xEEEE)
+        uint8_t prev_tgl = dut->osd_set_tgl;
+        if (!send_cmd(dut, ddr, seq, CMD_WRITE_OSD, 0x117BULL, 0, st, resp) ||
+            st != 0 || resp != 0x007AULL || dut->osd_set_val != 0x007A || dut->osd_set_tgl == prev_tgl) {
+            std::fprintf(stderr, "[FAIL] CMD_WRITE_OSD mismatch: st=0x%X resp=0x%llX val=0x%X tgl=%u->%u\n",
+                         st, (unsigned long long)resp, dut->osd_set_val, prev_tgl, dut->osd_set_tgl);
+            return 1;
+        }
+        std::printf("[PASS] CMD_WRITE_OSD verified (val=0x007A, trigger/reset bits masked, toggle asserted)\n");
     }
 
     delete dut;

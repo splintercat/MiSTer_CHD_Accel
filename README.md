@@ -90,7 +90,7 @@ A single unified FPGA core (`chd_accel.rbf`) and single ARM binary (`mister-chd-
 - **`Scripts -> chd_ripper`** (`/media/fat/Scripts/chd_ripper.sh`) — Opens directly on the **SuperDock Optical Disc Ripper** HDMI page (auto-scans `/dev/sr0`, resolves Redump title, lets you pick MiSTer Auto / Drive / Explicit destination, and restores `menu.rbf` when you quit).
 
 ### 2. Direct Core Launch (`_Utility -> chd_accel`) & Core OSD Sub-Menus
-Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches the **Neutral Home** HDMI screen (with live-synced settings and access to both Ripper and Converter pages). Pressing the MiSTer OSD button (`F12` / controller Menu) opens two clean sub-menus:
+Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches the **Neutral Home** HDMI screen (with bidirectional live sync between the HDMI UI and MiSTer Core OSD — toggling options in either place updates the other, and **Save Settings** in the Core OSD persists them across reboots). Pressing the MiSTer OSD button (`F12` / controller Menu) opens two clean sub-menus:
 - **`Rip Optical Disc` (P1)** — Rip Drive (`MiSTer Auto` / `USB0` / `SD (fat)`), Eject After Rip, Redump Lookup, and **`Start Disc Rip`** trigger.
 - **`Convert CUE / ISO` (P2)** — Convert Source (`MiSTer Auto` / `USB0` / `SD (fat)`), Recursive Scan, Delete Originals, and **`Start Batch Convert`** trigger.
 - **Top-Level Shared Options** — Audio Codec (`FLAC` / `Zstd`), Hunk Size (`8 frames` / `4 frames`), and `Reset Accelerator`.

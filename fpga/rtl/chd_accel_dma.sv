@@ -41,13 +41,15 @@
 //   0x0000_0031 : CMD_READ_OSD   -> resp_val0 = {22'd0, joy_edge[11:0], joy_live[11:0],
 //                                                trig_conv, trig_rip, osd_status[15:0]}
 //                                   (sticky rising-edge triggers & pad presses auto-cleared on read)
+//   0x0000_0032 : CMD_WRITE_OSD  -> arg0[15:0] pushed to MiSTer Core OSD via hps_io.status_set
+//                                   (masks out momentary reset/trigger bits [0],[8],[12])
 // =============================================================================
 `timescale 1ns/1ps
 
 module chd_accel_dma #(
     parameter [28:0] MAILBOX_WORD_BASE = 29'h0600_0000, // 0x3000_0000 >> 3
     parameter  [7:0] VER_MAJ           = 8'd1,
-    parameter  [7:0] VER_MIN           = 8'd3,
+    parameter  [7:0] VER_MIN           = 8'd4,
     parameter int    NUM_LANES         = 4,             // 1..4 parallel Zstd lanes
     parameter  [7:0] CAPS_FLAGS        = 8'h0F,         // b0=mailbox, b1=zstd, b2=sha1+crc16, b3=hdmi_text
     parameter [15:0] POLL_INTERVAL     = 16'd128        // ~1.28 us @ 100 MHz
@@ -66,9 +68,11 @@ module chd_accel_dma #(
     output logic [7:0]  ddram_be,
     output logic        ddram_we,
 
-    // MiSTer Core OSD switches, unified gamepad/PS2 state & 80x30 HDMI Text VRAM write port
+    // MiSTer Core OSD switches, unified gamepad/PS2 state, OSD writeback & HDMI VRAM port
     input  logic [15:0] osd_status,
     input  logic [11:0] joy_state,
+    output logic [15:0] osd_set_val,
+    output logic        osd_set_tgl,
     output logic        vram_wr_en,
     output logic [9:0]  vram_wr_addr,
     output logic [63:0] vram_wr_data,
@@ -89,6 +93,7 @@ module chd_accel_dma #(
     localparam [31:0] CMD_SHA1_FINAL = 32'h0000_0022;
     localparam [31:0] CMD_VIDEO_WRITE= 32'h0000_0030;
     localparam [31:0] CMD_READ_OSD   = 32'h0000_0031;
+    localparam [31:0] CMD_WRITE_OSD  = 32'h0000_0032;
 
     localparam [31:0] STATUS_OK      = 32'h0000_0000;
     localparam [31:0] STATUS_BAD_ARG = 32'hFFFF_FFFD;
@@ -516,6 +521,8 @@ module chd_accel_dma #(
             joy_sync2         <= 12'd0;
             joy_prev          <= 12'd0;
             joy_edge          <= 12'd0;
+            osd_set_val       <= 16'd0;
+            osd_set_tgl       <= 1'b0;
         end else begin
             osd_sync1         <= osd_status;
             osd_sync2         <= osd_sync1;
@@ -802,6 +809,13 @@ module chd_accel_dma #(
                             osd_trig_rip  <= 1'b0;
                             osd_trig_conv <= 1'b0;
                             joy_edge      <= (joy_sync2 & ~joy_prev);
+                            state         <= S_WR_RESP;
+                        end
+
+                        CMD_WRITE_OSD: begin
+                            osd_set_val   <= cur_arg0[15:0] & 16'hEEFE;
+                            osd_set_tgl   <= ~osd_set_tgl;
+                            resp_val0     <= {48'd0, cur_arg0[15:0] & 16'hEEFE};
                             state         <= S_WR_RESP;
                         end
 

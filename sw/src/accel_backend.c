@@ -28,6 +28,7 @@
 #define CMD_SHA1_FINAL    0x00000022U
 #define CMD_VIDEO_WRITE   0x00000030U
 #define CMD_READ_OSD      0x00000031U
+#define CMD_WRITE_OSD     0x00000032U
 
 #define OFF_IN_BASE       0x01000UL
 #define OFF_OUT_BASE      0x19000UL
@@ -595,6 +596,19 @@ int accel_read_osd_pad(accel_backend_t *b,
 
 int accel_read_osd(accel_backend_t *b, uint16_t *osd_out, uint8_t *trigs_out) {
 	return accel_read_osd_pad(b, osd_out, trigs_out, NULL, NULL);
+}
+
+int accel_write_osd(accel_backend_t *b, uint16_t osd_val) {
+#if defined(__arm__) || defined(__aarch64__)
+	if (!b || !b->fpga_has_video || !b->ddr_map) return -1;
+	if (b->fpga_ver_maj < 1 || (b->fpga_ver_maj == 1 && b->fpga_ver_min < 4)) return -1;
+	if (b->inflight_active) return -1;
+	uint64_t arg0 = (uint64_t)(osd_val & 0xEEFEU);
+	return fpga_exec_cmd(b, CMD_WRITE_OSD, arg0, 0, NULL);
+#else
+	(void)b; (void)osd_val;
+	return -1;
+#endif
 }
 
 int accel_fpga_alive(accel_backend_t *b) {

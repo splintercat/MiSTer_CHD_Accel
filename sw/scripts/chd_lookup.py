@@ -8,12 +8,17 @@ disc serial / track size / internal title to the official Redump game name.
 """
 
 import argparse
+import base64
+import hashlib
+import json
 import os
 import re
 import subprocess
 import sys
+import urllib.parse
 import urllib.request
 
+USER_AGENT = "mister-chd-accel/1.4 (https://github.com/mister-chd-accel)"
 BASE_URL = "https://raw.githubusercontent.com/libretro/libretro-database/master"
 
 SYSTEM_DATS = {
@@ -58,21 +63,30 @@ def norm_title(s: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", s.upper())
 
 
-def fetch_text(url: str) -> str:
-    # Prefer curl on MiSTer Linux (reliable CA bundle + fast)
+def fetch_text(url: str, timeout: int = 25) -> str:
+    # Prefer curl on MiSTer Linux (reliable CA bundle + fast).
+    # Only fall back to urllib if curl binary is missing (avoid double timeout on misses!).
     try:
         res = subprocess.run(
-            ["curl", "-fsSL", "--connect-timeout", "8", "--max-time", "35", url],
+            [
+                "curl", "-fsSL",
+                "-A", USER_AGENT,
+                "--connect-timeout", "5",
+                "--max-time", str(timeout),
+                url,
+            ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             check=True,
         )
         return res.stdout.decode("utf-8", errors="replace")
-    except Exception:
+    except FileNotFoundError:
         pass
+    except Exception:
+        return ""
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "mister-chd-accel/1.0"})
-        with urllib.request.urlopen(req, timeout=25) as r:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read().decode("utf-8", errors="replace")
     except Exception:
         return ""
@@ -262,6 +276,184 @@ def lookup_entry(entries, serial: str, title: str, data_size: int, num_tracks: i
     return None
 
 
+def compute_mb_discid(leadout: int, offsets: list) -> str:
+    """Compute official MusicBrainz DiscID from TOC offsets (all already +150)."""
+    parts = [f"{1:02X}{len(offsets):02X}{leadout:08X}"]
+    for i in range(99):
+        off = offsets[i] if i < len(offsets) else 0
+        parts.append(f"{off:08X}")
+    digest = hashlib.sha1("".join(parts).encode("ascii")).digest()
+    b64 = base64.b64encode(digest).decode("ascii")
+    return b64.replace("+", ".").replace("/", "_").replace("=", "-")
+
+
+def compute_cddb_discid(leadout: int, offsets: list) -> str:
+    """Compute 8-hex-digit FreeDB / GnuDB DiscID from TOC offsets (all +150)."""
+    def digit_sum(n: int) -> int:
+        s = 0
+        while n > 0:
+            s += n % 10
+            n //= 10
+        return s
+
+    n = sum(digit_sum(off // 75) for off in offsets)
+    t = (leadout // 75) - (offsets[0] // 75)
+    discid = ((n % 0xFF) << 24) | (t << 8) | len(offsets)
+    return f"{discid:08x}"
+
+
+def load_audio_cache(cache_path: str) -> dict:
+    cache = {}
+    if not os.path.isfile(cache_path):
+        return cache
+    with open(cache_path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) >= 4:
+                mb_id, cddb_id, src, title = parts[0], parts[1], parts[2], parts[3]
+                if mb_id:
+                    cache[("mb", mb_id)] = (src, title)
+                if cddb_id:
+                    cache[("cddb", cddb_id)] = (src, title)
+    return cache
+
+
+def append_audio_cache(cache_path: str, mb_id: str, cddb_id: str, src: str, title: str):
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    clean_title = title.replace("\t", " ").replace("\r", "").replace("\n", "").strip()
+    with open(cache_path, "a", encoding="utf-8") as f:
+        f.write(f"{mb_id}\t{cddb_id}\t{src}\t{clean_title}\n")
+
+
+def query_musicbrainz(mb_id: str, leadout: int = 0, offsets: list = None):
+    """Query MusicBrainz DiscID WS/2 API (with optional fuzzy TOC fallback) -> 'Artist - Album'."""
+    if not mb_id:
+        return None
+    qs = "inc=artists&fmt=json"
+    if leadout > 0 and offsets:
+        toc_param = "+".join(["1", str(len(offsets)), str(leadout)] + [str(o) for o in offsets])
+        qs = f"toc={toc_param}&{qs}"
+    url = f"https://musicbrainz.org/ws/2/discid/{urllib.parse.quote(mb_id)}?{qs}"
+    text = fetch_text(url, timeout=8)
+    if not text:
+        return None
+    try:
+        data = json.loads(text)
+    except Exception:
+        return None
+
+    releases = data.get("releases") or []
+    if not releases:
+        return None
+
+    def release_rank(rel):
+        status = (rel.get("status") or "").lower()
+        country = (rel.get("country") or "").upper()
+        st_score = 0 if status == "official" else 1
+        c_score = 0 if country in ("US", "XW", "GB", "CA") else 1
+        return (st_score, c_score, len(rel.get("title") or ""))
+
+    releases.sort(key=release_rank)
+    best = releases[0]
+    album = (best.get("title") or "").strip()
+
+    credits = best.get("artist-credit") or []
+    artist_parts = []
+    for ac in credits:
+        if isinstance(ac, dict):
+            name = (ac.get("name") or (ac.get("artist") or {}).get("name") or "").strip()
+            jp = ac.get("joinphrase") or ""
+            if name:
+                artist_parts.append(name + jp)
+    artist = "".join(artist_parts).strip()
+
+    if artist and album:
+        return f"{artist} - {album}"
+    return album or artist or None
+
+
+def query_gnudb(cddb_id: str, leadout: int, offsets: list):
+    """Fallback TOC query against GnuDB (FreeDB) returning 'Artist - Album' or None."""
+    if not cddb_id or not offsets:
+        return None
+    total_sec = leadout // 75
+    off_str = "+".join(str(o) for o in offsets)
+    url = (
+        f"http://gnudb.gnudb.org/~cddb/cddb.cgi?"
+        f"cmd=cddb+query+{cddb_id}+{len(offsets)}+{off_str}+{total_sec}"
+        f"&hello=mister+localhost+mister-chd-accel+1.4&proto=6"
+    )
+    text = fetch_text(url, timeout=4)
+    if not text:
+        return None
+
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return None
+
+    raw_title = None
+    first = lines[0]
+    if first.startswith("200 "):
+        # Format: 200 <category> <discid> <Artist / Album>
+        parts = first.split(" ", 3)
+        if len(parts) >= 4:
+            raw_title = parts[3].strip()
+    elif first.startswith(("210 ", "211 ")):
+        # Multi-match: second line is "<category> <discid> <Artist / Album>"
+        for ln in lines[1:]:
+            if ln == ".":
+                break
+            parts = ln.split(" ", 2)
+            if len(parts) >= 3:
+                raw_title = parts[2].strip()
+                break
+
+    if not raw_title:
+        return None
+    # Convert standard FreeDB "Artist / Album" -> "Artist - Album"
+    if " / " in raw_title:
+        artist, album = raw_title.split(" / ", 1)
+        return f"{artist.strip()} - {album.strip()}"
+    return raw_title
+
+
+def lookup_audiocd(mb_id: str, toc_str: str, cache_path: str, offline: bool):
+    offsets = []
+    leadout = 0
+    if toc_str:
+        nums = [int(x) for x in toc_str.split() if x.isdigit()]
+        if len(nums) >= 2:
+            leadout = nums[0]
+            offsets = nums[1:]
+
+    if not mb_id and offsets and leadout > 0:
+        mb_id = compute_mb_discid(leadout, offsets)
+    cddb_id = compute_cddb_discid(leadout, offsets) if (offsets and leadout > 0) else ""
+
+    cache = load_audio_cache(cache_path)
+    if mb_id and ("mb", mb_id) in cache:
+        _, title = cache[("mb", mb_id)]
+        return ("AudioCD Cache", title)
+    if cddb_id and ("cddb", cddb_id) in cache:
+        _, title = cache[("cddb", cddb_id)]
+        return ("AudioCD Cache", title)
+
+    if offline:
+        return None
+
+    title = query_musicbrainz(mb_id, leadout, offsets)
+    if title:
+        append_audio_cache(cache_path, mb_id, cddb_id, "MusicBrainz", title)
+        return ("MusicBrainz", title)
+
+    title = query_gnudb(cddb_id, leadout, offsets)
+    if title:
+        append_audio_cache(cache_path, mb_id, cddb_id, "GnuDB", title)
+        return ("GnuDB", title)
+
+    return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--system", required=True)
@@ -269,6 +461,7 @@ def main():
     ap.add_argument("--title", default="")
     ap.add_argument("--size", type=int, default=0)
     ap.add_argument("--tracks", type=int, default=0)
+    ap.add_argument("--toc", default="")
     ap.add_argument("--offline", action="store_true")
     ap.add_argument("--cache-dir", default="")
     args = ap.parse_args()
@@ -276,6 +469,14 @@ def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     cache_dir = args.cache_dir or os.path.join(script_dir, "cache")
     cache_path = os.path.join(cache_dir, f"{args.system}.tsv")
+
+    # Audio CD path: strictly only runs when --system AudioCD
+    if args.system == "AudioCD":
+        res = lookup_audiocd(args.serial, args.toc, cache_path, args.offline)
+        if res:
+            print(f"{res[0]}\t{res[1]}")
+            sys.exit(0)
+        sys.exit(1)
 
     source = "Redump Cache"
     entries = load_cache(cache_path)

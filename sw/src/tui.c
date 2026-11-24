@@ -25,6 +25,7 @@
 #define CHD_BUSY_FLAG_PATH    "/var/run/chd_accel.busy"
 #define CHD_WATCHER_OFF_PATH  "/media/fat/Scripts/.chd_accel/disable_watcher"
 #define MISTER_CORENAME_PATH  "/tmp/CORENAME"
+#define OSD_OPTION_MASK       0xEEFEU // masks out momentary reset/trigger bits [0],[8],[12]
 
 static volatile sig_atomic_t s_got_signal = 0;
 
@@ -273,10 +274,58 @@ typedef struct {
 	uint64_t       last_ev_rescan_ms;
 	uint16_t       last_osd;
 	int            osd_valid;
+	int            osd_push_pending;
+	uint16_t       osd_pushed_val;
+	uint64_t       osd_push_until_ms;
 	uint64_t       osd_quiet_until_ms;
 	nav_key_t      pad_hold_dir;
 	uint64_t       pad_repeat_next_ms;
 } input_ctx_t;
+
+static uint16_t tui_pack_osd_bits(const chd_app_config_t *cfg, uint16_t base_osd) {
+	uint16_t v = (uint16_t)(base_osd & OSD_OPTION_MASK);
+	// Clear all shared option bitfields before repacking from cfg
+	v &= (uint16_t)~((3U << 1) | (1U << 3) | (1U << 4) | (1U << 5) |
+	                 (1U << 6) | (1U << 7) | (3U << 9) | (1U << 11));
+
+	// P1O[2:1]: Rip Drive (0=MiSTer Auto, 1=USB0, 2=SD fat)
+	if (cfg->rip_dest_mode == RIP_DEST_DRIVE) {
+		if (strcmp(cfg->rip_drive_root, "/media/usb0") == 0)     v |= (1U << 1);
+		else if (strcmp(cfg->rip_drive_root, "/media/fat") == 0) v |= (2U << 1);
+	}
+	// O[3]: Audio Codec (0=FLAC, 1=Zstd)
+	if (cfg->opts.audio_codec == AUDIO_CODEC_ZSTD) v |= (1U << 3);
+	// O[4]: Hunk Size (0=8 frames, 1=4 frames)
+	if (cfg->opts.frames_per_hunk == 4U)           v |= (1U << 4);
+	// P1O[5]: Eject After Rip (0=Off, 1=On)
+	if (cfg->rip_eject)                            v |= (1U << 5);
+	// P2O[6]: Delete Originals (0=Off, 1=On)
+	if (cfg->opts.delete_originals)                v |= (1U << 6);
+	// P1O[7]: Redump Lookup (0=On, 1=Off)
+	if (cfg->rip_offline)                          v |= (1U << 7);
+	// P2O[10:9]: Convert Source (0=MiSTer Auto, 1=USB0, 2=SD fat)
+	if (strcmp(cfg->target_dir, "/media/usb0/games") == 0 ||
+	    strcmp(cfg->target_dir, "/media/usb0") == 0) {
+		v |= (1U << 9);
+	} else if (strcmp(cfg->target_dir, "/media/fat/games") == 0 ||
+	           strcmp(cfg->target_dir, "/media/fat") == 0) {
+		v |= (2U << 9);
+	}
+	// P2O[11]: Recursive Scan (0=On, 1=Off)
+	if (!cfg->recursive)                           v |= (1U << 11);
+
+	return (uint16_t)(v & OSD_OPTION_MASK);
+}
+
+static void tui_push_osd(input_ctx_t *in, const chd_app_config_t *cfg, accel_backend_t *accel) {
+	if (!accel || !accel->fpga_has_video || !accel_fpga_alive(accel)) return;
+	uint16_t packed = tui_pack_osd_bits(cfg, in->last_osd);
+	if (accel_write_osd(accel, packed) == 0) {
+		in->osd_push_pending  = 1;
+		in->osd_pushed_val    = packed;
+		in->osd_push_until_ms = tui_now_ms() + 800ULL;
+	}
+}
 
 static void input_drain(input_ctx_t *in) {
 	if (in->stdin_is_tty) {
@@ -545,23 +594,48 @@ static nav_key_t tui_wait_event(input_ctx_t *in, chd_app_config_t *cfg,
 			uint16_t osd = 0, joy_live = 0, joy_edge = 0;
 			uint8_t trigs = 0;
 			if (accel_read_osd_pad(accel, &osd, &trigs, &joy_live, &joy_edge) == 0) {
-				int osd_changed = (in->osd_valid && osd != in->last_osd);
-				if (osd_changed) {
-					tui_apply_osd_bits(cfg, osd, in->last_osd, 0, need_rescan_out);
+				uint64_t now = tui_now_ms();
+				uint16_t osd_opts  = (uint16_t)(osd & OSD_OPTION_MASK);
+				uint16_t last_opts = (uint16_t)(in->last_osd & OSD_OPTION_MASK);
+				int osd_changed = 0;
+
+				if (in->osd_push_pending) {
+					if (osd_opts == in->osd_pushed_val) {
+						// Main_MiSTer reflected our HDMI UI writeback!
+						in->last_osd         = osd;
+						in->osd_valid        = 1;
+						in->osd_push_pending = 0;
+					} else if (osd_opts == last_opts && now < in->osd_push_until_ms) {
+						// Still waiting for Main_MiSTer to pick up status_set; ignore stale echo
+					} else {
+						// Either user changed OSD concurrently or writeback timed out
+						in->osd_push_pending = 0;
+						if (in->osd_valid && osd_opts != last_opts) {
+							tui_apply_osd_bits(cfg, osd, in->last_osd, 0, need_rescan_out);
+							osd_changed = 1;
+						}
+						in->last_osd  = osd;
+						in->osd_valid = 1;
+					}
+				} else {
+					if (in->osd_valid && osd_opts != last_opts) {
+						tui_apply_osd_bits(cfg, osd, in->last_osd, 0, need_rescan_out);
+						osd_changed = 1;
+					}
+					in->last_osd  = osd;
+					in->osd_valid = 1;
 				}
-				in->last_osd = osd;
-				in->osd_valid = 1;
 
 				if (allow_osd_triggers && (trigs & ACCEL_OSD_TRIG_RIP)) {
-					in->osd_quiet_until_ms = tui_now_ms() + 900ULL;
+					in->osd_quiet_until_ms = now + 900ULL;
 					return NAV_OSD_TRIG_RIP;
 				}
 				if (allow_osd_triggers && (trigs & ACCEL_OSD_TRIG_CONV)) {
-					in->osd_quiet_until_ms = tui_now_ms() + 900ULL;
+					in->osd_quiet_until_ms = now + 900ULL;
 					return NAV_OSD_TRIG_CONV;
 				}
 				if (osd_changed) {
-					in->osd_quiet_until_ms = tui_now_ms() + 900ULL;
+					in->osd_quiet_until_ms = now + 900ULL;
 					return NAV_OSD_CHANGED;
 				}
 
@@ -1186,8 +1260,8 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 		         cfg->opts.frames_per_hunk,
 		         cfg->opts.frames_per_hunk == 4 ? "9.8 KB, MiSTer fast-seek" : "19.6 KB, chdman std");
 		snprintf(labels[3], sizeof(labels[3]), "Eject After Rip : %s", cfg->rip_eject ? "ON" : "OFF");
-		snprintf(labels[4], sizeof(labels[4]), "Redump Lookup   : %s",
-		         cfg->rip_offline ? "OFF (offline header only)" : "ON (online + local cache)");
+		snprintf(labels[4], sizeof(labels[4]), "Online Lookup   : %s",
+		         cfg->rip_offline ? "OFF (offline header/CD-Text)" : "ON (Redump / MusicBrainz)");
 		snprintf(labels[5], sizeof(labels[5]), "Rescan Optical Drive (%.24s)", cfg->rip_device);
 		snprintf(labels[6], sizeof(labels[6]), "Eject Optical Tray Now (%.22s)%s",
 		         cfg->rip_device, eject_msg);
@@ -1241,16 +1315,21 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 				if (k == NAV_LEFT)       cycle_rip_dest(cfg, -1);
 				else if (k == NAV_RIGHT) cycle_rip_dest(cfg, +1);
 				else if (choose_rip_dest(in, cfg, accel) != 0) return 1;
+				tui_push_osd(in, cfg, accel);
 			} else if (sel == 1) {
 				cfg->opts.audio_codec = (cfg->opts.audio_codec == AUDIO_CODEC_FLAC)
 				                      ? AUDIO_CODEC_ZSTD : AUDIO_CODEC_FLAC;
+				tui_push_osd(in, cfg, accel);
 			} else if (sel == 2) {
 				cfg->opts.frames_per_hunk = (cfg->opts.frames_per_hunk == 8) ? 4 : 8;
+				tui_push_osd(in, cfg, accel);
 			} else if (sel == 3) {
 				cfg->rip_eject = !cfg->rip_eject;
+				tui_push_osd(in, cfg, accel);
 			} else if (sel == 4) {
 				cfg->rip_offline = !cfg->rip_offline;
 				need_disc_scan = 1;
+				tui_push_osd(in, cfg, accel);
 			} else if (sel == 5 && k == NAV_SELECT) {
 				eject_msg[0] = '\0';
 				need_disc_scan = 1;
@@ -1370,20 +1449,25 @@ static int run_page_convert(input_ctx_t *in, chd_app_config_t *cfg,
 					return 1;
 				}
 				need_rescan = 1;
+				tui_push_osd(in, cfg, accel);
 			} else if (sel == 1) {
 				cfg->recursive = !cfg->recursive;
 				need_rescan = 1;
+				tui_push_osd(in, cfg, accel);
 			} else if (sel == 2) {
 				cfg->opts.audio_codec = (cfg->opts.audio_codec == AUDIO_CODEC_FLAC)
 				                      ? AUDIO_CODEC_ZSTD : AUDIO_CODEC_FLAC;
+				tui_push_osd(in, cfg, accel);
 			} else if (sel == 3) {
 				cfg->opts.frames_per_hunk = (cfg->opts.frames_per_hunk == 8) ? 4 : 8;
+				tui_push_osd(in, cfg, accel);
 			} else if (sel == 4) {
 				if (k == NAV_LEFT) cfg->opts.zstd_level = (cfg->opts.zstd_level > 1) ? cfg->opts.zstd_level - 1 : 6;
 				else               cfg->opts.zstd_level = (cfg->opts.zstd_level < 6) ? cfg->opts.zstd_level + 1 : 1;
 				accel->zstd_level = cfg->opts.zstd_level;
 			} else if (sel == 5) {
 				cfg->opts.delete_originals = !cfg->opts.delete_originals;
+				tui_push_osd(in, cfg, accel);
 			} else if (sel == 6 && k == NAV_SELECT) {
 				if (run_convert_batch_now(in, cfg, accel, fpga_banner) != 0) {
 					cue_list_free(&scan);

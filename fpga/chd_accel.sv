@@ -81,11 +81,34 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 	.forced_scandoubler(forced_scandoubler),
 	.buttons(buttons),
 	.status(status),
+	.status_in({status[127:16], osd_set_sys}),
+	.status_set(status_set),
 	.joystick_0(joystick_0),
 	.joystick_1(joystick_1),
 	.joystick_l_analog_0(joystick_l_analog_0),
 	.ps2_key(ps2_key)
 );
+
+// Synchronize ARM -> FPGA OSD writeback (clk_accel -> clk_sys) into hps_io.status_set
+wire [15:0] osd_set_val;
+wire        osd_set_tgl;
+(* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *)
+reg   [2:0] osd_tgl_sync = 3'b000;
+reg  [15:0] osd_set_sys  = 16'd0;
+reg         status_set   = 1'b0;
+always @(posedge clk_sys) begin
+	if (raw_reset) begin
+		osd_tgl_sync <= 3'b000;
+		status_set   <= 1'b0;
+	end else begin
+		osd_tgl_sync <= {osd_tgl_sync[1:0], osd_set_tgl};
+		status_set   <= 1'b0;
+		if (osd_tgl_sync[2] != osd_tgl_sync[1]) begin
+			osd_set_sys <= osd_set_val;
+			status_set  <= 1'b1;
+		end
+	end
+end
 
 // Decode PS/2 keyboard navigation keys from Main_MiSTer (works even when evdev is grabbed!)
 reg       ps2_old_stb = 1'b0;
@@ -178,7 +201,7 @@ assign DDRAM_CLK = clk_accel;
 chd_accel_dma #(
 	.MAILBOX_WORD_BASE(29'h0600_0000), // Physical DDR3 0x3000_0000
 	.VER_MAJ          (8'd1),
-	.VER_MIN          (8'd3),
+	.VER_MIN          (8'd4),
 	.NUM_LANES        (4),
 	.CAPS_FLAGS       (8'h0F),
 	.POLL_INTERVAL    (16'd128)
@@ -198,6 +221,8 @@ chd_accel_dma #(
 
 	.osd_status      (status[15:0]),
 	.joy_state       (pad_state),
+	.osd_set_val     (osd_set_val),
+	.osd_set_tgl     (osd_set_tgl),
 	.vram_wr_en      (vram_wr_en),
 	.vram_wr_addr    (vram_wr_addr),
 	.vram_wr_data    (vram_wr_data),
