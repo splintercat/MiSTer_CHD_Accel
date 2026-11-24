@@ -14,6 +14,22 @@
 #include "telemetry.h"
 #include "tui.h"
 
+static void print_version(void) {
+	printf(
+		"mister-chd-accel v1.5 (MiSTer FPGA Hardware-Accelerated CHD Utility)\n"
+		"License: GNU General Public License v3.0 (GPL-3.0)\n"
+		"This program comes with ABSOLUTELY NO WARRANTY; for details see LICENSE.\n"
+		"This is free software, and you are welcome to redistribute it under\n"
+		"certain conditions (see LICENSE and THIRD_PARTY_LICENSES.txt).\n"
+		"\n"
+		"Third-Party Components:\n"
+		"  - MiSTer FPGA sys/ framework (Alexey Melnikov, Till Harbaum — GPL-3.0/GPL-2.0+)\n"
+		"  - Zstandard / libzstd (Meta Platforms, Inc. — BSD-3-Clause / GPL-2.0)\n"
+		"  - libchdr (Romain Tisserand — BSD-3-Clause; miniz/dr_flac/LZMA — Public Domain/MIT)\n"
+		"  - libFLAC (Josh Coalson, Xiph.Org Foundation — BSD-3-Clause)\n"
+		"  - Metadata lookups: Libretro Redump DATs, MusicBrainz, GnuDB\n");
+}
+
 static void usage(const char *prog) {
 	printf(
 		"Usage: %s [options] [target_folder_or_disc]\n"
@@ -53,6 +69,7 @@ static void usage(const char *prog) {
 		"Launcher Options (chd_converter.sh):\n"
 		"  --restore-menu         Restore MiSTer menu.rbf on exit (default in --cli / --rip)\n"
 		"  --keep-core            Keep chd_accel.rbf loaded after exit\n"
+		"  -V, --version          Show version, GPL-3.0 notice, and third-party attributions\n"
 		"  -h, --help             Show this help\n",
 		prog);
 }
@@ -264,6 +281,10 @@ int main(int argc, char **argv) {
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
 			usage(argv[0]);
+			return 0;
+		} else if (strcmp(argv[i], "-V") == 0 || strcmp(argv[i], "--version") == 0 ||
+		           strcmp(argv[i], "--license") == 0) {
+			print_version();
 			return 0;
 		} else if (strcmp(argv[i], "--ui-home") == 0) {
 			cfg.start_page = TUI_PAGE_HOME;

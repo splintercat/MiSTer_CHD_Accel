@@ -22,6 +22,7 @@ A utility for the **MiSTer FPGA** ecosystem — specifically targeting the **Ret
 ```text
 mister-chd-accel/
 ├── LICENSE                          # GNU General Public License v3.0
+├── THIRD_PARTY_LICENSES.txt         # Full third-party BSD/GPL/MIT attribution notices
 ├── README.md                        # This file
 ├── .gitmodules                      # Third-party git submodules (zstd, libchdr, flac)
 ├── Makefile                         # Unified targets invoked inside the Docker container
@@ -145,7 +146,7 @@ Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches 
 
 ## License & Third-Party Notices
 
-This project is licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for the full text.
+This project is licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for the full text, and [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) for complete third-party license notices (also bundled into `dist/.chd_accel/` and printable via `--version`).
 
 ### Third-Party Components & Metadata Sources
 - **MiSTer FPGA `sys/` Framework** (`fpga/sys/`) — Copyright © Alexey Melnikov, Till Harbaum, and MiSTer contributors (GPL-3.0 / GPL-2.0-or-later).

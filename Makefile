@@ -104,6 +104,12 @@ package:
 	@if [ -f "$(FPGA_DIR)/output_files/$(FPGA_PROJECT).rbf" ]; then \
 		cp "$(FPGA_DIR)/output_files/$(FPGA_PROJECT).rbf" "$(DIST_DIR)/.chd_accel/chd_accel.rbf"; \
 	fi
+	@if [ -f "LICENSE" ]; then \
+		cp "LICENSE" "$(DIST_DIR)/.chd_accel/LICENSE"; \
+	fi
+	@if [ -f "THIRD_PARTY_LICENSES.txt" ]; then \
+		cp "THIRD_PARTY_LICENSES.txt" "$(DIST_DIR)/.chd_accel/THIRD_PARTY_LICENSES.txt"; \
+	fi
 	@echo ">>> [PACKAGE] Done. Contents of $(DIST_DIR)/:"
 	@find "$(DIST_DIR)" -maxdepth 3 -ls
 

@@ -46,23 +46,26 @@ Encoding & Safety:
 Core Lifecycle:
   --restore-menu         Restore MiSTer menu.rbf on exit (default in CLI rip mode)
   --keep-core            Keep chd_accel.rbf loaded after exit
+  -V, --version          Show version, GPL-3.0 notice, and third-party attributions
   -h, --help             Show this help
 
 For CUE / BIN / ISO batch conversion, see: chd_converter.sh --help
 EOF
 }
 
-for arg in "$@"; do
-    if [[ "${arg}" == "-h" || "${arg}" == "--help" ]]; then
-        usage_ripper
-        exit 0
-    fi
-done
-
 CONVERTER_SCRIPT="/media/fat/Scripts/chd_converter.sh"
 if [[ ! -x "${CONVERTER_SCRIPT}" ]]; then
     CONVERTER_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/chd_converter.sh"
 fi
+
+for arg in "$@"; do
+    if [[ "${arg}" == "-h" || "${arg}" == "--help" ]]; then
+        usage_ripper
+        exit 0
+    elif [[ "${arg}" == "-V" || "${arg}" == "--version" || "${arg}" == "--license" ]]; then
+        exec "${CONVERTER_SCRIPT}" --version
+    fi
+done
 
 if [[ ! -x "${CONVERTER_SCRIPT}" ]]; then
     echo "ERROR: Missing companion launcher: ${CONVERTER_SCRIPT}"

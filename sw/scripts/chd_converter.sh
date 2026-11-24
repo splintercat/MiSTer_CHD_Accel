@@ -168,6 +168,27 @@ run_probe() {
     fi
 }
 
+print_version() {
+    cat <<'EOF'
+mister-chd-accel v1.5 (MiSTer FPGA Hardware-Accelerated CHD Utility)
+License: GNU General Public License v3.0 (GPL-3.0)
+This program comes with ABSOLUTELY NO WARRANTY; for details see LICENSE.
+This is free software, and you are welcome to redistribute it under
+certain conditions (see LICENSE and THIRD_PARTY_LICENSES.txt).
+
+Third-Party Components:
+  - MiSTer FPGA sys/ framework (Alexey Melnikov, Till Harbaum — GPL-3.0/GPL-2.0+)
+  - Zstandard / libzstd (Meta Platforms, Inc. — BSD-3-Clause / GPL-2.0)
+  - libchdr (Romain Tisserand — BSD-3-Clause; miniz/dr_flac/LZMA — Public Domain/MIT)
+  - libFLAC (Josh Coalson, Xiph.Org Foundation — BSD-3-Clause)
+  - Metadata lookups: Libretro Redump DATs, MusicBrainz, GnuDB
+EOF
+    if [[ -f "${ASSET_DIR}/LICENSE" ]]; then
+        echo
+        echo "Full license files: ${ASSET_DIR}/LICENSE and ${ASSET_DIR}/THIRD_PARTY_LICENSES.txt"
+    fi
+}
+
 usage_converter() {
     cat <<EOF
 Usage: $(basename "$0") [options] [target_folder_or_file]
@@ -194,6 +215,7 @@ Conversion Options:
 Core Lifecycle:
   --restore-menu         Restore MiSTer menu.rbf on exit (default in --cli mode)
   --keep-core            Keep chd_accel.rbf loaded after exit
+  -V, --version          Show version, GPL-3.0 notice, and third-party attributions
   -h, --help             Show this help
 
 For SuperDock optical disc ripping, see: chd_ripper.sh --help
@@ -202,6 +224,11 @@ EOF
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     usage_converter
+    exit 0
+fi
+
+if [[ "${1:-}" == "-V" || "${1:-}" == "--version" || "${1:-}" == "--license" ]]; then
+    print_version
     exit 0
 fi
 
@@ -236,6 +263,10 @@ for arg in "$@"; do
             ;;
         -h|--help)
             usage_converter
+            exit 0
+            ;;
+        -V|--version|--license)
+            print_version
             exit 0
             ;;
         --sw|--rip-info)
