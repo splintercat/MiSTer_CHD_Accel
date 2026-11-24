@@ -4,17 +4,19 @@
 # =============================================================================
 
 JOBS          ?= $(shell nproc)
+VERSION       ?= 1.5
 FPGA_DIR      := fpga
 FPGA_PROJECT  := chd_accel
 SW_DIR        := sw
 SIM_DIR       := sim
 DIST_DIR      := dist
+RELEASE_ZIP   := $(DIST_DIR)/mister-chd-accel-v$(VERSION).zip
 
 CROSS_COMPILE ?= arm-linux-gnueabihf-
 ARM_CC        := $(CROSS_COMPILE)gcc
 ARM_CXX       := $(CROSS_COMPILE)g++
 
-.PHONY: all fpga arm sim package clean
+.PHONY: all fpga arm sim package release clean
 
 all: sim arm fpga package
 
@@ -114,7 +116,29 @@ package:
 	@find "$(DIST_DIR)" -maxdepth 3 -ls
 
 # -----------------------------------------------------------------------------
-# 5. Clean
+# 5. Build MiSTer SD-Root GitHub Release Archive (unzip to /media/fat/)
+# -----------------------------------------------------------------------------
+release: package
+	@echo ">>> [RELEASE] Building MiSTer SD-root release zip: $(RELEASE_ZIP) ..."
+	@rm -f "$(RELEASE_ZIP)"
+	@python3 -c 'import os, zipfile; \
+		dist = "$(DIST_DIR)"; out = "$(RELEASE_ZIP)"; \
+		zf = zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9); \
+		add = lambda src, arc: zf.write(src, arc) if os.path.isfile(src) else None; \
+		add(os.path.join(dist, "chd_converter.sh"), "Scripts/chd_converter.sh"); \
+		add(os.path.join(dist, "chd_ripper.sh"), "Scripts/chd_ripper.sh"); \
+		acc = os.path.join(dist, ".chd_accel"); \
+		[add(os.path.join(acc, f), "Scripts/.chd_accel/" + f) for f in sorted(os.listdir(acc)) if os.path.isfile(os.path.join(acc, f))]; \
+		add(os.path.join(acc, "chd_accel.rbf"), "_Utility/chd_accel.rbf"); \
+		zf.close(); \
+		zf = zipfile.ZipFile(out, "r"); \
+		[print(f"  {i.file_size:10d}  {i.filename}") for i in zf.infolist()]; \
+		zf.close()'
+	@sha256sum "$(RELEASE_ZIP)"
+	@echo ">>> [RELEASE] Ready to upload: $(RELEASE_ZIP)"
+
+# -----------------------------------------------------------------------------
+# 6. Clean
 # -----------------------------------------------------------------------------
 clean:
 	rm -rf "$(DIST_DIR)" "$(SW_DIR)/build" "$(SIM_DIR)/obj_dir" \

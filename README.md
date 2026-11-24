@@ -79,10 +79,24 @@ mister-chd-accel/
    ./scripts/build.sh arm      # Cross-compile the ARM Linux TUI & host engine
    ./scripts/build.sh fpga     # Compile the Cyclone V .rbf bitstream via Quartus 17.0.2
    ./scripts/build.sh all      # Build everything and stage dist/ for MiSTer
+   ./scripts/build.sh release  # Package dist/ into a MiSTer SD-root release zip
    ```
 7. **Deploy to SuperStationᵒⁿᵉ over SSH**:
    ```bash
    ./scripts/build.sh deploy mister
+   ```
+
+## Installing From a Prebuilt Release Zip
+
+If you downloaded a prebuilt `mister-chd-accel-v*.zip` release archive (no Docker or Quartus required):
+
+1. **Extract the zip directly onto the root of your MiSTer SD card (`/media/fat/`).** This places:
+   - `Scripts/chd_converter.sh`, `Scripts/chd_ripper.sh`, and `Scripts/.chd_accel/*`
+   - `_Utility/chd_accel.rbf`
+2. **Launch immediately** from **`Scripts -> chd_converter`**, **`Scripts -> chd_ripper`**, or over SSH.
+3. *(Optional)* If you also want launching **`_Utility -> chd_accel`** directly from the Core Menu to auto-attach the interactive Neutral Home HDMI UI & Core OSD triggers, run once over SSH:
+   ```bash
+   /media/fat/Scripts/.chd_accel/chd_watcher.sh --install
    ```
 
 ## Usage on MiSTer / SuperStationᵒⁿᵉ

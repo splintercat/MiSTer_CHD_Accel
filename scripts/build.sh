@@ -44,6 +44,7 @@ Commands:
   arm                   Cross-compile the ARM Linux TUI & host engine inside Docker
   fpga                  Compile the Cyclone V .rbf bitstream with Quartus 17.0.2 inside Docker
   all                   Run sim, arm, fpga, and stage dist/ bundle for MiSTer
+  release               Package dist/ into a MiSTer SD-root release zip (dist/mister-chd-accel-v*.zip)
   clean                 Clean build artifacts (fpga/output_files, sim/obj_dir, sw/build, dist)
   shell                 Open an interactive bash shell inside the Docker container
   run <cmd...>          Run an arbitrary command inside the Docker container
@@ -370,6 +371,10 @@ main() {
             require_submodules
             info "Running full build (sim + arm + fpga + package) in container..."
             docker_exec make all
+            ;;
+        release)
+            info "Building MiSTer SD-root release zip..."
+            make -C "${REPO_ROOT}" release "$@"
             ;;
         clean)
             info "Cleaning build outputs..."
