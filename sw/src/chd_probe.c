@@ -290,9 +290,10 @@ int main(int argc, char **argv) {
 	printf("  Magic        : 0x%08X (\"CHDZ\")\n", magic);
 	printf("  Version      : v%u.%u\n", ver_maj, ver_min);
 	printf("  Zstd Lanes   : %u\n", lanes);
-	printf("  Caps Flags   : 0x%02X%s%s\n", flags,
+	printf("  Caps Flags   : 0x%02X%s%s%s\n", flags,
 	       (flags & 0x02) ? " [ZSTD]" : "",
-	       (flags & 0x04) ? " [SHA1+CRC16]" : "");
+	       (flags & 0x04) ? " [SHA1+CRC16]" : "",
+	       (flags & 0x08) ? " [HDMI-TXT]" : "");
 	printf("  Heartbeat    : %" PRIu64 " -> %" PRIu64 " (measured %.2f MHz)\n", hb0, hb1, mhz);
 	printf("------------------------------------------------------------\n");
 

@@ -1221,6 +1221,15 @@ static int verify_chd_file(const char *chd_path,
 				}
 				hw_inflight = 0;
 			}
+			// Safe window (mailbox idle): update live HDMI/CLI verify progress
+			{
+				uint64_t now = telemetry_now_ns();
+				if (progress_cb && (now - last_cb_ns > 200000000ULL)) {
+					telem->verify_ns = now - vt0;
+					progress_cb("VERIFYING", h - B, hdr->hunkcount, telem, progress_userdata);
+					last_cb_ns = now;
+				}
+			}
 			if (accel_sha1_update_submit(accel, vbuf[cur], batch_bytes, 0) != 1) {
 				snprintf(errbuf, errlen, "Verify failed: FPGA SHA-1 submit error");
 				free(vbuf[0]);
@@ -1232,13 +1241,12 @@ static int verify_chd_file(const char *chd_path,
 			cur ^= 1;
 		} else {
 			sha1_update(&sha, vbuf[cur], batch_bytes);
-		}
-
-		uint64_t now = telemetry_now_ns();
-		if (progress_cb && (is_last || now - last_cb_ns > 150000000ULL)) {
-			telem->verify_ns = now - vt0;
-			progress_cb("VERIFYING", h, hdr->hunkcount, telem, progress_userdata);
-			last_cb_ns = now;
+			uint64_t now = telemetry_now_ns();
+			if (progress_cb && (is_last || now - last_cb_ns > 150000000ULL)) {
+				telem->verify_ns = now - vt0;
+				progress_cb("VERIFYING", h, hdr->hunkcount, telem, progress_userdata);
+				last_cb_ns = now;
+			}
 		}
 	}
 
@@ -1259,6 +1267,10 @@ static int verify_chd_file(const char *chd_path,
 			free(vbuf[1]);
 			chd_close(chd);
 			return -1;
+		}
+		if (progress_cb) {
+			telem->verify_ns = telemetry_now_ns() - vt0;
+			progress_cb("VERIFYING", hdr->hunkcount, hdr->hunkcount, telem, progress_userdata);
 		}
 	} else {
 		sha1_final(&sha, actual_rawsha1);
@@ -1764,6 +1776,16 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 			inflight = NULL;
 		}
 
+		// Safe window (FPGA mailbox is idle between STAGE B collect and STAGE C/D):
+		// update live HDMI/CLI progress!
+		{
+			uint64_t now = telemetry_now_ns();
+			if (progress_cb && (now - last_cb_ns > 200000000ULL)) {
+				progress_cb(cd_drv ? "RIPPING" : "CONVERTING", telem_out->hunks_done, total_hunks, telem_out, progress_userdata);
+				last_cb_ns = now;
+			}
+		}
+
 		// -----------------------------------------------------------------
 		// STAGE C: FPGA mailbox is now free -> run SHA-1 + 4x CRC-16 for `cur`
 		// -----------------------------------------------------------------
@@ -1853,9 +1875,9 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		}
 
 		h_base += B;
-		{
+		if (inflight == NULL) {
 			uint64_t now = telemetry_now_ns();
-			if (progress_cb && (h_base == total_hunks || now - last_cb_ns > 150000000ULL)) {
+			if (progress_cb && (h_base == total_hunks || now - last_cb_ns > 200000000ULL)) {
 				progress_cb(cd_drv ? "RIPPING" : "CONVERTING", telem_out->hunks_done, total_hunks, telem_out, progress_userdata);
 				last_cb_ns = now;
 			}

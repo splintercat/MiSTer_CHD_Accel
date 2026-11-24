@@ -1,4 +1,6 @@
 set_global_assignment -name SEARCH_PATH rtl
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/font8x16_rom.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/text_vram.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/status_video.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/crc16_ccitt.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/sha1_stream.sv

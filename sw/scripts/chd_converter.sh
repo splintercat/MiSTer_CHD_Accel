@@ -160,6 +160,7 @@ on_exit() {
 }
 trap on_exit EXIT
 
+# Auto-load chd_accel.rbf (v1.1 renders the 80x30 TUI & live dashboard directly on HDMI/CRT!)
 if [[ "${USE_FPGA}" -eq 1 && -x "${PROBE_BIN}" && -f "${RBF_PATH}" ]]; then
     if ! "${PROBE_BIN}" --quiet 2>/dev/null; then
         if send_mister_cmd "load_core ${RBF_PATH}"; then

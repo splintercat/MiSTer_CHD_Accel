@@ -23,6 +23,7 @@ static constexpr uint32_t WORD_IN_BASE      = 512U;
 static constexpr uint32_t WORD_OUT_BASE     = 12800U;
 static constexpr uint32_t WORD_SLOT_STEP    = 3072U;
 static constexpr uint32_t WORD_SHA_BASE     = 25088U;
+static constexpr uint32_t WORD_VID_BASE     = 35328U;
 
 static constexpr uint32_t CMD_PING_XOR      = 0x00000001U;
 static constexpr uint32_t CMD_ADD_ONE       = 0x00000002U;
@@ -30,6 +31,8 @@ static constexpr uint32_t CMD_ZSTD_BATCH    = 0x00000010U;
 static constexpr uint32_t CMD_SHA1_INIT     = 0x00000020U;
 static constexpr uint32_t CMD_SHA1_UPDATE   = 0x00000021U;
 static constexpr uint32_t CMD_SHA1_FINAL    = 0x00000022U;
+static constexpr uint32_t CMD_VIDEO_WRITE   = 0x00000030U;
+static constexpr uint32_t CMD_READ_OSD      = 0x00000031U;
 
 struct PendingRead {
     uint64_t ready_cycle;
@@ -38,6 +41,7 @@ struct PendingRead {
 
 struct DdrSim {
     std::vector<uint64_t> mem;
+    std::vector<uint64_t> vram;
     std::deque<PendingRead> rd_q;
     uint64_t cyc = 0;
 
@@ -46,7 +50,7 @@ struct DdrSim {
     uint32_t wr_addr   = 0;
     uint32_t wr_rem    = 0;
 
-    DdrSim() : mem(DDR_WIN_WORDS, 0) {}
+    DdrSim() : mem(DDR_WIN_WORDS, 0), vram(1024, 0) {}
 
     void write_bytes(uint32_t word_off, const uint8_t *src, size_t len) {
         size_t nwords = (len + 7) / 8;
@@ -79,6 +83,11 @@ struct DdrSim {
         } else {
             dut->ddram_dout       = 0;
             dut->ddram_dout_ready = 0;
+        }
+
+        // Capture 80x30 HDMI Text VRAM writes on posedge
+        if (dut->vram_wr_en && dut->vram_wr_addr < 1024) {
+            vram[dut->vram_wr_addr] = dut->vram_wr_data;
         }
 
         // Evaluate combinational before clock edge
@@ -190,7 +199,7 @@ int main(int argc, char **argv) {
     uint8_t  lanes = (uint8_t)((ident >> 40) & 0xFF);
     uint8_t  vmin  = (uint8_t)((ident >> 48) & 0xFF);
     uint8_t  vmaj  = (uint8_t)((ident >> 56) & 0xFF);
-    if (magic != 0x4348445AU || vmaj != 1 || vmin != 0 || lanes != 4 || caps != 0x07) {
+    if (magic != 0x4348445AU || vmaj != 1 || vmin != 1 || lanes != 4 || caps != 0x0F) {
         std::fprintf(stderr, "[FAIL] Bad ident: 0x%016llX\n", (unsigned long long)ident);
         return 1;
     }
@@ -362,6 +371,37 @@ int main(int argc, char **argv) {
         if (ZSTD_decompress(d2.data(), 0, z0.data(), z0.size()) != 0) return 1;
         if (ZSTD_decompress(d2.data(), 500, z2.data(), z2.size()) != 500 || d2 != l2) return 1;
         std::printf("[PASS] Partial lane_mask=0x05 (0B lane0=%uB, 500B RLE lane2=%uB)\n", o0, o2);
+    }
+
+    // 6. Test CMD_VIDEO_WRITE (600 x 64-bit words = 80x30 HDMI text VRAM) & CMD_READ_OSD
+    {
+        dut->osd_status = 0x002A; // Rip Drive=USB0, Audio=Zstd, Eject=On
+        for (int w = 0; w < 600; w++) {
+            ddr.mem[WORD_VID_BASE + w] = 0x0E0000410E000042ULL ^ ((uint64_t)w << 32) ^ (uint64_t)w;
+        }
+        if (!send_cmd(dut, ddr, seq, CMD_VIDEO_WRITE, 600, 0, st, resp, &cyc) || st != 0 || resp != 600) {
+            std::fprintf(stderr, "[FAIL] CMD_VIDEO_WRITE failed: st=0x%X resp=%llu\n", st, (unsigned long long)resp);
+            return 1;
+        }
+        if (!dut->video_active) {
+            std::fprintf(stderr, "[FAIL] video_active did not assert after CMD_VIDEO_WRITE!\n");
+            return 1;
+        }
+        for (int w = 0; w < 600; w++) {
+            if (ddr.vram[w] != ddr.mem[WORD_VID_BASE + w]) {
+                std::fprintf(stderr, "[FAIL] VRAM word %d mismatch: got 0x%016llX exp 0x%016llX\n",
+                             w, (unsigned long long)ddr.vram[w], (unsigned long long)ddr.mem[WORD_VID_BASE + w]);
+                return 1;
+            }
+        }
+        std::printf("[PASS] CMD_VIDEO_WRITE (600 words / 80x30 HDMI VRAM) in %llu cyc (%.1f us @ 100 MHz)\n",
+                    (unsigned long long)cyc, (double)cyc / 100.0);
+
+        if (!send_cmd(dut, ddr, seq, CMD_READ_OSD, 0, 0, st, resp) || st != 0 || resp != 0x002A) {
+            std::fprintf(stderr, "[FAIL] CMD_READ_OSD mismatch: st=0x%X resp=0x%llX\n", st, (unsigned long long)resp);
+            return 1;
+        }
+        std::printf("[PASS] CMD_READ_OSD verified (osd_status=0x%04llX)\n", (unsigned long long)resp);
     }
 
     delete dut;

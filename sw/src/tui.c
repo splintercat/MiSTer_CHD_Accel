@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <linux/input.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +17,68 @@
 #include "cd_ripper.h"
 #include "cue_parser.h"
 #include "disc_id.h"
+#include "fpga_fb.h"
 #include "telemetry.h"
+
+// ============================================================================
+// Dual-Output TUI Buffer: mirrors every screen to BOTH stdout AND Cyclone V
+// FPGA 80x30 Hardware HDMI/CRT Text Framebuffer!
+// ============================================================================
+
+static accel_backend_t *s_tui_accel = NULL;
+static fpga_fb_t        s_fpga_fb;
+static char             s_scr_buf[8192];
+static size_t           s_scr_len = 0;
+
+static void tui_clear(void) {
+	s_scr_len = 0;
+	s_scr_buf[0] = '\0';
+}
+
+static void tui_printf(const char *fmt, ...) {
+	if (s_scr_len + 1 >= sizeof(s_scr_buf)) return;
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(s_scr_buf + s_scr_len, sizeof(s_scr_buf) - s_scr_len, fmt, ap);
+	va_end(ap);
+	if (n > 0) {
+		size_t avail = sizeof(s_scr_buf) - 1 - s_scr_len;
+		s_scr_len += ((size_t)n < avail) ? (size_t)n : avail;
+	}
+}
+
+static void tui_draw_bar(double pct, int width) {
+	if (pct < 0.0) pct = 0.0;
+	if (pct > 100.0) pct = 100.0;
+	int filled = (int)((pct / 100.0) * (double)width + 0.5);
+	tui_printf("[");
+	for (int i = 0; i < width; i++) {
+		tui_printf("%c", i < filled ? '#' : '.');
+	}
+	tui_printf("]");
+}
+
+static void tui_print_report(const char *label, const chd_telemetry_t *t) {
+	char tmp[2048];
+	memset(tmp, 0, sizeof(tmp));
+	FILE *mf = fmemopen(tmp, sizeof(tmp) - 1, "w");
+	if (mf) {
+		telemetry_print_report(mf, label, t);
+		fclose(mf);
+		tui_printf("%s", tmp);
+	}
+}
+
+static void tui_flush(void) {
+	printf("\033[2J\033[H");
+	fwrite(s_scr_buf, 1, s_scr_len, stdout);
+	fflush(stdout);
+
+	if (s_tui_accel && s_tui_accel->fpga_has_video) {
+		fpga_fb_write_ansi(&s_fpga_fb, s_scr_buf);
+		fpga_fb_present(&s_fpga_fb, s_tui_accel);
+	}
+}
 
 // ============================================================================
 // Input abstraction: keyboard (termios) + Linux evdev gamepads (SuperStation)
@@ -33,20 +95,33 @@ typedef enum {
 	NAV_QUIT
 } nav_key_t;
 
-#define MAX_EVDEV_FDS 8
+#define MAX_EVDEV_FDS 12
 
 typedef struct {
 	int            ev_fds[MAX_EVDEV_FDS];
 	int            num_ev;
 	struct termios orig_term;
 	int            term_raw;
+	int            stdin_is_tty;
 	int            hat_x;
 	int            hat_y;
 } input_ctx_t;
 
+static void input_drain(input_ctx_t *in) {
+	if (in->stdin_is_tty) {
+		unsigned char c;
+		while (read(STDIN_FILENO, &c, 1) == 1) {}
+	}
+	for (int i = 0; i < in->num_ev; i++) {
+		struct input_event ev;
+		while (read(in->ev_fds[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {}
+	}
+}
+
 static void input_init(input_ctx_t *in) {
 	memset(in, 0, sizeof(*in));
-	if (isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &in->orig_term) == 0) {
+	in->stdin_is_tty = isatty(STDIN_FILENO);
+	if (in->stdin_is_tty && tcgetattr(STDIN_FILENO, &in->orig_term) == 0) {
 		struct termios raw = in->orig_term;
 		raw.c_lflag &= (tcflag_t)~(ICANON | ECHO);
 		raw.c_cc[VMIN]  = 0;
@@ -56,7 +131,7 @@ static void input_init(input_ctx_t *in) {
 		}
 	}
 
-	// Open available /dev/input/event* devices non-blocking for controller support
+	// Open available /dev/input/event* devices non-blocking for controller/USB keyboard support
 	DIR *d = opendir("/dev/input");
 	if (d) {
 		struct dirent *ent;
@@ -71,6 +146,10 @@ static void input_init(input_ctx_t *in) {
 		}
 		closedir(d);
 	}
+
+	// Drain any stale button/key presses left over from launching via MiSTer Scripts menu
+	usleep(120000);
+	input_drain(in);
 }
 
 static void input_close(input_ctx_t *in) {
@@ -86,18 +165,29 @@ static void input_close(input_ctx_t *in) {
 
 static nav_key_t input_poll(input_ctx_t *in, int timeout_ms) {
 	struct pollfd pfds[1 + MAX_EVDEV_FDS];
-	pfds[0].fd     = STDIN_FILENO;
-	pfds[0].events = POLLIN;
+	int nfds = 0;
+	int stdin_idx = -1;
+	if (in->stdin_is_tty) {
+		stdin_idx = nfds++;
+		pfds[stdin_idx].fd     = STDIN_FILENO;
+		pfds[stdin_idx].events = POLLIN;
+	}
+	int ev_base = nfds;
 	for (int i = 0; i < in->num_ev; i++) {
-		pfds[1 + i].fd     = in->ev_fds[i];
-		pfds[1 + i].events = POLLIN;
+		pfds[nfds].fd     = in->ev_fds[i];
+		pfds[nfds].events = POLLIN;
+		nfds++;
+	}
+	if (nfds == 0) {
+		usleep((useconds_t)timeout_ms * 1000U);
+		return NAV_NONE;
 	}
 
-	int r = poll(pfds, (nfds_t)(1 + in->num_ev), timeout_ms);
+	int r = poll(pfds, (nfds_t)nfds, timeout_ms);
 	if (r <= 0) return NAV_NONE;
 
-	// 1. Keyboard input
-	if (pfds[0].revents & POLLIN) {
+	// 1. Keyboard input on tty stdin (SSH / local console)
+	if (stdin_idx >= 0 && (pfds[stdin_idx].revents & POLLIN)) {
 		unsigned char c = 0;
 		if (read(STDIN_FILENO, &c, 1) == 1) {
 			if (c == '\r' || c == '\n' || c == ' ') return NAV_SELECT;
@@ -108,7 +198,6 @@ static nav_key_t input_poll(input_ctx_t *in, int timeout_ms) {
 			if (c == 'h' || c == 'a')               return NAV_LEFT;
 			if (c == 'l' || c == 'd')               return NAV_RIGHT;
 			if (c == 27) {
-				// Escape sequence (arrow keys) or plain ESC
 				struct pollfd ep = { STDIN_FILENO, POLLIN, 0 };
 				if (poll(&ep, 1, 25) > 0) {
 					unsigned char seq[2] = {0, 0};
@@ -126,9 +215,9 @@ static nav_key_t input_poll(input_ctx_t *in, int timeout_ms) {
 		}
 	}
 
-	// 2. Gamepad / evdev input
+	// 2. Gamepad / USB keyboard evdev input
 	for (int i = 0; i < in->num_ev; i++) {
-		if (!(pfds[1 + i].revents & POLLIN)) continue;
+		if (!(pfds[ev_base + i].revents & POLLIN)) continue;
 		struct input_event ev;
 		while (read(in->ev_fds[i], &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
 			if (ev.type == EV_KEY && ev.value == 1) {
@@ -149,7 +238,8 @@ static nav_key_t input_poll(input_ctx_t *in, int timeout_ms) {
 					case KEY_ESC:
 					case KEY_BACKSPACE:  return NAV_BACK;
 					case BTN_START:      return NAV_SELECT;
-					case BTN_SELECT:     return NAV_QUIT;
+					case BTN_SELECT:
+					case KEY_Q:          return NAV_QUIT;
 					default: break;
 				}
 			} else if (ev.type == EV_ABS) {
@@ -171,25 +261,6 @@ static nav_key_t input_poll(input_ctx_t *in, int timeout_ms) {
 }
 
 // ============================================================================
-// ANSI Terminal Helpers
-// ============================================================================
-
-static void term_clear(void) {
-	printf("\033[2J\033[H");
-}
-
-static void draw_bar(double pct, int width) {
-	if (pct < 0.0) pct = 0.0;
-	if (pct > 100.0) pct = 100.0;
-	int filled = (int)((pct / 100.0) * (double)width + 0.5);
-	putchar('[');
-	for (int i = 0; i < width; i++) {
-		putchar(i < filled ? '#' : '.');
-	}
-	putchar(']');
-}
-
-// ============================================================================
 // Folder Browser Sub-Screen
 // ============================================================================
 
@@ -203,7 +274,6 @@ static void browse_folder(input_ctx_t *in, char *cur_dir, size_t cur_dir_sz) {
 	const int max_vis = 14;
 
 	for (;;) {
-		// Gather subdirectories
 		char *entries[512];
 		int count = 0;
 		entries[count++] = strdup("[USE THIS FOLDER]");
@@ -236,23 +306,25 @@ static void browse_folder(input_ctx_t *in, char *cur_dir, size_t cur_dir_sz) {
 		if (sel < scroll) scroll = sel;
 		if (sel >= scroll + max_vis) scroll = sel - max_vis + 1;
 
-		term_clear();
-		printf("\033[1;36m====================================================================\033[0m\n");
-		printf("\033[1;36m  Select Target Folder  (D-Pad/Arrows, A/Enter=Open, B/Esc=Done)\033[0m\n");
-		printf("\033[1;36m====================================================================\033[0m\n");
-		printf("  Current: \033[1;33m%s\033[0m\n", cur_dir);
-		printf("--------------------------------------------------------------------\n");
+		tui_clear();
+		tui_printf("\033[1;36m====================================================================\033[0m\n");
+		tui_printf("\033[1;36m  Select Target Folder  (D-Pad/Arrows, A/Enter=Open, B/Esc=Done)\033[0m\n");
+		tui_printf("\033[1;36m====================================================================\033[0m\n");
+		tui_printf("  Current: \033[1;33m%.56s\033[0m\n", cur_dir);
+		tui_printf("--------------------------------------------------------------------\n");
 
 		for (int i = scroll; i < count && i < scroll + max_vis; i++) {
-			if (i == sel) printf("  \033[7m > %-62s \033[0m\n", entries[i]);
-			else          printf("     %-62s\n", entries[i]);
+			if (i == sel) tui_printf("  \033[7m > %-62.62s \033[0m\n", entries[i]);
+			else          tui_printf("     %-62.62s\n", entries[i]);
 		}
-		printf("--------------------------------------------------------------------\n");
-		printf("  Showing %d..%d of %d folders\n", scroll + 1,
-		       (scroll + max_vis < count) ? scroll + max_vis : count, count);
-		fflush(stdout);
+		tui_printf("--------------------------------------------------------------------\n");
+		tui_printf("  Showing %d..%d of %d folders\n", scroll + 1,
+		           (scroll + max_vis < count) ? scroll + max_vis : count, count);
+		tui_flush();
 
-		nav_key_t k = input_poll(in, 250);
+		nav_key_t k = NAV_NONE;
+		while ((k = input_poll(in, 250)) == NAV_NONE) {}
+
 		int done = 0;
 		if (k == NAV_UP && sel > 0) sel--;
 		else if (k == NAV_DOWN && sel + 1 < count) sel++;
@@ -280,7 +352,7 @@ static void browse_folder(input_ctx_t *in, char *cur_dir, size_t cur_dir_sz) {
 }
 
 // ============================================================================
-// Live Conversion Screen + Bottleneck Visualizer
+// Live Conversion / Ripping Screen + Bottleneck Visualizer
 // ============================================================================
 
 typedef struct {
@@ -314,27 +386,27 @@ static void tui_progress_cb(const char *phase, uint32_t done, uint32_t total,
 	double done_mb = (double)done * ((double)t->raw_bytes_in / (double)(total ? total : 1)) / (1024.0 * 1024.0);
 	double speed   = (conv_ns > 1000000ULL) ? (done_mb / ((double)conv_ns / 1e9)) : 0.0;
 
-	term_clear();
-	printf("\033[1;36m====================================================================\033[0m\n");
-	printf("\033[1;36m  MiSTer CHD (cdzs) Converter — %s\033[0m\n", p->fpga_banner);
-	printf("\033[1;36m====================================================================\033[0m\n");
-	printf("  Disc [%zu / %zu]: \033[1;37m%.50s\033[0m\n", p->disc_idx + 1, p->disc_total, p->disc_name);
-	printf("  Phase       : \033[1;32m%-12s\033[0m  Speed: \033[1;33m%5.2f MiB/s\033[0m\n", phase, speed);
-	printf("  Progress    : ");
-	draw_bar(pct, 36);
-	printf(" %5.1f%% (%u/%u)\n", pct, done, total);
-	printf("--------------------------------------------------------------------\n");
-	printf("  \033[1;33mLIVE BOTTLENECK: %-12s (%4.1f%% of conversion time)\033[0m\n", dom, dom_pct);
-	printf("--------------------------------------------------------------------\n");
-	printf("  Disk Read   : "); draw_bar(rd_p, 26); printf(" %5.1f%% (%5.1fs)\n", rd_p, (double)t->disk_read_ns / 1e9);
-	printf("  Disk Write  : "); draw_bar(wr_p, 26); printf(" %5.1f%% (%5.1fs)\n", wr_p, (double)t->disk_write_ns / 1e9);
-	printf("  ARM Zstd    : "); draw_bar(zs_p, 26); printf(" %5.1f%% (%5.1fs)\n", zs_p, (double)t->zstd_arm_ns / 1e9);
-	printf("  ARM FLAC    : "); draw_bar(fl_p, 26); printf(" %5.1f%% (%5.1fs)\n", fl_p, (double)t->flac_arm_ns / 1e9);
-	printf("  ARM SHA-1   : "); draw_bar(sh_p, 26); printf(" %5.1f%% (%5.1fs)\n", sh_p, (double)t->sha1_arm_ns / 1e9);
-	printf("  ARM ECC     : "); draw_bar(ec_p, 26); printf(" %5.1f%% (%5.1fs)\n", ec_p, (double)t->prep_ecc_ns / 1e9);
-	printf("  FPGA Wait   : "); draw_bar(fp_p, 26); printf(" %5.1f%% (%5.1fs)\n", fp_p, (double)t->fpga_wait_ns / 1e9);
-	printf("====================================================================\n");
-	fflush(stdout);
+	tui_clear();
+	tui_printf("\033[1;36m====================================================================\033[0m\n");
+	tui_printf("\033[1;36m  MiSTer CHD (cdzs) Converter — %s\033[0m\n", p->fpga_banner);
+	tui_printf("\033[1;36m====================================================================\033[0m\n");
+	tui_printf("  Disc [%zu / %zu]: \033[1;37m%.50s\033[0m\n", p->disc_idx + 1, p->disc_total, p->disc_name);
+	tui_printf("  Phase       : \033[1;32m%-12s\033[0m  Speed: \033[1;33m%5.2f MiB/s\033[0m\n", phase, speed);
+	tui_printf("  Progress    : ");
+	tui_draw_bar(pct, 36);
+	tui_printf(" %5.1f%% (%u/%u)\n", pct, done, total);
+	tui_printf("--------------------------------------------------------------------\n");
+	tui_printf("  \033[1;33mLIVE BOTTLENECK: %-12s (%4.1f%% of conversion time)\033[0m\n", dom, dom_pct);
+	tui_printf("--------------------------------------------------------------------\n");
+	tui_printf("  Disk Read   : "); tui_draw_bar(rd_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", rd_p, (double)t->disk_read_ns / 1e9);
+	tui_printf("  Disk Write  : "); tui_draw_bar(wr_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", wr_p, (double)t->disk_write_ns / 1e9);
+	tui_printf("  ARM Zstd    : "); tui_draw_bar(zs_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", zs_p, (double)t->zstd_arm_ns / 1e9);
+	tui_printf("  ARM FLAC    : "); tui_draw_bar(fl_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", fl_p, (double)t->flac_arm_ns / 1e9);
+	tui_printf("  ARM SHA-1   : "); tui_draw_bar(sh_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", sh_p, (double)t->sha1_arm_ns / 1e9);
+	tui_printf("  ARM ECC     : "); tui_draw_bar(ec_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", ec_p, (double)t->prep_ecc_ns / 1e9);
+	tui_printf("  FPGA Wait   : "); tui_draw_bar(fp_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", fp_p, (double)t->fpga_wait_ns / 1e9);
+	tui_printf("====================================================================\n");
+	tui_flush();
 }
 
 // ============================================================================
@@ -355,7 +427,6 @@ static void format_rip_dest_summary(const chd_app_config_t *cfg, char *out, size
 static void cycle_rip_dest(chd_app_config_t *cfg, int step) {
 	rip_drive_info_t drives[RIP_MAX_DRIVES];
 	int nd = disc_enumerate_mister_drives(drives, RIP_MAX_DRIVES);
-	// Options: [0] = Auto, [1..nd] = each drive, [nd+1] = Explicit
 	int total = nd + 2;
 	int cur = 0;
 	if (cfg->rip_dest_mode == RIP_DEST_DRIVE) {
@@ -387,7 +458,7 @@ static void cycle_rip_dest(chd_app_config_t *cfg, int step) {
 static void choose_rip_dest(input_ctx_t *in, chd_app_config_t *cfg) {
 	rip_drive_info_t drives[RIP_MAX_DRIVES];
 	int nd = disc_enumerate_mister_drives(drives, RIP_MAX_DRIVES);
-	int total = nd + 2; // 0=Auto, 1..nd=Drives, nd+1=Explicit Browse
+	int total = nd + 2;
 
 	int sel = 0;
 	if (cfg->rip_dest_mode == RIP_DEST_DRIVE) {
@@ -402,12 +473,12 @@ static void choose_rip_dest(input_ctx_t *in, chd_app_config_t *cfg) {
 	}
 
 	for (;;) {
-		term_clear();
-		printf("\033[1;36m====================================================================\033[0m\n");
-		printf("\033[1;36m  Select SuperDock Rip Destination  (A/Enter=Choose, B/Esc=Back)\033[0m\n");
-		printf("\033[1;36m====================================================================\033[0m\n");
-		printf("  MiSTer priority order: usb0..5 -> network -> fat/cifs -> fat\n");
-		printf("--------------------------------------------------------------------\n");
+		tui_clear();
+		tui_printf("\033[1;36m====================================================================\033[0m\n");
+		tui_printf("\033[1;36m  Select SuperDock Rip Destination  (A/Enter=Choose, B/Esc=Back)\033[0m\n");
+		tui_printf("\033[1;36m====================================================================\033[0m\n");
+		tui_printf("  MiSTer priority order: usb0..5 -> network -> fat/cifs -> fat\n");
+		tui_printf("--------------------------------------------------------------------\n");
 
 		for (int i = 0; i < total; i++) {
 			char line[96];
@@ -419,13 +490,15 @@ static void choose_rip_dest(input_ctx_t *in, chd_app_config_t *cfg) {
 				const char *curp = cfg->rip_dest[0] ? cfg->rip_dest : cfg->target_dir;
 				snprintf(line, sizeof(line), "Explicit Folder...  : %.40s", curp);
 			}
-			if (i == sel) printf("  \033[7m > %-62s \033[0m\n", line);
-			else          printf("     %-62s\n", line);
+			if (i == sel) tui_printf("  \033[7m > %-62.62s \033[0m\n", line);
+			else          tui_printf("     %-62.62s\n", line);
 		}
-		printf("--------------------------------------------------------------------\n");
-		fflush(stdout);
+		tui_printf("--------------------------------------------------------------------\n");
+		tui_flush();
 
-		nav_key_t k = input_poll(in, 250);
+		nav_key_t k = NAV_NONE;
+		while ((k = input_poll(in, 250)) == NAV_NONE) {}
+
 		if (k == NAV_UP)        sel = (sel + total - 1) % total;
 		else if (k == NAV_DOWN) sel = (sel + 1) % total;
 		else if (k == NAV_BACK || k == NAV_QUIT) break;
@@ -451,21 +524,21 @@ static void choose_rip_dest(input_ctx_t *in, chd_app_config_t *cfg) {
 
 static void tui_rip_superdock(input_ctx_t *in, chd_app_config_t *cfg,
                               accel_backend_t *accel, const char *fpga_banner) {
-	term_clear();
-	printf("\033[1;36m====================================================================\033[0m\n");
-	printf("\033[1;36m  SuperDock Optical Disc Ripper — Scanning Drive...\033[0m\n");
-	printf("\033[1;36m====================================================================\033[0m\n");
-	printf("  Device : %s\n", cfg->rip_device);
-	printf("  Reading TOC, identifying console, and checking Redump database...\n");
-	fflush(stdout);
+	tui_clear();
+	tui_printf("\033[1;36m====================================================================\033[0m\n");
+	tui_printf("\033[1;36m  SuperDock Optical Disc Ripper — Scanning Drive...\033[0m\n");
+	tui_printf("\033[1;36m====================================================================\033[0m\n");
+	tui_printf("  Device : %s\n", cfg->rip_device);
+	tui_printf("  Reading TOC, identifying console, and checking Redump database...\n");
+	tui_flush();
 
 	cd_drive_t drv;
 	char err[256] = {0};
 	if (cd_drive_open(&drv, cfg->rip_device, err, sizeof(err)) != 0) {
-		printf("\n  \033[1;31mERROR: %s\033[0m\n", err);
-		printf("\n  Insert a CD-ROM into the SuperDock and try again.\n");
-		printf("  Press any key / button to return...\n");
-		fflush(stdout);
+		tui_printf("\n  \033[1;31mERROR: %s\033[0m\n", err);
+		tui_printf("\n  Insert a CD-ROM into the SuperDock and try again.\n");
+		tui_printf("  Press any key / button to return...\n");
+		tui_flush();
 		while (input_poll(in, 250) == NAV_NONE) {}
 		return;
 	}
@@ -478,7 +551,6 @@ static void tui_rip_superdock(input_ctx_t *in, chd_app_config_t *cfg,
 	char mode_desc[192];
 	cue_disc_t disc;
 
-	// Confirmation screen (default selected on START FPGA RIP; Row 0 lets user change drive/path!)
 	int confirmed = 0;
 	int csel = 1;
 	for (;;) {
@@ -486,42 +558,44 @@ static void tui_rip_superdock(input_ctx_t *in, chd_app_config_t *cfg,
 		                     out_dir, sizeof(out_dir), mode_desc, sizeof(mode_desc));
 		cd_drive_to_cue_disc(&drv, out_dir, id.resolved_title, &disc);
 
-		term_clear();
-		printf("\033[1;36m====================================================================\033[0m\n");
-		printf("\033[1;36m  SuperDock Disc Identified — Ready to Rip\033[0m\n");
-		printf("\033[1;36m====================================================================\033[0m\n");
-		printf("  System      : \033[1;32m%s\033[0m  (Folder: %s)\n", id.system_name, id.mister_folder);
-		printf("  Serial      : %s\n", id.serial[0] ? id.serial : "(none)");
-		printf("  Game Title  : \033[1;33m%s\033[0m\n", id.resolved_title);
-		printf("  Title Source: %s\n", id.lookup_source);
-		printf("  Tracks      : %d | Frames: %u (%.2f MiB raw)\n",
-		       disc.num_tracks, disc.total_frames,
-		       (double)((uint64_t)disc.total_frames * 2448ULL) / (1024.0 * 1024.0));
-		printf("  Dest Mode   : %s\n", mode_desc);
-		printf("  Output CHD  : %s/%s.chd\n", out_dir, id.resolved_title);
-		printf("--------------------------------------------------------------------\n");
+		tui_clear();
+		tui_printf("\033[1;36m====================================================================\033[0m\n");
+		tui_printf("\033[1;36m  SuperDock Disc Identified — Ready to Rip\033[0m\n");
+		tui_printf("\033[1;36m====================================================================\033[0m\n");
+		tui_printf("  System      : \033[1;32m%s\033[0m  (Folder: %s)\n", id.system_name, id.mister_folder);
+		tui_printf("  Serial      : %s\n", id.serial[0] ? id.serial : "(none)");
+		tui_printf("  Game Title  : \033[1;33m%.50s\033[0m\n", id.resolved_title);
+		tui_printf("  Title Source: %s\n", id.lookup_source);
+		tui_printf("  Tracks      : %d | Frames: %u (%.2f MiB raw)\n",
+		           disc.num_tracks, disc.total_frames,
+		           (double)((uint64_t)disc.total_frames * 2448ULL) / (1024.0 * 1024.0));
+		tui_printf("  Dest Mode   : %.52s\n", mode_desc);
+		tui_printf("  Output CHD  : %.52s\n", out_dir);
+		tui_printf("--------------------------------------------------------------------\n");
 
 		char dest_sum[64];
 		format_rip_dest_summary(cfg, dest_sum, sizeof(dest_sum));
 		char clabels[3][96];
-		snprintf(clabels[0], sizeof(clabels[0]), "Rip Destination : %s  [L/R or A=Pick]", dest_sum);
+		snprintf(clabels[0], sizeof(clabels[0]), "Rip Destination : %.34s [L/R,A]", dest_sum);
 		snprintf(clabels[1], sizeof(clabels[1]), ">>> START FPGA RIP <<<");
 		snprintf(clabels[2], sizeof(clabels[2]), "Cancel");
 
 		for (int i = 0; i < 3; i++) {
 			const char *color = (i == 1) ? "\033[1;32m" : "";
-			if (i == csel) printf("  \033[7m > %-62s \033[0m\n", clabels[i]);
-			else           printf("   %s  %-62s\033[0m\n", color, clabels[i]);
+			if (i == csel) tui_printf("  \033[7m > %-62.62s \033[0m\n", clabels[i]);
+			else           tui_printf("   %s  %-62.62s\033[0m\n", color, clabels[i]);
 		}
-		printf("====================================================================\n");
-		fflush(stdout);
+		tui_printf("====================================================================\n");
+		tui_flush();
 
-		nav_key_t k = input_poll(in, 250);
+		nav_key_t k = NAV_NONE;
+		while ((k = input_poll(in, 250)) == NAV_NONE) {}
+
 		if (k == NAV_UP)        csel = (csel + 2) % 3;
 		else if (k == NAV_DOWN) csel = (csel + 1) % 3;
 		else if (k == NAV_BACK || k == NAV_QUIT) break;
-		else if (csel == 0 && k == NAV_LEFT)  cycle_rip_dest(cfg, -1);
-		else if (csel == 0 && k == NAV_RIGHT) cycle_rip_dest(cfg, +1);
+		else if (csel == 0 && k == NAV_LEFT)   cycle_rip_dest(cfg, -1);
+		else if (csel == 0 && k == NAV_RIGHT)  cycle_rip_dest(cfg, +1);
 		else if (csel == 0 && k == NAV_SELECT) choose_rip_dest(in, cfg);
 		else if (csel == 1 && k == NAV_SELECT) { confirmed = 1; break; }
 		else if (csel == 2 && k == NAV_SELECT) break;
@@ -547,27 +621,27 @@ static void tui_rip_superdock(input_ctx_t *in, chd_app_config_t *cfg,
 		cd_drive_eject(cfg->rip_device);
 	}
 
-	term_clear();
-	printf("\033[1;36m====================================================================\033[0m\n");
+	tui_clear();
+	tui_printf("\033[1;36m====================================================================\033[0m\n");
 	if (r == CONVERT_OK) {
-		printf("\033[1;32m  SuperDock Rip Complete & Verified!\033[0m\n");
-		printf("\033[1;36m====================================================================\033[0m\n");
-		printf("  Saved : %s\n", out_chd);
+		tui_printf("\033[1;32m  SuperDock Rip Complete & Verified!\033[0m\n");
+		tui_printf("\033[1;36m====================================================================\033[0m\n");
+		tui_printf("  Saved : %.58s\n", out_chd);
 		if (rec > 0 || gap > 0) {
-			printf("  Notes : %u retried sector(s), %u boundary gap sector(s) blanked\n", rec, gap);
+			tui_printf("  Notes : %u retried sector(s), %u boundary gap sector(s) blanked\n", rec, gap);
 		}
-		telemetry_print_report(stdout, id.resolved_title, &dt);
+		tui_print_report(id.resolved_title, &dt);
 	} else if (r == CONVERT_SKIPPED_EXISTS) {
-		printf("\033[1;33m  Skipped — CHD Already Exists\033[0m\n");
-		printf("\033[1;36m====================================================================\033[0m\n");
-		printf("  Existing: %s\n", out_chd);
+		tui_printf("\033[1;33m  Skipped — CHD Already Exists\033[0m\n");
+		tui_printf("\033[1;36m====================================================================\033[0m\n");
+		tui_printf("  Existing: %.56s\n", out_chd);
 	} else {
-		printf("\033[1;31m  SuperDock Rip Failed\033[0m\n");
-		printf("\033[1;36m====================================================================\033[0m\n");
-		printf("  Error: %s\n", err);
+		tui_printf("\033[1;31m  SuperDock Rip Failed\033[0m\n");
+		tui_printf("\033[1;36m====================================================================\033[0m\n");
+		tui_printf("  Error: %.60s\n", err);
 	}
-	printf("\n  Press A / Enter / B / Q to return to menu...\n");
-	fflush(stdout);
+	tui_printf("\n  Press A / Enter / B / Q to return to menu...\n");
+	tui_flush();
 	while (input_poll(in, 250) == NAV_NONE) {}
 }
 
@@ -576,6 +650,7 @@ static void tui_rip_superdock(input_ctx_t *in, chd_app_config_t *cfg,
 // ============================================================================
 
 int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
+	s_tui_accel = accel;
 	input_ctx_t in;
 	input_init(&in);
 
@@ -606,18 +681,18 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 			need_rescan = 0;
 		}
 
-		term_clear();
-		printf("\033[1;36m====================================================================\033[0m\n");
-		printf("\033[1;36m  MiSTer FPGA CHD (cdzs) Utility — %s\033[0m\n", fpga_banner);
-		printf("\033[1;36m====================================================================\033[0m\n");
-		printf("  Controls: D-Pad / Arrows = Move   A / Enter = Toggle / Select   Q = Quit\n");
-		printf("--------------------------------------------------------------------\n");
+		tui_clear();
+		tui_printf("\033[1;36m====================================================================\033[0m\n");
+		tui_printf("\033[1;36m  MiSTer FPGA CHD (cdzs) Utility — %s\033[0m\n", fpga_banner);
+		tui_printf("\033[1;36m====================================================================\033[0m\n");
+		tui_printf("  Controls: D-Pad / Arrows = Move   A / Enter = Toggle / Select   Q = Quit\n");
+		tui_printf("--------------------------------------------------------------------\n");
 
 		char rip_dest_sum[64];
 		format_rip_dest_summary(cfg, rip_dest_sum, sizeof(rip_dest_sum));
 
 		char labels[10][96];
-		snprintf(labels[0], sizeof(labels[0]), "Target Folder       : %.44s", cfg->target_dir);
+		snprintf(labels[0], sizeof(labels[0]), "Target Folder       : %.40s", cfg->target_dir);
 		snprintf(labels[1], sizeof(labels[1]), "Recursive Subfolders: %s", cfg->recursive ? "ON" : "OFF");
 		snprintf(labels[2], sizeof(labels[2]), "Audio Track Codec   : %s",
 		         cfg->opts.audio_codec == AUDIO_CODEC_FLAC ? "FLAC (cdfl, smaller)" : "Zstd (cdzs, pure FPGA)");
@@ -627,10 +702,10 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 		snprintf(labels[4], sizeof(labels[4]), "Zstd Level (SW)     : %d", cfg->opts.zstd_level);
 		snprintf(labels[5], sizeof(labels[5]), "Delete Originals    : %s",
 		         cfg->opts.delete_originals ? "ON (ONLY after full libchdr verify!)" : "OFF (keep .bin/.cue/.iso)");
-		snprintf(labels[6], sizeof(labels[6]), "Rip Destination     : %.44s", rip_dest_sum);
+		snprintf(labels[6], sizeof(labels[6]), "Rip Destination     : %.40s", rip_dest_sum);
 		snprintf(labels[7], sizeof(labels[7]), ">>> START CONVERSION (%zu .cue/.iso disc%s found) <<<",
 		         scan.count, scan.count == 1 ? "" : "s");
-		snprintf(labels[8], sizeof(labels[8]), ">>> RIP DISC FROM SUPERDOCK (%s) <<<", cfg->rip_device);
+		snprintf(labels[8], sizeof(labels[8]), ">>> RIP DISC FROM SUPERDOCK (%.20s) <<<", cfg->rip_device);
 		snprintf(labels[9], sizeof(labels[9]), "Quit");
 
 		for (int i = 0; i < num_items; i++) {
@@ -638,13 +713,15 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 			if (i == 5 && cfg->opts.delete_originals) color = "\033[1;31m";
 			if (i == 7 && scan.count > 0)             color = "\033[1;32m";
 			if (i == 8)                               color = "\033[1;36m";
-			if (i == sel) printf("  \033[7m > %-62s \033[0m\n", labels[i]);
-			else          printf("   %s  %-62s\033[0m\n", color, labels[i]);
+			if (i == sel) tui_printf("  \033[7m > %-62.62s \033[0m\n", labels[i]);
+			else          tui_printf("   %s  %-62.62s\033[0m\n", color, labels[i]);
 		}
-		printf("--------------------------------------------------------------------\n");
-		fflush(stdout);
+		tui_printf("--------------------------------------------------------------------\n");
+		tui_flush();
 
-		nav_key_t k = input_poll(&in, 250);
+		nav_key_t k = NAV_NONE;
+		while ((k = input_poll(&in, 250)) == NAV_NONE) {}
+
 		if (k == NAV_UP)        sel = (sel + num_items - 1) % num_items;
 		else if (k == NAV_DOWN) sel = (sel + 1) % num_items;
 		else if (k == NAV_QUIT) break;
@@ -676,7 +753,6 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 			} else if (sel == 9 && k == NAV_SELECT) {
 				break;
 			} else if (sel == 7 && k == NAV_SELECT && scan.count > 0) {
-				// Execute batch conversion!
 				chd_telemetry_t batch_t;
 				telemetry_reset(&batch_t);
 				size_t ok_cnt = 0, skip_cnt = 0, fail_cnt = 0;
@@ -709,29 +785,29 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 				}
 				batch_t.end_ns = telemetry_now_ns();
 
-				// Summary screen
-				term_clear();
-				printf("\033[1;36m====================================================================\033[0m\n");
-				printf("\033[1;32m  Batch Complete!  Converted: %zu  Skipped: %zu  Failed: %zu\033[0m\n",
-				       ok_cnt, skip_cnt, fail_cnt);
-				printf("\033[1;36m====================================================================\033[0m\n");
+				tui_clear();
+				tui_printf("\033[1;36m====================================================================\033[0m\n");
+				tui_printf("\033[1;32m  Batch Complete!  Converted: %zu  Skipped: %zu  Failed: %zu\033[0m\n",
+				           ok_cnt, skip_cnt, fail_cnt);
+				tui_printf("\033[1;36m====================================================================\033[0m\n");
 				if (ok_cnt > 0) {
-					telemetry_print_report(stdout, "Batch Total", &batch_t);
+					tui_print_report("Batch Total", &batch_t);
 				}
 				if (fail_cnt > 0) {
-					printf("  \033[1;31mLast Error: %s\033[0m\n", last_err);
+					tui_printf("  \033[1;31mLast Error: %.56s\033[0m\n", last_err);
 				}
-				printf("\n  Press A / Enter / B / Q to return to menu...\n");
-				fflush(stdout);
+				tui_printf("\n  Press A / Enter / B / Q to return to menu...\n");
+				tui_flush();
 				while (input_poll(&in, 250) == NAV_NONE) {}
 				need_rescan = 1;
 			}
 		}
 	}
 
-	printf("\033[?25h"); // restore cursor
-	term_clear();
+	printf("\033[?25h\033[2J\033[H");
+	fflush(stdout);
 	cue_list_free(&scan);
 	input_close(&in);
+	s_tui_accel = NULL;
 	return 0;
 }

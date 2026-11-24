@@ -10,6 +10,7 @@
 #include "chd_writer.h"
 #include "cue_parser.h"
 #include "disc_id.h"
+#include "fpga_fb.h"
 #include "telemetry.h"
 #include "tui.h"
 
@@ -52,14 +53,28 @@ static void usage(const char *prog) {
 		prog);
 }
 
+typedef struct {
+	accel_backend_t *accel;
+	const char      *mode_title;
+	size_t           disc_idx;
+	size_t           disc_total;
+	const char      *disc_name;
+	const char      *subtitle;
+} cli_prog_ctx_t;
+
 static void cli_progress_cb(const char *phase, uint32_t done, uint32_t total,
                             const chd_telemetry_t *t, void *userdata) {
-	(void)userdata;
+	cli_prog_ctx_t *p = (cli_prog_ctx_t *)userdata;
 	double pct = (total > 0) ? (100.0 * (double)done / (double)total) : 0.0;
 	char line[160];
 	telemetry_format_line(t, line, sizeof(line));
 	printf("\r  [%-10s] %5.1f%% (%u/%u) | %s   ", phase, pct, done, total, line);
 	fflush(stdout);
+
+	if (p && p->accel && p->accel->fpga_has_video) {
+		fpga_fb_show_cli_progress(p->accel, p->mode_title, p->disc_idx, p->disc_total,
+		                          p->disc_name, p->subtitle, phase, done, total, t);
+	}
 }
 
 static void find_lookup_script(const char *argv0, char *out, size_t out_sz) {
@@ -172,9 +187,13 @@ static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
 
 	chd_telemetry_t dt;
 	char out_chd[CUE_PATH_MAX];
+	char sub_info[160];
+	snprintf(sub_info, sizeof(sub_info), "%s | %s | %s",
+	         id.system_name, id.serial[0] ? id.serial : "No Serial", mode_desc);
+	cli_prog_ctx_t pctx = { accel, "SuperDock Optical Rip", 0, 1, id.resolved_title, sub_info };
 	chd_convert_result_t r = chd_rip_disc(
 		&drv, &disc, &cfg->opts, accel, &dt,
-		cli_progress_cb, NULL,
+		cli_progress_cb, &pctx,
 		out_chd, sizeof(out_chd), err, sizeof(err));
 	printf("\n");
 
@@ -183,6 +202,7 @@ static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
 	cd_drive_close(&drv);
 
 	if (r == CONVERT_OK) {
+		fpga_fb_show_cli_done(accel, "SuperDock Optical Rip", id.resolved_title, out_chd, &dt, 1, NULL);
 		printf("  [OK] Ripped & Verified: %s\n", out_chd);
 		if (rec > 0 || gap > 0) {
 			printf("  [INFO] Optical notes: %u retried sector(s), %u boundary gap sector(s) blanked\n",
@@ -198,6 +218,7 @@ static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
 		printf("  [SKIP] Already exists: %s (pass --overwrite to re-rip)\n", out_chd);
 		return 0;
 	} else {
+		fpga_fb_show_cli_done(accel, "SuperDock Optical Rip", id.resolved_title, out_chd, &dt, 0, err);
 		fprintf(stderr, "  [FAIL] %s\n", err);
 		return 1;
 	}
@@ -313,7 +334,24 @@ int main(int argc, char **argv) {
 	}
 
 	if (!cli_mode) {
+		// Apply any non-default MiSTer Core OSD switches as initial TUI defaults
+		uint16_t osd = 0;
+		if (accel_read_osd(&accel, &osd) == 0) {
+			uint16_t drv_sel = (osd >> 1) & 0x03U;
+			if (drv_sel == 1U && cfg.rip_dest_mode == RIP_DEST_MISTER_AUTO) {
+				cfg.rip_dest_mode = RIP_DEST_DRIVE;
+				snprintf(cfg.rip_drive_root, sizeof(cfg.rip_drive_root), "/media/usb0");
+			} else if (drv_sel == 2U && cfg.rip_dest_mode == RIP_DEST_MISTER_AUTO) {
+				cfg.rip_dest_mode = RIP_DEST_DRIVE;
+				snprintf(cfg.rip_drive_root, sizeof(cfg.rip_drive_root), "/media/fat");
+			}
+			if (osd & (1U << 3)) cfg.opts.audio_codec      = AUDIO_CODEC_ZSTD;
+			if (osd & (1U << 4)) cfg.opts.frames_per_hunk  = 4U;
+			if (osd & (1U << 5)) cfg.rip_eject             = 1;
+			if (osd & (1U << 6)) cfg.opts.delete_originals = 1;
+		}
 		int rc = tui_run(&cfg, &accel);
+		accel_video_reset_splash(&accel);
 		accel_free(&accel);
 		return rc;
 	}
@@ -368,15 +406,17 @@ int main(int argc, char **argv) {
 
 		chd_telemetry_t dt;
 		char out_chd[CUE_PATH_MAX];
+		cli_prog_ctx_t pctx = { &accel, "Batch CHD Conversion", i, list.count, disc.disc_name, disc.base_dir };
 		chd_convert_result_t r = chd_convert_disc(
 			&disc, &cfg.opts, &accel, &dt,
-			cli_progress_cb, NULL,
+			cli_progress_cb, &pctx,
 			out_chd, sizeof(out_chd), err, sizeof(err));
 		printf("\n");
 
 		if (r == CONVERT_OK) {
 			ok_cnt++;
 			telemetry_add(&batch_t, &dt);
+			fpga_fb_show_cli_done(&accel, "Batch CHD Conversion", disc.disc_name, out_chd, &dt, 1, NULL);
 			printf("  [OK] Created: %s%s\n", out_chd,
 			       cfg.opts.delete_originals ? " (originals verified & deleted)" : "");
 			telemetry_print_report(stdout, disc.disc_name, &dt);
@@ -385,6 +425,7 @@ int main(int argc, char **argv) {
 			printf("  [SKIP] Already exists: %s\n\n", out_chd);
 		} else {
 			fail_cnt++;
+			fpga_fb_show_cli_done(&accel, "Batch CHD Conversion", disc.disc_name, out_chd, &dt, 0, err);
 			fprintf(stderr, "  [FAIL] %s\n\n", err);
 		}
 	}

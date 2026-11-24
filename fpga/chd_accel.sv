@@ -31,8 +31,8 @@ assign AUDIO_MIX = 2'b00;
 assign LED_POWER = 2'b00;
 assign BUTTONS   = 2'b00;
 
-assign VIDEO_ARX = 13'd16;
-assign VIDEO_ARY = 13'd9;
+assign VIDEO_ARX = 13'd4;
+assign VIDEO_ARY = 13'd3;
 
 ///////// MiSTer OSD Configuration String /////////
 `include "build_id.v"
@@ -40,7 +40,13 @@ localparam CONF_STR = {
 	"CHDAccel;;",
 	"-;",
 	"-,Hardware CHD (Zstd) Accelerator;",
-	"-,4-Lane Zstd + SHA-1 + CRC16;",
+	"-,4-Lane Zstd + SHA-1/CRC16 + HDMI;",
+	"-;",
+	"O[2:1],Rip Drive,MiSTer Auto,USB0,SD (fat);",
+	"O[3],Audio Codec,FLAC (cdfl),Zstd (cdzs);",
+	"O[4],Hunk Size,8 frames (std),4 frames (fast);",
+	"O[5],Eject After Rip,Off,On;",
+	"O[6],Delete Originals,Off,On (Verified);",
 	"-;",
 	"R[0],Reset Accelerator;",
 	"v,0;",
@@ -84,17 +90,21 @@ always @(posedge clk_accel) begin
 end
 wire accel_reset = accel_rst_sync[1];
 
-///////// Phase 3 4-Lane Zstd + SHA-1 + CRC16 DDR3 DMA Engine (100 MHz on f2h_sdram1) /////////
-wire cmd_activity;
+///////// Phase 3+ 4-Lane Zstd + SHA-1 + CRC16 + HDMI Text DMA Engine (100 MHz on f2h_sdram1) /////////
+wire        cmd_activity;
+wire        vram_wr_en;
+wire  [9:0] vram_wr_addr;
+wire [63:0] vram_wr_data;
+wire        video_active;
 
 assign DDRAM_CLK = clk_accel;
 
 chd_accel_dma #(
 	.MAILBOX_WORD_BASE(29'h0600_0000), // Physical DDR3 0x3000_0000
 	.VER_MAJ          (8'd1),
-	.VER_MIN          (8'd0),
+	.VER_MIN          (8'd1),
 	.NUM_LANES        (4),
-	.CAPS_FLAGS       (8'h07),
+	.CAPS_FLAGS       (8'h0F),
 	.POLL_INTERVAL    (16'd128)
 ) accel_dma (
 	.clk             (clk_accel),
@@ -110,32 +120,44 @@ chd_accel_dma #(
 	.ddram_be        (DDRAM_BE),
 	.ddram_we        (DDRAM_WE),
 
+	.osd_status      (status[15:0]),
+	.vram_wr_en      (vram_wr_en),
+	.vram_wr_addr    (vram_wr_addr),
+	.vram_wr_data    (vram_wr_data),
+	.video_active    (video_active),
+
 	.cmd_activity    (cmd_activity)
 );
 
-///////// Fallback Video Generator (Bypassed Automatically When LFB_EN = 1) /////////
+///////// 640x480 @ 59.5 Hz Hardware 80x30 HDMI/CRT Text & Status Display /////////
 wire HBlank, HSync, VBlank, VSync, ce_pix;
 wire [7:0] vid_r, vid_g, vid_b;
 
-// Synchronize activity LED signal into clk_sys domain for visual bar feedback
+// Synchronize activity LED signal into clk_sys domain for LED_DISK
 reg [1:0] act_sync = 2'b00;
 always @(posedge clk_sys) act_sync <= {act_sync[0], cmd_activity};
 
 status_video status_video
 (
-	.clk       (clk_sys),
-	.reset     (raw_reset),
-	.scandouble(forced_scandoubler),
-	.activity  (act_sync[1]),
+	.clk_vid     (clk_sys),
+	.reset       (raw_reset),
+	.activity    (cmd_activity),
+	.video_active(video_active),
+	.osd_status  (status[15:0]),
 
-	.ce_pix    (ce_pix),
-	.HBlank    (HBlank),
-	.HSync     (HSync),
-	.VBlank    (VBlank),
-	.VSync     (VSync),
-	.r         (vid_r),
-	.g         (vid_g),
-	.b         (vid_b)
+	.vram_wr_clk (clk_accel),
+	.vram_wr_en  (vram_wr_en),
+	.vram_wr_addr(vram_wr_addr),
+	.vram_wr_data(vram_wr_data),
+
+	.ce_pix      (ce_pix),
+	.HBlank      (HBlank),
+	.HSync       (HSync),
+	.VBlank      (VBlank),
+	.VSync       (VSync),
+	.r           (vid_r),
+	.g           (vid_g),
+	.b           (vid_b)
 );
 
 assign CLK_VIDEO = clk_sys;

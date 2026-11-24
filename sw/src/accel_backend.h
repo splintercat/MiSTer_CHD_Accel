@@ -12,6 +12,7 @@ typedef struct {
 	int      fpga_detected;
 	int      fpga_has_zstd;
 	int      fpga_has_sha1;
+	int      fpga_has_video;
 	int      force_sw;
 	uint8_t  fpga_ver_maj;
 	uint8_t  fpga_ver_min;
@@ -76,6 +77,12 @@ int accel_sha1_final(accel_backend_t *b, uint8_t digest_out[20], int *used_fpga_
 // Non-blocking SHA-1 update (for overlapping verify decompression with FPGA SHA-1!)
 int accel_sha1_update_submit(accel_backend_t *b, const uint8_t *data, size_t len, int do_finish);
 int accel_sha1_update_collect(accel_backend_t *b, int do_finish, uint8_t digest_out[20]);
+
+// 80x30 Hardware HDMI/CRT Text Framebuffer & Core OSD status (v1.1+ FPGA)
+// `cells` must point to 2400 uint16_t cells (80x30, 4800 bytes).
+int accel_video_write(accel_backend_t *b, const uint16_t *cells_80x30);
+int accel_video_reset_splash(accel_backend_t *b);
+int accel_read_osd(accel_backend_t *b, uint16_t *osd_out);
 
 // Diagnostic benchmark helper (used by chd_probe to measure pure DDR3 burst copy MB/s)
 void accel_bench_ddr_copy(accel_backend_t *b, double *wr_mibs_out, double *rd_mibs_out);

@@ -108,6 +108,7 @@ add_executable(mister-chd-accel
     src/sha1.c
     src/telemetry.c
     src/accel_backend.c
+    src/fpga_fb.c
     src/cue_parser.c
     src/cd_ripper.c
     src/disc_id.c

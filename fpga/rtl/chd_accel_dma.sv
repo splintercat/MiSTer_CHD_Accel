@@ -22,6 +22,7 @@
 //   +0x01000 + k*0x6000 (Word 512   + k*3072): Zstd Lane k Input  (24 KiB each, k=0..3)
 //   +0x19000 + k*0x6000 (Word 12800 + k*3072): Zstd Lane k Output (24 KiB each, k=0..3)
 //   +0x31000            (Word 25088)         : SHA-1 / CRC-16 Stream Buffer (80 KiB)
+//   +0x45000            (Word 35328)         : 80x30 HDMI Text VRAM Buffer (4800 B = 600 words)
 //
 // Opcodes:
 //   0x0000_0000 : CMD_NOP
@@ -35,15 +36,18 @@
 //                                   arg1[15:0]=crc_hunkbytes
 //                                   resp_val0={crc3,crc2,crc1,crc0}, Words 6..8=digest if finished
 //   0x0000_0022 : CMD_SHA1_FINAL -> finalizes SHA-1 -> Words 6..8=digest
+//   0x0000_0030 : CMD_VIDEO_WRITE-> arg0[15:0]=word_count (1..600 -> DMA +0x45000 to text_vram;
+//                                   0 -> return to built-in hardware splash screen)
+//   0x0000_0031 : CMD_READ_OSD   -> resp_val0 = {48'd0, osd_status[15:0]}
 // =============================================================================
 `timescale 1ns/1ps
 
 module chd_accel_dma #(
     parameter [28:0] MAILBOX_WORD_BASE = 29'h0600_0000, // 0x3000_0000 >> 3
     parameter  [7:0] VER_MAJ           = 8'd1,
-    parameter  [7:0] VER_MIN           = 8'd0,
+    parameter  [7:0] VER_MIN           = 8'd1,
     parameter int    NUM_LANES         = 4,             // 1..4 parallel Zstd lanes
-    parameter  [7:0] CAPS_FLAGS        = 8'h07,         // b0=mailbox, b1=zstd, b2=sha1+crc16
+    parameter  [7:0] CAPS_FLAGS        = 8'h0F,         // b0=mailbox, b1=zstd, b2=sha1+crc16, b3=hdmi_text
     parameter [15:0] POLL_INTERVAL     = 16'd128        // ~1.28 us @ 100 MHz
 ) (
     input  logic        clk,
@@ -60,6 +64,13 @@ module chd_accel_dma #(
     output logic [7:0]  ddram_be,
     output logic        ddram_we,
 
+    // MiSTer Core OSD switches & 80x30 HDMI Text VRAM write port (clk domain)
+    input  logic [15:0] osd_status,
+    output logic        vram_wr_en,
+    output logic [9:0]  vram_wr_addr,
+    output logic [63:0] vram_wr_data,
+    output logic        video_active,
+
     output logic        cmd_activity
 );
 
@@ -73,6 +84,8 @@ module chd_accel_dma #(
     localparam [31:0] CMD_SHA1_INIT  = 32'h0000_0020;
     localparam [31:0] CMD_SHA1_UPDATE= 32'h0000_0021;
     localparam [31:0] CMD_SHA1_FINAL = 32'h0000_0022;
+    localparam [31:0] CMD_VIDEO_WRITE= 32'h0000_0030;
+    localparam [31:0] CMD_READ_OSD   = 32'h0000_0031;
 
     localparam [31:0] STATUS_OK      = 32'h0000_0000;
     localparam [31:0] STATUS_BAD_ARG = 32'hFFFF_FFFD;
@@ -82,6 +95,7 @@ module chd_accel_dma #(
     localparam [28:0] WORD_OUT_BASE  = MAILBOX_WORD_BASE + 29'd12800; // +0x19000
     localparam [28:0] WORD_SLOT_STEP = 29'd3072;                      // 24 KiB / 8
     localparam [28:0] WORD_SHA_BASE  = MAILBOX_WORD_BASE + 29'd25088; // +0x31000
+    localparam [28:0] WORD_VID_BASE  = MAILBOX_WORD_BASE + 29'd35328; // +0x45000
 
     localparam [7:0]  NUM_LANES_U8   = NUM_LANES[7:0];
     localparam [63:0] WORD0_IDENT    = {VER_MAJ, VER_MIN, NUM_LANES_U8, CAPS_FLAGS, MAGIC_CHDZ};
@@ -230,6 +244,10 @@ module chd_accel_dma #(
         S_SH_FIN_WAIT    = 6'd27,
         S_SH_WR_DIGEST   = 6'd28,
 
+        // Video Text VRAM DMA (+0x45000 -> text_vram)
+        S_VID_BURST_REQ  = 6'd33,
+        S_VID_BURST_CAP  = 6'd34,
+
         // Command completion
         S_WR_RESP        = 6'd29,
         S_WR_ACK         = 6'd30
@@ -281,6 +299,13 @@ module chd_accel_dma #(
     logic [1:0]  sh_crc_slot;
     logic [15:0] sh_crc_res [0:3];
     logic [1:0]  sh_digest_step;
+
+    // Video Text VRAM DMA control
+    logic [9:0]  vid_words_rem;
+    logic [9:0]  vid_wr_ptr;
+    logic [3:0]  vid_bcnt;
+    logic [15:0] osd_sync1, osd_sync2;
+    assign vid_bcnt = (vid_words_rem >= 10'd8) ? 4'd8 : vid_words_rem[3:0];
 
     // Helper: select byte `byte_in_burst` from `burst_buf[0..7]`
     logic [63:0] cur_burst_word;
@@ -469,7 +494,18 @@ module chd_accel_dma #(
             sh_crc_byte_cnt   <= 16'd0;
             sh_crc_slot       <= 2'd0;
             sh_digest_step    <= 2'd0;
+            vid_words_rem     <= 10'd0;
+            vid_wr_ptr        <= 10'd0;
+            vram_wr_en        <= 1'b0;
+            vram_wr_addr      <= 10'd0;
+            vram_wr_data      <= 64'd0;
+            video_active      <= 1'b0;
+            osd_sync1         <= 16'd0;
+            osd_sync2         <= 16'd0;
         end else begin
+            osd_sync1         <= osd_status;
+            osd_sync2         <= osd_sync1;
+            vram_wr_en        <= 1'b0;
             // Pipeline armed -> launched (2 cycles after lane_start so old lane_done has cleared)
             z_lane_launched <= z_lane_launched | z_lane_armed;
             z_lane_armed    <= 4'd0;
@@ -721,6 +757,27 @@ module chd_accel_dma #(
                             sh_do_finish <= 1'b1;
                             sh_do_crc16  <= 1'b0;
                             state        <= S_SH_FIN_WAIT_RDY;
+                        end
+
+                        CMD_VIDEO_WRITE: begin
+                            if (cur_arg0[15:0] == 16'd0) begin
+                                video_active <= 1'b0;
+                                resp_val0    <= 64'd0;
+                                state        <= S_WR_RESP;
+                            end else if (cur_arg0[15:0] > 16'd600) begin
+                                resp_status <= STATUS_BAD_ARG;
+                                state       <= S_WR_RESP;
+                            end else begin
+                                vid_words_rem <= cur_arg0[9:0];
+                                vid_wr_ptr    <= 10'd0;
+                                ddr_word_ptr  <= WORD_VID_BASE;
+                                state         <= S_VID_BURST_REQ;
+                            end
+                        end
+
+                        CMD_READ_OSD: begin
+                            resp_val0 <= {48'd0, osd_sync2};
+                            state     <= S_WR_RESP;
                         end
 
                         default: begin
@@ -1053,6 +1110,45 @@ module chd_accel_dma #(
                             state <= S_WR_RESP;
                         end else begin
                             sh_digest_step <= sh_digest_step + 2'd1;
+                        end
+                    end
+                end
+
+                // =============================================================
+                // CMD_VIDEO_WRITE: Burst DMA +0x45000 -> Dual-Clock Text VRAM
+                // =============================================================
+                S_VID_BURST_REQ: begin
+                    if (!ddram_rd) begin
+                        burst_n        <= vid_bcnt;
+                        burst_idx      <= 4'd0;
+                        ddram_addr     <= ddr_word_ptr;
+                        ddram_burstcnt <= {4'd0, vid_bcnt};
+                        ddram_rd       <= 1'b1;
+                    end else if (!ddram_busy) begin
+                        ddram_rd     <= 1'b0;
+                        ddr_word_ptr <= ddr_word_ptr + {25'd0, burst_n};
+                        state        <= S_VID_BURST_CAP;
+                    end
+                end
+
+                S_VID_BURST_CAP: begin
+                    if (ddram_dout_ready) begin
+                        vram_wr_en   <= 1'b1;
+                        vram_wr_addr <= vid_wr_ptr;
+                        vram_wr_data <= ddram_dout;
+                        vid_wr_ptr   <= vid_wr_ptr + 10'd1;
+                        if (burst_idx + 4'd1 >= burst_n) begin
+                            if (vid_words_rem <= {6'd0, burst_n}) begin
+                                vid_words_rem <= 10'd0;
+                                video_active  <= 1'b1;
+                                resp_val0     <= {54'd0, vid_wr_ptr + 10'd1};
+                                state         <= S_WR_RESP;
+                            end else begin
+                                vid_words_rem <= vid_words_rem - {6'd0, burst_n};
+                                state         <= S_VID_BURST_REQ;
+                            end
+                        end else begin
+                            burst_idx <= burst_idx + 4'd1;
                         end
                     end
                 end

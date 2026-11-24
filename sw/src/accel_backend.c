@@ -17,6 +17,7 @@
 #define CAPS_MAILBOX      0x01U
 #define CAPS_ZSTD_BATCH   0x02U
 #define CAPS_SHA1_CRC16   0x04U
+#define CAPS_HDMI_TEXT    0x08U
 
 #define CMD_NOP           0x00000000U
 #define CMD_PING_XOR      0x00000001U
@@ -25,11 +26,14 @@
 #define CMD_SHA1_INIT     0x00000020U
 #define CMD_SHA1_UPDATE   0x00000021U
 #define CMD_SHA1_FINAL    0x00000022U
+#define CMD_VIDEO_WRITE   0x00000030U
+#define CMD_READ_OSD      0x00000031U
 
 #define OFF_IN_BASE       0x01000UL
 #define OFF_OUT_BASE      0x19000UL
 #define OFF_SLOT_STEP     0x06000UL // 24 KiB per lane
 #define OFF_SHA_BASE      0x31000UL // 80 KiB SHA-1 / CRC-16 buffer
+#define OFF_VID_BASE      0x45000UL // 4800 B (600 words) 80x30 HDMI text VRAM buffer
 
 #if defined(__arm__) || defined(__aarch64__)
 
@@ -277,6 +281,9 @@ static void probe_and_map_fpga(accel_backend_t *b) {
 			b->ddr_map       = (volatile uint8_t *)map;
 			b->cmd_seq       = (uint32_t)(w[4] >> 32);
 
+			if (b->fpga_flags & CAPS_HDMI_TEXT) {
+				b->fpga_has_video = 1;
+			}
 			if (!b->force_sw) {
 				if (b->fpga_lanes > 0 && (b->fpga_flags & CAPS_ZSTD_BATCH)) {
 					b->fpga_has_zstd = 1;
@@ -537,6 +544,44 @@ int accel_sha1_final(accel_backend_t *b, uint8_t digest_out[20], int *used_fpga_
 	(void)b; (void)digest_out;
 #endif
 	return -1;
+}
+
+int accel_video_write(accel_backend_t *b, const uint16_t *cells_80x30) {
+#if defined(__arm__) || defined(__aarch64__)
+	if (!b || !b->fpga_has_video || !b->ddr_map || !cells_80x30) return -1;
+	if (b->inflight_active) return 0; // Never collide with an in-flight Zstd/SHA-1 command!
+	ddr_copy_to(b->ddr_map + OFF_VID_BASE, (const uint8_t *)cells_80x30, 4800U);
+	return fpga_exec_cmd(b, CMD_VIDEO_WRITE, 600ULL, 0, NULL);
+#else
+	(void)b; (void)cells_80x30;
+	return 0;
+#endif
+}
+
+int accel_video_reset_splash(accel_backend_t *b) {
+#if defined(__arm__) || defined(__aarch64__)
+	if (!b || !b->fpga_has_video || !b->ddr_map) return -1;
+	if (b->inflight_active) return 0;
+	return fpga_exec_cmd(b, CMD_VIDEO_WRITE, 0ULL, 0, NULL);
+#else
+	(void)b;
+	return 0;
+#endif
+}
+
+int accel_read_osd(accel_backend_t *b, uint16_t *osd_out) {
+	if (osd_out) *osd_out = 0;
+#if defined(__arm__) || defined(__aarch64__)
+	if (!b || !b->fpga_has_video || !b->ddr_map) return -1;
+	if (b->inflight_active) return -1;
+	uint64_t resp = 0;
+	if (fpga_exec_cmd(b, CMD_READ_OSD, 0, 0, &resp) != 0) return -1;
+	if (osd_out) *osd_out = (uint16_t)(resp & 0xFFFFU);
+	return 0;
+#else
+	(void)b;
+	return -1;
+#endif
 }
 
 void accel_bench_ddr_copy(accel_backend_t *b, double *wr_mibs_out, double *rd_mibs_out) {
