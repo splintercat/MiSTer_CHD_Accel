@@ -208,6 +208,50 @@ static int run_phase3_selftest(void) {
 		free(dec_b);
 	}
 
+	// 3. Hardware FLAC (cdfl) 4-Hunk Batch throughput & sanity check
+	if (accel.fpga_has_flac) {
+		const size_t HLEN = 18816; // 8 CD sectors = 2 x 2352 stereo samples
+		uint8_t *in_b[4], *out_b[4];
+		const uint8_t *srcs[4];
+		size_t dcaps[4], olens[4];
+		for (int k = 0; k < 4; k++) {
+			in_b[k]  = (uint8_t *)malloc(HLEN);
+			out_b[k] = (uint8_t *)malloc(HLEN + 512);
+			for (size_t i = 0; i < HLEN; i += 4) {
+				int16_t s = (k == 0) ? 0 : (int16_t)(((i * 13) & 0x3FFF) - 0x2000);
+				in_b[k][i + 0] = (uint8_t)(((uint16_t)s) >> 8);
+				in_b[k][i + 1] = (uint8_t)(((uint16_t)s) & 0xFFU);
+				in_b[k][i + 2] = in_b[k][i + 0];
+				in_b[k][i + 3] = in_b[k][i + 1];
+			}
+			srcs[k]  = in_b[k];
+			dcaps[k] = HLEN + 512;
+			olens[k] = 0;
+		}
+		int used = 0;
+		uint64_t t0 = now_us();
+		const int batches = 8;
+		for (int it = 0; it < batches; it++) {
+			if (accel_flac_batch(&accel, 4, 2, srcs, out_b, dcaps, olens, &used) != 0 || !used) {
+				fprintf(stderr, "  [FAIL] HW FLAC_ENCODE failed!\n");
+				ok = -1;
+				break;
+			}
+		}
+		uint64_t dt_us = now_us() - t0;
+		if (ok == 0) {
+			if (out_b[0][0] != 0xFF || out_b[0][1] != 0xF8) {
+				fprintf(stderr, "  [FAIL] HW FLAC bad sync header: %02X %02X\n", out_b[0][0], out_b[0][1]);
+				ok = -1;
+			} else {
+				double mbps = ((double)(batches * 4 * HLEN) / (1024.0 * 1024.0)) / ((double)dt_us / 1e6);
+				printf("  [PASS] HW FLAC cdfl  : 4-hunk batch verified (out=%zu/%zu/%zu/%zu B, %.1f MiB/s)\n",
+				       olens[0], olens[1], olens[2], olens[3], mbps);
+			}
+		}
+		for (int k = 0; k < 4; k++) { free(in_b[k]); free(out_b[k]); }
+	}
+
 	accel_free(&accel);
 	return ok;
 }
@@ -290,10 +334,11 @@ int main(int argc, char **argv) {
 	printf("  Magic        : 0x%08X (\"CHDZ\")\n", magic);
 	printf("  Version      : v%u.%u\n", ver_maj, ver_min);
 	printf("  Zstd Lanes   : %u\n", lanes);
-	printf("  Caps Flags   : 0x%02X%s%s%s\n", flags,
+	printf("  Caps Flags   : 0x%02X%s%s%s%s\n", flags,
 	       (flags & 0x02) ? " [ZSTD]" : "",
 	       (flags & 0x04) ? " [SHA1+CRC16]" : "",
-	       (flags & 0x08) ? " [HDMI-TXT]" : "");
+	       (flags & 0x08) ? " [HDMI-TXT]" : "",
+	       (flags & 0x10) ? " [FLAC]" : "");
 	printf("  Heartbeat    : %" PRIu64 " -> %" PRIu64 " (measured %.2f MHz)\n", hb0, hb1, mhz);
 	printf("------------------------------------------------------------\n");
 

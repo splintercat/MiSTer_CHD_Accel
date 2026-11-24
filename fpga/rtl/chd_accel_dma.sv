@@ -43,15 +43,18 @@
 //                                   (sticky rising-edge triggers & pad presses auto-cleared on read)
 //   0x0000_0032 : CMD_WRITE_OSD  -> arg0[15:0] pushed to MiSTer Core OSD via hps_io.status_set
 //                                   (masks out momentary reset/trigger bits [0],[8],[12])
+//   0x0000_0040 : CMD_FLAC_ENCODE-> arg0[15:0]=frames_per_hunk (1 or 2 x 2352 stereo samples),
+//                                   arg1[3:0]=slot_mask (1..4 audio hunks in slots 0..3)
+//                                   resp_val0={out_len3,out_len2,out_len1,out_len0}
 // =============================================================================
 `timescale 1ns/1ps
 
 module chd_accel_dma #(
     parameter [28:0] MAILBOX_WORD_BASE = 29'h0600_0000, // 0x3000_0000 >> 3
     parameter  [7:0] VER_MAJ           = 8'd1,
-    parameter  [7:0] VER_MIN           = 8'd4,
+    parameter  [7:0] VER_MIN           = 8'd5,
     parameter int    NUM_LANES         = 4,             // 1..4 parallel Zstd lanes
-    parameter  [7:0] CAPS_FLAGS        = 8'h0F,         // b0=mailbox, b1=zstd, b2=sha1+crc16, b3=hdmi_text
+    parameter  [7:0] CAPS_FLAGS        = 8'h1F,         // b0=mailbox, b1=zstd, b2=sha1+crc16, b3=hdmi_text, b4=flac
     parameter [15:0] POLL_INTERVAL     = 16'd128        // ~1.28 us @ 100 MHz
 ) (
     input  logic        clk,
@@ -94,6 +97,7 @@ module chd_accel_dma #(
     localparam [31:0] CMD_VIDEO_WRITE= 32'h0000_0030;
     localparam [31:0] CMD_READ_OSD   = 32'h0000_0031;
     localparam [31:0] CMD_WRITE_OSD  = 32'h0000_0032;
+    localparam [31:0] CMD_FLAC_ENCODE= 32'h0000_0040;
 
     localparam [31:0] STATUS_OK      = 32'h0000_0000;
     localparam [31:0] STATUS_BAD_ARG = 32'hFFFF_FFFD;
@@ -210,6 +214,37 @@ module chd_accel_dma #(
     );
 
     // =========================================================================
+    // Hardware FLAC (cdfl) Frame Encoder (100 MHz, ~50-200 MB/s!)
+    // =========================================================================
+    logic        fl_in_wr_en;
+    logic [11:0] fl_in_wr_addr;
+    logic [31:0] fl_in_wr_data;
+    logic        fl_start;
+    logic [7:0]  fl_frame_num;
+    /* verilator lint_off UNUSED */
+    logic        fl_busy;
+    /* verilator lint_on UNUSED */
+    logic        fl_done;
+    logic [13:0] fl_out_len;
+    logic [13:0] fl_out_rd_addr;
+    logic [7:0]  fl_out_rd_data;
+
+    flac_enc u_flac_enc (
+        .clk         (clk),
+        .reset       (reset),
+        .in_wr_en    (fl_in_wr_en),
+        .in_wr_addr  (fl_in_wr_addr),
+        .in_wr_data  (fl_in_wr_data),
+        .start       (fl_start),
+        .frame_num   (fl_frame_num),
+        .busy        (fl_busy),
+        .done        (fl_done),
+        .out_len     (fl_out_len),
+        .out_rd_addr (fl_out_rd_addr),
+        .out_rd_data (fl_out_rd_data)
+    );
+
+    // =========================================================================
     // Main DMA & Mailbox Controller FSM
     // =========================================================================
     typedef enum logic [5:0] {
@@ -255,6 +290,16 @@ module chd_accel_dma #(
         // Video Text VRAM DMA (+0x45000 -> text_vram)
         S_VID_BURST_REQ  = 6'd33,
         S_VID_BURST_CAP  = 6'd34,
+
+        // Hardware FLAC Batch DMA (slots 0..3, 1..2 x 2352 stereo samples/slot)
+        S_FL_NEXT        = 6'd35,
+        S_FL_RD_REQ      = 6'd36,
+        S_FL_RD_CAP      = 6'd37,
+        S_FL_UNPACK      = 6'd38,
+        S_FL_WAIT_DONE   = 6'd39,
+        S_FL_PACK_RD     = 6'd40,
+        S_FL_PACK        = 6'd41,
+        S_FL_BURST_WR    = 6'd42,
 
         // Command completion
         S_WR_RESP        = 6'd29,
@@ -317,6 +362,20 @@ module chd_accel_dma #(
     logic        osd_trig_rip, osd_trig_conv;
     logic [11:0] joy_sync1, joy_sync2, joy_prev, joy_edge;
     assign vid_bcnt = (vid_words_rem >= 10'd8) ? 4'd8 : vid_words_rem[3:0];
+
+    // Hardware FLAC batch control
+    logic [1:0]  fl_num_frames;     // 1 (4-frame hunk) or 2 (8-frame hunk)
+    logic [1:0]  fl_frame_idx;      // 0..1
+    logic [11:0] fl_sample_ptr;     // 0..2351
+    logic [3:0]  fl_unpack_idx;     // 0..15 stereo samples per 8-word burst
+    logic [13:0] fl_frame_bytes;    // encoded bytes in current FLAC frame
+    logic [13:0] fl_rd_ptr;         // 0..fl_frame_bytes-1
+    logic [15:0] fl_slot_out_bytes; // total bytes across 1..2 frames in current slot
+    logic [15:0] fl_out_len_latched [0:3];
+    logic [28:0] fl_in_ddr_ptr;
+    logic [28:0] fl_out_ddr_ptr;
+    logic        fl_slot_finishing; // 1 when flushing final burst of current slot
+    logic [1:0]  fl_launch_pipe;    // 2-cycle delay after fl_start so old fl_done clears
 
     // Helper: select byte `byte_in_burst` from `burst_buf[0..7]`
     logic [63:0] cur_burst_word;
@@ -486,6 +545,7 @@ module chd_accel_dma #(
                 lane_start[k]        <= 1'b0;
                 lane_in_len[k]       <= 15'd0;
                 z_out_len_latched[k] <= 16'd0;
+                fl_out_len_latched[k]<= 16'd0;
                 sh_crc_res[k]        <= 16'd0;
             end
             for (k = 0; k < 8; k = k + 1) begin
@@ -523,6 +583,23 @@ module chd_accel_dma #(
             joy_edge          <= 12'd0;
             osd_set_val       <= 16'd0;
             osd_set_tgl       <= 1'b0;
+            fl_in_wr_en       <= 1'b0;
+            fl_in_wr_addr     <= 12'd0;
+            fl_in_wr_data     <= 32'd0;
+            fl_start          <= 1'b0;
+            fl_frame_num      <= 8'd0;
+            fl_out_rd_addr    <= 14'd0;
+            fl_num_frames     <= 2'd0;
+            fl_frame_idx      <= 2'd0;
+            fl_sample_ptr     <= 12'd0;
+            fl_unpack_idx     <= 4'd0;
+            fl_frame_bytes    <= 14'd0;
+            fl_rd_ptr         <= 14'd0;
+            fl_slot_out_bytes <= 16'd0;
+            fl_in_ddr_ptr     <= 29'd0;
+            fl_out_ddr_ptr    <= 29'd0;
+            fl_slot_finishing <= 1'b0;
+            fl_launch_pipe    <= 2'b00;
         end else begin
             osd_sync1         <= osd_status;
             osd_sync2         <= osd_sync1;
@@ -535,6 +612,9 @@ module chd_accel_dma #(
             joy_prev          <= joy_sync2;
             joy_edge          <= joy_edge | (joy_sync2 & ~joy_prev);
             vram_wr_en        <= 1'b0;
+            fl_in_wr_en       <= 1'b0;
+            fl_start          <= 1'b0;
+            fl_launch_pipe    <= {fl_launch_pipe[0], fl_start};
             // Pipeline armed -> launched (2 cycles after lane_start so old lane_done has cleared)
             z_lane_launched <= z_lane_launched | z_lane_armed;
             z_lane_armed    <= 4'd0;
@@ -817,6 +897,25 @@ module chd_accel_dma #(
                             osd_set_tgl   <= ~osd_set_tgl;
                             resp_val0     <= {48'd0, cur_arg0[15:0] & 16'hEEFE};
                             state         <= S_WR_RESP;
+                        end
+
+                        CMD_FLAC_ENCODE: begin
+                            if (cur_arg0[15:0] != 16'd1 && cur_arg0[15:0] != 16'd2) begin
+                                resp_status <= STATUS_BAD_ARG;
+                                state       <= S_WR_RESP;
+                            end else if (cur_arg1[3:0] == 4'd0) begin
+                                resp_val0 <= 64'd0;
+                                state     <= S_WR_RESP;
+                            end else begin
+                                fl_num_frames         <= cur_arg0[1:0];
+                                z_lane_mask           <= cur_arg1[3:0];
+                                z_lane_iter           <= 3'd0;
+                                fl_out_len_latched[0] <= 16'd0;
+                                fl_out_len_latched[1] <= 16'd0;
+                                fl_out_len_latched[2] <= 16'd0;
+                                fl_out_len_latched[3] <= 16'd0;
+                                state                 <= S_FL_NEXT;
+                            end
                         end
 
                         default: begin
@@ -1188,6 +1287,201 @@ module chd_accel_dma #(
                             end
                         end else begin
                             burst_idx <= burst_idx + 4'd1;
+                        end
+                    end
+                end
+
+                // =============================================================
+                // CMD_FLAC_ENCODE: Hardware FLAC Batch (1..4 audio hunks)
+                // =============================================================
+                S_FL_NEXT: begin
+                    if (z_lane_iter == 3'd4) begin
+                        resp_val0 <= {fl_out_len_latched[3], fl_out_len_latched[2],
+                                      fl_out_len_latched[1], fl_out_len_latched[0]};
+                        state     <= S_WR_RESP;
+                    end else if (!z_lane_mask[z_lane_iter[1:0]]) begin
+                        z_lane_iter <= z_lane_iter + 3'd1;
+                    end else begin
+                        z_cur_lane        <= z_lane_iter[1:0];
+                        fl_frame_idx      <= 2'd0;
+                        fl_sample_ptr     <= 12'd0;
+                        fl_slot_out_bytes <= 16'd0;
+                        fl_in_ddr_ptr     <= in_slot_base(z_lane_iter[1:0]);
+                        fl_out_ddr_ptr    <= out_slot_base(z_lane_iter[1:0]);
+                        pack_word         <= 64'd0;
+                        pack_byte_pos     <= 3'd0;
+                        pack_word_cnt     <= 4'd0;
+                        fl_slot_finishing <= 1'b0;
+                        state             <= S_FL_RD_REQ;
+                    end
+                end
+
+                // Burst-read 8 words (64 B = 16 stereo samples; 147 bursts = 2,352 samples exact!)
+                S_FL_RD_REQ: begin
+                    if (!ddram_rd) begin
+                        burst_n        <= 4'd8;
+                        burst_idx      <= 4'd0;
+                        ddram_addr     <= fl_in_ddr_ptr;
+                        ddram_burstcnt <= 8'd8;
+                        ddram_rd       <= 1'b1;
+                    end else if (!ddram_busy) begin
+                        ddram_rd      <= 1'b0;
+                        fl_in_ddr_ptr <= fl_in_ddr_ptr + 29'd8;
+                        state         <= S_FL_RD_CAP;
+                    end
+                end
+
+                S_FL_RD_CAP: begin
+                    if (ddram_dout_ready) begin
+                        burst_buf[burst_idx[2:0]] <= ddram_dout;
+                        if (burst_idx + 4'd1 >= burst_n) begin
+                            fl_unpack_idx <= 4'd0;
+                            state         <= S_FL_UNPACK;
+                        end else begin
+                            burst_idx <= burst_idx + 4'd1;
+                        end
+                    end
+                end
+
+                // Unpack 16 big-endian stereo samples from 8 DDR3 words into flac_enc BRAM
+                S_FL_UNPACK: begin
+                    logic [63:0] fw;
+                    logic [31:0] sw;
+                    fw = burst_buf[fl_unpack_idx[3:1]];
+                    if (!fl_unpack_idx[0]) begin
+                        // Bytes 0..3 -> {L_hi=b0, L_lo=b1, R_hi=b2, R_lo=b3}
+                        sw = {fw[7:0], fw[15:8], fw[23:16], fw[31:24]};
+                    end else begin
+                        // Bytes 4..7 -> {L_hi=b4, L_lo=b5, R_hi=b6, R_lo=b7}
+                        sw = {fw[39:32], fw[47:40], fw[55:48], fw[63:56]};
+                    end
+
+                    fl_in_wr_en   <= 1'b1;
+                    fl_in_wr_addr <= fl_sample_ptr;
+                    fl_in_wr_data <= sw;
+
+                    if (fl_sample_ptr == 12'd2351) begin
+                        fl_start       <= 1'b1;
+                        fl_frame_num   <= {6'd0, fl_frame_idx};
+                        fl_launch_pipe <= 2'b00;
+                        state          <= S_FL_WAIT_DONE;
+                    end else begin
+                        fl_sample_ptr <= fl_sample_ptr + 12'd1;
+                        if (fl_unpack_idx == 4'd15) begin
+                            state <= S_FL_RD_REQ;
+                        end else begin
+                            fl_unpack_idx <= fl_unpack_idx + 4'd1;
+                        end
+                    end
+                end
+
+                S_FL_WAIT_DONE: begin
+                    // Wait until fl_start has propagated & cleared old fl_done (2 cycles)
+                    if (fl_launch_pipe == 2'b00 && !fl_start && fl_done && !fl_busy) begin
+                        fl_frame_bytes    <= fl_out_len;
+                        fl_rd_ptr         <= 14'd0;
+                        fl_out_rd_addr    <= 14'd0;
+                        fl_slot_out_bytes <= fl_slot_out_bytes + {2'd0, fl_out_len};
+                        state             <= S_FL_PACK_RD;
+                    end
+                end
+
+                S_FL_PACK_RD: begin
+                    // 1-cycle synchronous read latency for flac_enc.out_ram
+                    state <= S_FL_PACK;
+                end
+
+                // Pack encoded FLAC bytes seamlessly across Frame 0 -> Frame 1 into 64-bit DDR3 bursts
+                S_FL_PACK: begin
+                    logic [63:0] next_pw;
+                    next_pw = pack_word | ({56'd0, fl_out_rd_data} << ({3'd0, pack_byte_pos} << 3));
+
+                    if (fl_rd_ptr + 14'd1 >= fl_frame_bytes) begin
+                        // End of current FLAC frame!
+                        if (fl_frame_idx + 2'd1 < fl_num_frames) begin
+                            // More frames in this hunk: keep partial pack_word intact,
+                            // and flush any complete words in burst_buf[] before S_FL_RD_CAP reuses it!
+                            fl_frame_idx  <= fl_frame_idx + 2'd1;
+                            fl_sample_ptr <= 12'd0;
+                            if (pack_byte_pos == 3'd7) begin
+                                burst_buf[pack_word_cnt[2:0]] <= next_pw;
+                                pack_word     <= 64'd0;
+                                pack_byte_pos <= 3'd0;
+                                burst_n       <= pack_word_cnt + 4'd1;
+                                burst_idx     <= 4'd0;
+                                pack_word_cnt <= 4'd0;
+                                state         <= S_FL_BURST_WR;
+                            end else begin
+                                pack_word     <= next_pw;
+                                pack_byte_pos <= pack_byte_pos + 3'd1;
+                                if (pack_word_cnt > 4'd0) begin
+                                    burst_n       <= pack_word_cnt;
+                                    burst_idx     <= 4'd0;
+                                    pack_word_cnt <= 4'd0;
+                                    state         <= S_FL_BURST_WR;
+                                end else begin
+                                    state <= S_FL_RD_REQ;
+                                end
+                            end
+                        end else begin
+                            // Final byte of final frame in this slot: flush partial word + burst!
+                            burst_buf[pack_word_cnt[2:0]] <= next_pw;
+                            burst_n           <= pack_word_cnt + 4'd1;
+                            burst_idx         <= 4'd0;
+                            pack_word         <= 64'd0;
+                            pack_byte_pos     <= 3'd0;
+                            pack_word_cnt     <= 4'd0;
+                            fl_slot_finishing <= 1'b1;
+                            state             <= S_FL_BURST_WR;
+                        end
+                    end else begin
+                        fl_rd_ptr      <= fl_rd_ptr + 14'd1;
+                        fl_out_rd_addr <= fl_rd_ptr + 14'd1;
+                        if (pack_byte_pos == 3'd7) begin
+                            burst_buf[pack_word_cnt[2:0]] <= next_pw;
+                            pack_word     <= 64'd0;
+                            pack_byte_pos <= 3'd0;
+                            if (pack_word_cnt == 4'd7) begin
+                                burst_n       <= 4'd8;
+                                burst_idx     <= 4'd0;
+                                pack_word_cnt <= 4'd0;
+                                state         <= S_FL_BURST_WR;
+                            end else begin
+                                pack_word_cnt <= pack_word_cnt + 4'd1;
+                                state         <= S_FL_PACK_RD;
+                            end
+                        end else begin
+                            pack_word     <= next_pw;
+                            pack_byte_pos <= pack_byte_pos + 3'd1;
+                            state         <= S_FL_PACK_RD;
+                        end
+                    end
+                end
+
+                S_FL_BURST_WR: begin
+                    if (!ddram_we) begin
+                        ddram_addr     <= fl_out_ddr_ptr;
+                        ddram_burstcnt <= {4'd0, burst_n};
+                        ddram_din      <= burst_buf[0];
+                        ddram_we       <= 1'b1;
+                        burst_idx      <= 4'd0;
+                    end else if (!ddram_busy) begin
+                        if (burst_idx + 4'd1 >= burst_n) begin
+                            ddram_we       <= 1'b0;
+                            fl_out_ddr_ptr <= fl_out_ddr_ptr + {25'd0, burst_n};
+                            if (fl_slot_finishing) begin
+                                fl_out_len_latched[z_cur_lane] <= fl_slot_out_bytes;
+                                z_lane_iter                    <= z_lane_iter + 3'd1;
+                                state                          <= S_FL_NEXT;
+                            end else if (fl_sample_ptr == 12'd0 && fl_rd_ptr + 14'd1 >= fl_frame_bytes) begin
+                                // Finished flushing an exact-8-word boundary right between Frame 0 and Frame 1
+                                state <= S_FL_RD_REQ;
+                            end else begin
+                                state <= S_FL_PACK_RD;
+                            end
+                        end else begin
+                            burst_idx <= burst_idx + 4'd1;
+                            ddram_din <= burst_buf[burst_idx[2:0] + 3'd1];
                         end
                     end
                 end

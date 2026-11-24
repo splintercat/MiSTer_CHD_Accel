@@ -12,6 +12,7 @@ typedef struct {
 	int      fpga_detected;
 	int      fpga_has_zstd;
 	int      fpga_has_sha1;
+	int      fpga_has_flac;
 	int      fpga_has_video;
 	int      force_sw;
 	uint8_t  fpga_ver_maj;
@@ -35,6 +36,7 @@ typedef struct {
 
 int  accel_init(accel_backend_t *b, int zstd_level);
 int  accel_init_ex(accel_backend_t *b, int zstd_level, int force_sw);
+void accel_set_force_sw(accel_backend_t *b, int force_sw);
 void accel_free(accel_backend_t *b);
 
 // Synchronous batch Zstd (1..4 lanes on FPGA, or SW fallback)
@@ -63,6 +65,18 @@ size_t accel_zstd_compress(accel_backend_t *b,
                            const uint8_t *src, size_t src_len,
                            uint8_t *dst, size_t dst_cap,
                            int *used_fpga_out);
+
+// Synchronous batch Hardware FLAC (1..4 audio hunks, num_frames_per_hunk = 1 or 2 x 2352 stereo samples)
+// Input slots are big-endian CD audio bytes (9,408 B for 1 frame, 18,816 B for 2 frames).
+// Returns 0 on FPGA success (*used_fpga_out = 1), or -1 if unavailable (caller uses ARM libFLAC fallback).
+int accel_flac_batch(accel_backend_t *b,
+                     int count,
+                     int num_frames_per_hunk,
+                     const uint8_t *const srcs[],
+                     uint8_t *const dsts[],
+                     const size_t dst_caps[],
+                     size_t out_lens[],
+                     int *used_fpga_out);
 
 // Synchronous streaming SHA-1 + simultaneous per-hunk CCITT CRC-16 (up to 81,920 B/call)
 int accel_sha1_init(accel_backend_t *b, int *used_fpga_out);

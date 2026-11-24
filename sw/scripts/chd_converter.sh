@@ -78,9 +78,9 @@ release_busy_lock() {
 }
 
 run_probe() {
-    local restore_menu=0
+    PROBE_RESTORE_MENU=0
     if [[ "${1:-}" == "--restore-menu" ]]; then
-        restore_menu=1
+        PROBE_RESTORE_MENU=1
     fi
 
     if [[ ! -x "${PROBE_BIN}" ]]; then
@@ -94,7 +94,7 @@ run_probe() {
 
     cleanup_probe() {
         release_busy_lock
-        if [[ "${restore_menu}" -eq 1 && -f "${MENU_RBF}" ]]; then
+        if [[ "${PROBE_RESTORE_MENU:-0}" -eq 1 && -f "${MENU_RBF}" ]]; then
             echo "Restoring MiSTer menu (${MENU_RBF})..."
             send_mister_cmd "load_core ${MENU_RBF}" || true
         fi

@@ -354,7 +354,8 @@ static uint32_t cdfl_blocksize(uint32_t audio_bytes) {
 	return bs;
 }
 
-static size_t encode_cdfl_hunk(const uint8_t *hunk_raw, uint32_t frames,
+static size_t encode_cdfl_hunk(FLAC__StreamEncoder *reusable_enc,
+                               const uint8_t *hunk_raw, uint32_t frames,
                                uint8_t *dst, size_t dst_cap,
                                FLAC__int32 *pcm_scratch, uint8_t *sub_scratch,
                                const uint8_t *zero_sub_deflate, size_t zero_sub_deflate_len,
@@ -376,14 +377,19 @@ static size_t encode_cdfl_hunk(const uint8_t *hunk_raw, uint32_t frames,
 		}
 	}
 
-	FLAC__StreamEncoder *enc = FLAC__stream_encoder_new();
-	if (!enc) return 0;
+	int owned = 0;
+	FLAC__StreamEncoder *enc = reusable_enc;
+	if (!enc) {
+		enc = FLAC__stream_encoder_new();
+		if (!enc) return 0;
+		owned = 1;
+	}
 
 	FLAC__stream_encoder_set_channels(enc, 2);
 	FLAC__stream_encoder_set_bits_per_sample(enc, 16);
 	FLAC__stream_encoder_set_sample_rate(enc, 44100);
 	FLAC__stream_encoder_set_blocksize(enc, bs);
-	FLAC__stream_encoder_set_compression_level(enc, 5);
+	FLAC__stream_encoder_set_compression_level(enc, 2); // fast fixed+mid/side fallback on ARM
 	FLAC__stream_encoder_set_do_mid_side_stereo(enc, true);
 	FLAC__stream_encoder_set_verify(enc, false);
 
@@ -391,13 +397,13 @@ static size_t encode_cdfl_hunk(const uint8_t *hunk_raw, uint32_t frames,
 	FLAC__StreamEncoderInitStatus ist = FLAC__stream_encoder_init_stream(
 		enc, flac_write_cb, NULL, NULL, NULL, &fb);
 	if (ist != FLAC__STREAM_ENCODER_INIT_STATUS_OK) {
-		FLAC__stream_encoder_delete(enc);
+		if (owned) FLAC__stream_encoder_delete(enc);
 		return 0;
 	}
 
 	FLAC__bool ok = FLAC__stream_encoder_process_interleaved(enc, pcm_scratch, total_samples);
 	ok = ok && FLAC__stream_encoder_finish(enc);
-	FLAC__stream_encoder_delete(enc);
+	if (owned) FLAC__stream_encoder_delete(enc);
 	if (!ok || fb.overflow || fb.len == 0) return 0;
 
 	// Append raw-deflate compressed subcode stream (matches libchdr_codec_cdfl.c)
@@ -1369,6 +1375,13 @@ typedef struct {
 	uint8_t       *z_dsts[ACCEL_MAX_LANES];
 	size_t         z_caps[ACCEL_MAX_LANES];
 	size_t         z_out_lens[ACCEL_MAX_LANES];
+
+	int            fl_count;
+	uint32_t       fl_slot_to_bi[ACCEL_MAX_LANES];
+	const uint8_t *fl_srcs[ACCEL_MAX_LANES];
+	uint8_t       *fl_dsts[ACCEL_MAX_LANES];
+	size_t         fl_caps[ACCEL_MAX_LANES];
+	size_t         fl_out_lens[ACCEL_MAX_LANES];
 } batch_slot_t;
 
 static int batch_slot_alloc(batch_slot_t *s, uint32_t hunkbytes, size_t base_hunk_bytes, size_t comp_cap) {
@@ -1560,6 +1573,7 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 	FLAC__int32  *pcm_buf    = (FLAC__int32 *)malloc(fph * (CD_MAX_SECTOR_DATA / 2) * sizeof(FLAC__int32));
 	hunk_entry_t *hunk_map   = (hunk_entry_t *)calloc(total_hunks, sizeof(hunk_entry_t));
 	ZSTD_CCtx    *sub_cctx   = ZSTD_createCCtx();
+	FLAC__StreamEncoder *arm_flac_enc = FLAC__stream_encoder_new();
 
 	dedup_table_t dedup;
 	memset(&dedup, 0, sizeof(dedup));
@@ -1605,6 +1619,7 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 	if (!use_hw_sha1) {
 		sha1_init(&disc_sha);
 	}
+	const int use_hw_flac = (accel && accel->fpga_has_flac && (fph == 4U || fph == 8U)) ? 1 : 0;
 
 	uint32_t batch_max = ACCEL_MAX_LANES;
 	if (accel && accel->fpga_has_zstd && accel->fpga_lanes > 0 && accel->fpga_lanes < ACCEL_MAX_LANES) {
@@ -1630,6 +1645,7 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		cur->B              = B;
 		cur->all_full_hunks = 1;
 		cur->z_count        = 0;
+		cur->fl_count       = 0;
 
 		// -----------------------------------------------------------------
 		// STAGE A (OVERLAPPED WHILE `inflight` COMPRESSES ON CYCLONE V!):
@@ -1714,23 +1730,41 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 			}
 			telem_out->prep_ecc_ns += (telemetry_now_ns() - dp0);
 
-			// ARM FLAC for audio hunks (runs concurrently with Cyclone V Zstd!)
+			// Audio hunk FLAC path: queue for Cyclone V HW FLAC (v1.5+) or fast ARM libFLAC fallback
 			if (cur->all_audio[bi] && opts->audio_codec == AUDIO_CODEC_FLAC) {
 				uint8_t *cdfl_dst = cur->comp_cdfl + (size_t)bi * comp_cap;
-				uint64_t f0 = telemetry_now_ns();
-				size_t flen = encode_cdfl_hunk(
-					hptr, fph, cdfl_dst, comp_cap,
-					pcm_buf, sub_buf, zero_sub_deflate, zero_sub_deflate_len, 1);
-				telem_out->flac_arm_ns += (telemetry_now_ns() - f0);
-				if (flen > 0 && flen < cur->best_len[bi]) {
-					cur->best_len[bi]  = flen;
-					cur->best_type[bi] = COMP_TYPE_1; // cdfl
-					cur->best_ptr[bi]  = cdfl_dst;
+				if (use_hw_flac) {
+					// Pack contiguous big-endian CD audio sectors (skipping 96B subcode) into 32B-aligned slot
+					uint8_t *bptr = cur->base_buf + (size_t)bi * base_hunk_bytes;
+					uint64_t ep0 = telemetry_now_ns();
+					for (uint32_t f = 0; f < fph; f++) {
+						memcpy(bptr + f * CD_MAX_SECTOR_DATA, hptr + f * CD_FRAME_SIZE, CD_MAX_SECTOR_DATA);
+					}
+					telem_out->prep_ecc_ns += (telemetry_now_ns() - ep0);
+
+					int fi = cur->fl_count++;
+					cur->fl_slot_to_bi[fi] = bi;
+					cur->fl_srcs[fi]       = bptr;
+					cur->fl_dsts[fi]       = cdfl_dst;
+					cur->fl_caps[fi]       = comp_cap - zero_sub_deflate_len;
+					cur->fl_out_lens[fi]   = 0;
+				} else {
+					uint64_t f0 = telemetry_now_ns();
+					size_t flen = encode_cdfl_hunk(
+						arm_flac_enc, hptr, fph, cdfl_dst, comp_cap,
+						pcm_buf, sub_buf, zero_sub_deflate, zero_sub_deflate_len, 1);
+					telem_out->flac_arm_ns += (telemetry_now_ns() - f0);
+					if (flen > 0 && flen < cur->best_len[bi]) {
+						cur->best_len[bi]  = flen;
+						cur->best_type[bi] = COMP_TYPE_1; // cdfl
+						cur->best_ptr[bi]  = cdfl_dst;
+					}
 				}
 			}
 
-			// ECC scrub & stage into 32-byte aligned cdzs slot
-			if (!cur->all_audio[bi] || opts->audio_codec == AUDIO_CODEC_ZSTD || cur->best_type[bi] == COMP_NONE) {
+			// ECC scrub & stage into 32-byte aligned cdzs slot (skip when audio hunk is handled by FLAC)
+			if (!cur->all_audio[bi] || opts->audio_codec == AUDIO_CODEC_ZSTD ||
+			    (!use_hw_flac && cur->best_type[bi] == COMP_NONE)) {
 				uint8_t *bptr     = cur->base_buf  + (size_t)bi * base_hunk_bytes;
 				uint8_t *cdzs_buf = cur->comp_cdzs + (size_t)bi * comp_cap;
 				uint8_t *cdzs_hdr = cdzs_buf + 32U - header_bytes;
@@ -1827,6 +1861,52 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 				}
 			}
 			telem_out->sha1_arm_ns += (telemetry_now_ns() - s0);
+		}
+
+		// -----------------------------------------------------------------
+		// STAGE C2: Hardware FLAC batch encode for audio hunks (v1.5+ FPGA!)
+		// -----------------------------------------------------------------
+		if (cur->fl_count > 0) {
+			int used_fpga = 0;
+			uint64_t f0 = telemetry_now_ns();
+			int fret = accel_flac_batch(accel, cur->fl_count, (fph == 8U) ? 2 : 1,
+			                            cur->fl_srcs, cur->fl_dsts, cur->fl_caps,
+			                            cur->fl_out_lens, &used_fpga);
+			telem_out->fpga_wait_ns += (telemetry_now_ns() - f0);
+
+			if (fret == 0 && used_fpga) {
+				for (int fi = 0; fi < cur->fl_count; fi++) {
+					uint32_t bi = cur->fl_slot_to_bi[fi];
+					uint8_t *cdfl_dst = cur->fl_dsts[fi];
+					size_t flen = cur->fl_out_lens[fi];
+					if (flen > 0 && flen + zero_sub_deflate_len <= comp_cap) {
+						memcpy(cdfl_dst + flen, zero_sub_deflate, zero_sub_deflate_len);
+						size_t tot_cdfl = flen + zero_sub_deflate_len;
+						if (tot_cdfl < cur->best_len[bi]) {
+							cur->best_len[bi]  = tot_cdfl;
+							cur->best_type[bi] = COMP_TYPE_1; // cdfl
+							cur->best_ptr[bi]  = cdfl_dst;
+						}
+					}
+				}
+			} else {
+				// Graceful ARM libFLAC fallback if FPGA command ever fails
+				uint64_t af0 = telemetry_now_ns();
+				for (int fi = 0; fi < cur->fl_count; fi++) {
+					uint32_t bi = cur->fl_slot_to_bi[fi];
+					uint8_t *hptr = cur->hunk_raw + (size_t)bi * hunkbytes;
+					uint8_t *cdfl_dst = cur->fl_dsts[fi];
+					size_t flen = encode_cdfl_hunk(
+						arm_flac_enc, hptr, fph, cdfl_dst, comp_cap,
+						pcm_buf, sub_buf, zero_sub_deflate, zero_sub_deflate_len, 1);
+					if (flen > 0 && flen < cur->best_len[bi]) {
+						cur->best_len[bi]  = flen;
+						cur->best_type[bi] = COMP_TYPE_1;
+						cur->best_ptr[bi]  = cdfl_dst;
+					}
+				}
+				telem_out->flac_arm_ns += (telemetry_now_ns() - af0);
+			}
 		}
 
 		// -----------------------------------------------------------------
@@ -2147,6 +2227,7 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 
 	// Free conversion buffers before read-back verification
 	dedup_free(&dedup);
+	if (arm_flac_enc) FLAC__stream_encoder_delete(arm_flac_enc);
 	ZSTD_freeCCtx(sub_cctx);
 	free(hunk_map);
 	free(pcm_buf);
@@ -2196,6 +2277,7 @@ fail:
 	unlink(tmp_path);
 	bin_reader_close(&br);
 	dedup_free(&dedup);
+	if (arm_flac_enc) FLAC__stream_encoder_delete(arm_flac_enc);
 	if (sub_cctx) ZSTD_freeCCtx(sub_cctx);
 	free(hunk_map);
 	free(pcm_buf);

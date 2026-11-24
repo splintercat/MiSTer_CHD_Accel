@@ -55,6 +55,7 @@ localparam CONF_STR = {
 	"-;",
 	"O[3],Audio Codec,FLAC (cdfl),Zstd (cdzs);",
 	"O[4],Hunk Size,8 frames (std),4 frames (fast);",
+	"O[13],Engine,FPGA Accel,ARM Software;",
 	"-;",
 	"R[0],Reset Accelerator;",
 	"J1,A,B,Select,Start;",
@@ -201,9 +202,9 @@ assign DDRAM_CLK = clk_accel;
 chd_accel_dma #(
 	.MAILBOX_WORD_BASE(29'h0600_0000), // Physical DDR3 0x3000_0000
 	.VER_MAJ          (8'd1),
-	.VER_MIN          (8'd4),
+	.VER_MIN          (8'd5),
 	.NUM_LANES        (4),
-	.CAPS_FLAGS       (8'h0F),
+	.CAPS_FLAGS       (8'h1F),
 	.POLL_INTERVAL    (16'd128)
 ) accel_dma (
 	.clk             (clk_accel),

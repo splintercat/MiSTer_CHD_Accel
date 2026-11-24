@@ -12,9 +12,9 @@ ZSTD_DIR  := $(SW_DIR)/third_party/zstd/lib
 ZSTD_SRCS := $(wildcard $(ZSTD_DIR)/common/*.c $(ZSTD_DIR)/compress/*.c $(ZSTD_DIR)/decompress/*.c)
 ZSTD_LIB  := $(OBJ_DIR)/zstd_lib/libzstd.a
 
-.PHONY: all test_mailbox test_hash_crc test_zstd_lane test_accel_dma clean
+.PHONY: all test_mailbox test_hash_crc test_zstd_lane test_flac_enc test_accel_dma clean
 
-all: test_mailbox test_hash_crc test_zstd_lane test_accel_dma
+all: test_mailbox test_hash_crc test_zstd_lane test_flac_enc test_accel_dma
 
 test_mailbox:
 	@echo ">>> [SIM] Building & running chd_mailbox_ddr Verilator testbench..."
@@ -70,17 +70,31 @@ test_zstd_lane: $(ZSTD_LIB)
 	$(MAKE) -C $(OBJ_DIR)/zstd_lane -f Vzstd_lane.mk Vzstd_lane
 	./$(OBJ_DIR)/zstd_lane/Vzstd_lane
 
+test_flac_enc:
+	@echo ">>> [SIM] Building & running flac_enc Verilator + dr_flac bit-exact testbench..."
+	mkdir -p $(OBJ_DIR)/flac_enc
+	$(VERILATOR) --cc --exe -Wall -Wno-DECLFILENAME \
+		-I$(RTL_DIR) \
+		-Mdir $(OBJ_DIR)/flac_enc \
+		--top-module flac_enc \
+		-CFLAGS "-O2 -I$(CURDIR)/$(SW_DIR)/third_party/libchdr/include" \
+		$(RTL_DIR)/flac_enc.sv \
+		$(CURDIR)/tb_flac_enc.cpp
+	$(MAKE) -C $(OBJ_DIR)/flac_enc -f Vflac_enc.mk Vflac_enc
+	./$(OBJ_DIR)/flac_enc/Vflac_enc
+
 test_accel_dma: $(ZSTD_LIB)
-	@echo ">>> [SIM] Building & running 4-lane chd_accel_dma Verilator + libzstd testbench..."
+	@echo ">>> [SIM] Building & running 4-lane chd_accel_dma Verilator + libzstd + dr_flac testbench..."
 	mkdir -p $(OBJ_DIR)/accel_dma
 	$(VERILATOR) --cc --exe -Wall -Wno-DECLFILENAME \
 		-I$(RTL_DIR) \
 		-Mdir $(OBJ_DIR)/accel_dma \
 		--top-module chd_accel_dma \
-		-CFLAGS "-O2 -I$(CURDIR)/$(ZSTD_DIR)" \
+		-CFLAGS "-O2 -I$(CURDIR)/$(ZSTD_DIR) -I$(CURDIR)/$(SW_DIR)/third_party/libchdr/include" \
 		-LDFLAGS "$(CURDIR)/$(ZSTD_LIB)" \
 		$(RTL_DIR)/zstd_in_ram.sv \
 		$(RTL_DIR)/zstd_lane.sv \
+		$(RTL_DIR)/flac_enc.sv \
 		$(RTL_DIR)/sha1_stream.sv \
 		$(RTL_DIR)/crc16_ccitt.sv \
 		$(RTL_DIR)/chd_accel_dma.sv \

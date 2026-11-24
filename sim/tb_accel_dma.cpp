@@ -4,12 +4,16 @@
 // and random waitrequest stalls) and verifies ZSTD_BATCH + SHA1 + CRC16
 // bit-exact against libzstd 1.5.7 and software SHA-1/CRC-16.
 // =============================================================================
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <vector>
+
+#define DR_FLAC_IMPLEMENTATION
+#include "dr_libs/dr_flac.h"
 
 #include "Vchd_accel_dma.h"
 #include "verilated.h"
@@ -34,6 +38,7 @@ static constexpr uint32_t CMD_SHA1_FINAL    = 0x00000022U;
 static constexpr uint32_t CMD_VIDEO_WRITE   = 0x00000030U;
 static constexpr uint32_t CMD_READ_OSD      = 0x00000031U;
 static constexpr uint32_t CMD_WRITE_OSD     = 0x00000032U;
+static constexpr uint32_t CMD_FLAC_ENCODE   = 0x00000040U;
 
 struct PendingRead {
     uint64_t ready_cycle;
@@ -202,7 +207,7 @@ int main(int argc, char **argv) {
     uint8_t  lanes = (uint8_t)((ident >> 40) & 0xFF);
     uint8_t  vmin  = (uint8_t)((ident >> 48) & 0xFF);
     uint8_t  vmaj  = (uint8_t)((ident >> 56) & 0xFF);
-    if (magic != 0x4348445AU || vmaj != 1 || vmin != 4 || lanes != 4 || caps != 0x0F) {
+    if (magic != 0x4348445AU || vmaj != 1 || vmin != 5 || lanes != 4 || caps != 0x1F) {
         std::fprintf(stderr, "[FAIL] Bad ident: 0x%016llX\n", (unsigned long long)ident);
         return 1;
     }
@@ -434,6 +439,85 @@ int main(int argc, char **argv) {
             return 1;
         }
         std::printf("[PASS] CMD_WRITE_OSD verified (val=0x007A, trigger/reset bits masked, toggle asserted)\n");
+    }
+
+    // 7. Test CMD_FLAC_ENCODE end-to-end DMA (2 slots x 2 frames = 37,632 B big-endian CD audio -> dr_flac!)
+    {
+        auto make_hdr = [](uint64_t total_samples) {
+            std::vector<uint8_t> h(42, 0);
+            h[0]='f'; h[1]='L'; h[2]='a'; h[3]='C';
+            h[4]=0x80; h[7]=0x22;
+            h[8]=0x09; h[9]=0x30; h[10]=0x09; h[11]=0x30;
+            uint64_t packed = (44100ULL << 44) | (1ULL << 41) | (15ULL << 36) | (total_samples & 0xFFFFFFFFFULL);
+            for (int i = 0; i < 8; i++) h[18 + i] = (uint8_t)((packed >> (56 - i * 8)) & 0xFFU);
+            return h;
+        };
+
+        const int NF = 2; // 8-sector hunk = 2 x 2352 stereo samples = 18,816 B
+        const int NSAMP = NF * 2352;
+        std::vector<int16_t> pcm[2];
+        uint32_t rng = 0x55AA1234U;
+        for (int s = 0; s < 2; s++) {
+            pcm[s].resize(NSAMP * 2);
+            std::vector<uint8_t> be_bytes(NSAMP * 4);
+            for (int i = 0; i < NSAMP; i++) {
+                int16_t l, r;
+                if (s == 0) {
+                    double t = (double)i / 44100.0;
+                    l = (int16_t)(14000.0 * std::sin(2.0 * M_PI * 440.0 * t) + 5000.0 * std::sin(2.0 * M_PI * 660.0 * t));
+                    r = (int16_t)(12000.0 * std::sin(2.0 * M_PI * 440.0 * t) - 3000.0 * std::sin(2.0 * M_PI * 220.0 * t));
+                } else {
+                    rng = rng * 1664525U + 1013904223U;
+                    l = (int16_t)((i < 2352) ? 0 : (int16_t)(rng >> 16));
+                    rng = rng * 1664525U + 1013904223U;
+                    r = (int16_t)((i < 2352) ? 0 : (int16_t)(rng >> 16));
+                }
+                pcm[s][i * 2 + 0] = l;
+                pcm[s][i * 2 + 1] = r;
+                be_bytes[i * 4 + 0] = (uint8_t)(((uint16_t)l) >> 8);
+                be_bytes[i * 4 + 1] = (uint8_t)(((uint16_t)l) & 0xFFU);
+                be_bytes[i * 4 + 2] = (uint8_t)(((uint16_t)r) >> 8);
+                be_bytes[i * 4 + 3] = (uint8_t)(((uint16_t)r) & 0xFFU);
+            }
+            ddr.write_bytes(WORD_IN_BASE + s * WORD_SLOT_STEP, be_bytes.data(), be_bytes.size());
+        }
+
+        if (!send_cmd(dut, ddr, seq, CMD_FLAC_ENCODE, NF, 0x03, st, resp, &cyc) || st != 0) {
+            std::fprintf(stderr, "[FAIL] CMD_FLAC_ENCODE failed: st=0x%X\n", st);
+            return 1;
+        }
+
+        size_t tot_in = 0, tot_out = 0;
+        for (int s = 0; s < 2; s++) {
+            uint16_t olen = (uint16_t)((resp >> (s * 16)) & 0xFFFFU);
+            tot_in  += NSAMP * 4;
+            tot_out += olen;
+            std::vector<uint8_t> flac_raw(olen);
+            ddr.read_bytes(WORD_OUT_BASE + s * WORD_SLOT_STEP, flac_raw.data(), olen);
+
+            std::vector<uint8_t> stream = make_hdr(NSAMP);
+            stream.insert(stream.end(), flac_raw.begin(), flac_raw.end());
+            drflac *dec = drflac_open_memory(stream.data(), stream.size(), NULL);
+            if (!dec) {
+                std::fprintf(stderr, "[FAIL] CMD_FLAC_ENCODE slot %d dr_flac open failed (olen=%u)\n", s, olen);
+                return 1;
+            }
+            std::vector<int16_t> out_pcm(NSAMP * 2);
+            drflac_uint64 got = drflac_read_pcm_frames_s16(dec, NSAMP, out_pcm.data());
+            drflac_close(dec);
+            if (got != (drflac_uint64)NSAMP || out_pcm != pcm[s]) {
+                std::fprintf(stderr, "[FAIL] CMD_FLAC_ENCODE slot %d sample mismatch (olen=%u got=%llu) first16=",
+                             s, olen, (unsigned long long)got);
+                for (int b = 0; b < 16 && b < (int)olen; b++) std::fprintf(stderr, "%02X ", flac_raw[b]);
+                std::fprintf(stderr, "\n");
+                return 1;
+            }
+            std::printf("  FLAC Slot %d: %5d B -> %5u B (%5.1f%%) [dr_flac VERIFIED]\n",
+                        s, NSAMP * 4, olen, 100.0 * olen / (double)(NSAMP * 4));
+        }
+        double mbps = ((double)tot_in / (double)cyc) * 100.0;
+        std::printf("[PASS] CMD_FLAC_ENCODE end-to-end DMA: %zu B -> %zu B in %llu cyc (%.1f MB/s @ 100 MHz!)\n",
+                    tot_in, tot_out, (unsigned long long)cyc, mbps);
     }
 
     delete dut;

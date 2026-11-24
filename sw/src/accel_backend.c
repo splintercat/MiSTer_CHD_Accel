@@ -18,6 +18,7 @@
 #define CAPS_ZSTD_BATCH   0x02U
 #define CAPS_SHA1_CRC16   0x04U
 #define CAPS_HDMI_TEXT    0x08U
+#define CAPS_FLAC         0x10U
 
 #define CMD_NOP           0x00000000U
 #define CMD_PING_XOR      0x00000001U
@@ -29,6 +30,7 @@
 #define CMD_VIDEO_WRITE   0x00000030U
 #define CMD_READ_OSD      0x00000031U
 #define CMD_WRITE_OSD     0x00000032U
+#define CMD_FLAC_ENCODE   0x00000040U
 
 #define OFF_IN_BASE       0x01000UL
 #define OFF_OUT_BASE      0x19000UL
@@ -286,14 +288,7 @@ static void probe_and_map_fpga(accel_backend_t *b) {
 			if (b->fpga_flags & CAPS_HDMI_TEXT) {
 				b->fpga_has_video = 1;
 			}
-			if (!b->force_sw) {
-				if (b->fpga_lanes > 0 && (b->fpga_flags & CAPS_ZSTD_BATCH)) {
-					b->fpga_has_zstd = 1;
-				}
-				if (b->fpga_flags & CAPS_SHA1_CRC16) {
-					b->fpga_has_sha1 = 1;
-				}
-			}
+			accel_set_force_sw(b, b->force_sw);
 			return;
 		}
 	}
@@ -324,6 +319,20 @@ int accel_init_ex(accel_backend_t *b, int zstd_level, int force_sw) {
 
 int accel_init(accel_backend_t *b, int zstd_level) {
 	return accel_init_ex(b, zstd_level, 0);
+}
+
+void accel_set_force_sw(accel_backend_t *b, int force_sw) {
+	if (!b) return;
+	b->force_sw = force_sw ? 1 : 0;
+	if (!b->fpga_detected || b->force_sw) {
+		b->fpga_has_zstd = 0;
+		b->fpga_has_sha1 = 0;
+		b->fpga_has_flac = 0;
+	} else {
+		b->fpga_has_zstd = (b->fpga_lanes > 0 && (b->fpga_flags & CAPS_ZSTD_BATCH)) ? 1 : 0;
+		b->fpga_has_sha1 = (b->fpga_flags & CAPS_SHA1_CRC16) ? 1 : 0;
+		b->fpga_has_flac = (b->fpga_flags & CAPS_FLAC) ? 1 : 0;
+	}
 }
 
 void accel_free(accel_backend_t *b) {
@@ -443,6 +452,49 @@ size_t accel_zstd_compress(accel_backend_t *b,
 		return 0;
 	}
 	return olens[0];
+}
+
+int accel_flac_batch(accel_backend_t *b,
+                     int count,
+                     int num_frames_per_hunk,
+                     const uint8_t *const srcs[],
+                     uint8_t *const dsts[],
+                     const size_t dst_caps[],
+                     size_t out_lens[],
+                     int *used_fpga_out) {
+	if (used_fpga_out) *used_fpga_out = 0;
+	if (!b || count <= 0 || count > ACCEL_MAX_LANES) return -1;
+	if (num_frames_per_hunk != 1 && num_frames_per_hunk != 2) return -1;
+#if defined(__arm__) || defined(__aarch64__)
+	if (!b->fpga_has_flac || !b->ddr_map || b->inflight_active) return -1;
+
+	size_t in_bytes = (size_t)num_frames_per_hunk * 9408U;
+	uint64_t mask = 0;
+	for (int k = 0; k < count; k++) {
+		ddr_copy_to(b->ddr_map + OFF_IN_BASE + (size_t)k * OFF_SLOT_STEP,
+		            srcs[k], in_bytes);
+		mask |= (1ULL << k);
+	}
+
+	uint64_t resp = 0;
+	if (fpga_exec_cmd(b, CMD_FLAC_ENCODE, (uint64_t)num_frames_per_hunk, mask, &resp) != 0) {
+		return -1;
+	}
+
+	for (int k = 0; k < count; k++) {
+		size_t olen = (size_t)((resp >> (k * 16)) & 0xFFFFU);
+		if (olen == 0 || olen > dst_caps[k]) return -1;
+		ddr_copy_from(dsts[k],
+		              b->ddr_map + OFF_OUT_BASE + (size_t)k * OFF_SLOT_STEP,
+		              olen);
+		out_lens[k] = olen;
+	}
+	if (used_fpga_out) *used_fpga_out = 1;
+	return 0;
+#else
+	(void)srcs; (void)dsts; (void)dst_caps; (void)out_lens;
+	return -1;
+#endif
 }
 
 int accel_sha1_init(accel_backend_t *b, int *used_fpga_out) {

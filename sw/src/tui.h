@@ -21,6 +21,7 @@ typedef struct {
 	int                rip_offline;
 	int                rip_eject;
 	int                recursive;
+	int                force_sw;    // 0 = FPGA Accel (default), 1 = ARM Software (OSD O[13])
 	tui_page_t         start_page;
 	int                core_daemon; // 1 when launched by chd_watcher.sh for _Utility -> chd_accel
 	chd_convert_opts_t opts;

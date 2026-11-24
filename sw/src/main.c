@@ -121,9 +121,10 @@ static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
 		printf("  Safety    : verify=%s | eject=%s\n",
 		       cfg->opts.verify_after ? "ON" : "OFF",
 		       cfg->rip_eject ? "ON" : "OFF");
-		if (accel && (accel->fpga_has_zstd || accel->fpga_has_sha1)) {
-			printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s)\n",
+		if (accel && (accel->fpga_has_zstd || accel->fpga_has_sha1 || accel->fpga_has_flac)) {
+			printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s%s)\n",
 			       accel->fpga_ver_maj, accel->fpga_ver_min, accel->fpga_lanes,
+			       accel->fpga_has_flac ? " + HW FLAC" : "",
 			       accel->fpga_has_sha1 ? " + HW SHA-1/CRC16" : "");
 		} else if (accel && accel->fpga_detected) {
 			printf("  Hardware  : FPGA CHDZ v%u.%u (%s -> ARM SW engine)\n",
@@ -258,7 +259,6 @@ int main(int argc, char **argv) {
 	int cli_mode  = 0;
 	int rip_mode  = 0;
 	int rip_info  = 0;
-	int force_sw  = 0;
 	char name_override[256] = {0};
 
 	for (int i = 1; i < argc; i++) {
@@ -320,7 +320,7 @@ int main(int argc, char **argv) {
 		} else if (strcmp(argv[i], "--no-verify") == 0) {
 			cfg.opts.verify_after = 0;
 		} else if (strcmp(argv[i], "--sw") == 0) {
-			force_sw = 1;
+			cfg.force_sw = 1;
 		} else if (argv[i][0] != '-') {
 			snprintf(cfg.target_dir, sizeof(cfg.target_dir), "%s", argv[i]);
 		} else {
@@ -332,17 +332,17 @@ int main(int argc, char **argv) {
 
 	// Fast path for --rip-info: no FPGA/accelerator init needed
 	if (rip_mode && rip_info) {
-		return run_rip_cli(&cfg, NULL, name_override, 1, force_sw);
+		return run_rip_cli(&cfg, NULL, name_override, 1, cfg.force_sw);
 	}
 
 	accel_backend_t accel;
-	if (accel_init_ex(&accel, cfg.opts.zstd_level, force_sw) != 0) {
+	if (accel_init_ex(&accel, cfg.opts.zstd_level, cfg.force_sw) != 0) {
 		fprintf(stderr, "ERROR: Failed to initialize accelerator backend\n");
 		return 1;
 	}
 
 	if (rip_mode) {
-		int rc = run_rip_cli(&cfg, &accel, name_override, 0, force_sw);
+		int rc = run_rip_cli(&cfg, &accel, name_override, 0, cfg.force_sw);
 		accel_free(&accel);
 		return rc;
 	}
@@ -366,14 +366,15 @@ int main(int argc, char **argv) {
 	printf("  Safety    : verify=%s | delete_originals=%s\n",
 	       (cfg.opts.verify_after || cfg.opts.delete_originals) ? "ON" : "OFF",
 	       cfg.opts.delete_originals ? "ON" : "OFF");
-	if (accel.fpga_has_zstd || accel.fpga_has_sha1) {
-		printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s)\n",
+	if (accel.fpga_has_zstd || accel.fpga_has_sha1 || accel.fpga_has_flac) {
+		printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s%s)\n",
 		       accel.fpga_ver_maj, accel.fpga_ver_min, accel.fpga_lanes,
+		       accel.fpga_has_flac ? " + HW FLAC" : "",
 		       accel.fpga_has_sha1 ? " + HW SHA-1/CRC16" : "");
 	} else if (accel.fpga_detected) {
 		printf("  Hardware  : FPGA CHDZ v%u.%u (%s -> ARM SW engine)\n",
 		       accel.fpga_ver_maj, accel.fpga_ver_min,
-		       force_sw ? "--sw forced" : "no Zstd lanes");
+		       cfg.force_sw ? "--sw forced" : "no Zstd lanes");
 	} else {
 		printf("  Hardware  : ARM/Host Software Engine\n");
 	}

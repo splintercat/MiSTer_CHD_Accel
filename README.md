@@ -8,9 +8,9 @@ A utility for the **MiSTer FPGA** ecosystem — specifically targeting the **Ret
 | :--- | :--- |
 | **Target Hardware** | **SuperStationᵒⁿᵉ + SuperDock** (Cyclone V SE `5CSEBA6U23I7`, built-in **128 MB FPGA SDRAM**, 1 GB HPS DDR3, HDMI + ADV7125 analog video, USB SSD + optical drive); compatible with DE10-Nano + 128 MB SDRAM |
 | **Launch & UI** | Unified **single FPGA core (`chd_accel.rbf`)** + **single ARM binary** powering: (1) MiSTer Scripts `chd_converter.sh` & `chd_ripper.sh` with native 80×30 FPGA HDMI/CRT TUI, (2) direct `_Utility -> chd_accel` launch via optional `chd_watcher.sh` with Core OSD **P1 (Rip)** & **P2 (Convert)** sub-menus, and (3) SSH `--cli` / `--rip` modes (auto-restores `menu.rbf` on exit) |
-| **FPGA Acceleration** | 4 parallel **fast-Zstd (levels 1–3 equivalent)** compression lanes + streaming **SHA-1 + CRC-16** hardware engine over 64-bit DDR3 burst DMA |
-| **CHD Codec Pipeline** | `cdzs` (CD Zstd) for data tracks; configurable **FLAC (`cdfl`)** on ARM or **Zstd (`cdzs`)** on FPGA for Redbook CD audio tracks |
-| **SuperDock Ripping** | Direct `/dev/sr0` → FPGA → `.chd` streaming (no temp `.bin`), console auto-ID (PSX, Saturn, MegaCD, TGFX16-CD, NeoGeo-CD, 3DO, CD-i), online Redump title lookup + local cache, per-game subfolder placement |
+| **FPGA Acceleration** | 4 parallel **fast-Zstd (levels 1–3 equivalent)** compression lanes + hardware **FLAC (`cdfl`)** encoder + streaming **SHA-1 + CRC-16** engine over 64-bit DDR3 burst DMA (with selectable **FPGA Accel** / **ARM Software** fallback) |
+| **CHD Codec Pipeline** | `cdzs` (CD Zstd) for data tracks; hardware-accelerated **FLAC (`cdfl`)** or **Zstd (`cdzs`)** for Redbook CD audio tracks (with fast reusable ARM `libFLAC` fallback) |
+| **SuperDock Ripping** | Direct `/dev/sr0` → FPGA → `.chd` streaming (no temp `.bin`), console auto-ID (PSX, Saturn, MegaCD, TGFX16-CD, NeoGeo-CD, 3DO, CD-i) + Audio CD metadata (CD-Text, MusicBrainz DiscID/TOC, GnuDB → `AudioCD/Artist - Album`), online Redump lookup + local cache, per-game subfolder placement |
 | **Safe Deletion** | Optional deletion of `.cue`/`.bin`/`.iso` files **only after** atomic write + full read-back CHD verification passes |
 | **HDL & Simulation** | SystemVerilog / Verilog with **Verilator** + **Icarus Verilog** golden-vector testbenches against reference `zstd` / `chdman` |
 | **Build Environment** | Self-contained **Docker** image (Intel Quartus Prime Lite **17.0.2**, Cyclone V support, ARMv7 `gnueabihf` cross-compiler, Verilator, Icarus Verilog) built and invoked from **Linux Mint 22.3** |
@@ -93,7 +93,7 @@ A single unified FPGA core (`chd_accel.rbf`) and single ARM binary (`mister-chd-
 Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches the **Neutral Home** HDMI screen (with bidirectional live sync between the HDMI UI and MiSTer Core OSD — toggling options in either place updates the other, and **Save Settings** in the Core OSD persists them across reboots). Pressing the MiSTer OSD button (`F12` / controller Menu) opens two clean sub-menus:
 - **`Rip Optical Disc` (P1)** — Rip Drive (`MiSTer Auto` / `USB0` / `SD (fat)`), Eject After Rip, Redump Lookup, and **`Start Disc Rip`** trigger.
 - **`Convert CUE / ISO` (P2)** — Convert Source (`MiSTer Auto` / `USB0` / `SD (fat)`), Recursive Scan, Delete Originals, and **`Start Batch Convert`** trigger.
-- **Top-Level Shared Options** — Audio Codec (`FLAC` / `Zstd`), Hunk Size (`8 frames` / `4 frames`), and `Reset Accelerator`.
+- **Top-Level Shared Options** — **Engine (`FPGA Accel` / `ARM Software`)**, Audio Codec (`FLAC` / `Zstd`), Hunk Size (`8 frames` / `4 frames`), and `Reset Accelerator` (all live-synced bidirectionally with the HDMI Ripper and Converter screens).
 
 #### Background Core Watcher (`chd_watcher.sh`) — How It Works & How to Disable It
 > **Note:** To make direct `_Utility -> chd_accel` launches interactive without going through the Scripts menu, `./scripts/build.sh deploy` installs a lightweight background watcher (`/media/fat/Scripts/.chd_accel/chd_watcher.sh`) in **`/media/fat/linux/user-startup.sh`**.

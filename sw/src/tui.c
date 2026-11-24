@@ -207,6 +207,13 @@ void tui_apply_osd_bits(chd_app_config_t *cfg, uint16_t osd, uint16_t prev_osd,
 			if (need_rescan_out) *need_rescan_out = 1;
 		}
 	}
+
+	// O[13]: Engine (0=FPGA Accel, 1=ARM Software)
+	if (diff & (1U << 13)) {
+		if (!initial || (osd & (1U << 13))) {
+			cfg->force_sw = (osd & (1U << 13)) ? 1 : 0;
+		}
+	}
 }
 
 static int tui_daemon_should_exit(const chd_app_config_t *cfg, accel_backend_t *accel) {
@@ -286,7 +293,7 @@ static uint16_t tui_pack_osd_bits(const chd_app_config_t *cfg, uint16_t base_osd
 	uint16_t v = (uint16_t)(base_osd & OSD_OPTION_MASK);
 	// Clear all shared option bitfields before repacking from cfg
 	v &= (uint16_t)~((3U << 1) | (1U << 3) | (1U << 4) | (1U << 5) |
-	                 (1U << 6) | (1U << 7) | (3U << 9) | (1U << 11));
+	                 (1U << 6) | (1U << 7) | (3U << 9) | (1U << 11) | (1U << 13));
 
 	// P1O[2:1]: Rip Drive (0=MiSTer Auto, 1=USB0, 2=SD fat)
 	if (cfg->rip_dest_mode == RIP_DEST_DRIVE) {
@@ -313,6 +320,8 @@ static uint16_t tui_pack_osd_bits(const chd_app_config_t *cfg, uint16_t base_osd
 	}
 	// P2O[11]: Recursive Scan (0=On, 1=Off)
 	if (!cfg->recursive)                           v |= (1U << 11);
+	// O[13]: Engine (0=FPGA Accel, 1=ARM Software)
+	if (cfg->force_sw)                             v |= (1U << 13);
 
 	return (uint16_t)(v & OSD_OPTION_MASK);
 }
@@ -612,6 +621,7 @@ static nav_key_t tui_wait_event(input_ctx_t *in, chd_app_config_t *cfg,
 						in->osd_push_pending = 0;
 						if (in->osd_valid && osd_opts != last_opts) {
 							tui_apply_osd_bits(cfg, osd, in->last_osd, 0, need_rescan_out);
+							accel_set_force_sw(accel, cfg->force_sw);
 							osd_changed = 1;
 						}
 						in->last_osd  = osd;
@@ -620,6 +630,7 @@ static nav_key_t tui_wait_event(input_ctx_t *in, chd_app_config_t *cfg,
 				} else {
 					if (in->osd_valid && osd_opts != last_opts) {
 						tui_apply_osd_bits(cfg, osd, in->last_osd, 0, need_rescan_out);
+						accel_set_force_sw(accel, cfg->force_sw);
 						osd_changed = 1;
 					}
 					in->last_osd  = osd;
@@ -944,11 +955,54 @@ static int choose_rip_dest(input_ctx_t *in, chd_app_config_t *cfg, accel_backend
 }
 
 // ============================================================================
+// Dynamic Engine Banner & Labels (updates live on FPGA <-> ARM SW toggle)
+// ============================================================================
+
+static void tui_format_banner(const accel_backend_t *accel, char *out, size_t out_sz) {
+	if (accel && (accel->fpga_has_zstd || accel->fpga_has_sha1 || accel->fpga_has_flac)) {
+		snprintf(out, out_sz, "FPGA v%u.%u (%s%s%s)",
+		         accel->fpga_ver_maj, accel->fpga_ver_min,
+		         accel->fpga_has_zstd ? "Zstd" : "",
+		         accel->fpga_has_flac ? "+FLAC" : "",
+		         accel->fpga_has_sha1 ? "+SHA1" : "");
+	} else if (accel && accel->fpga_detected) {
+		snprintf(out, out_sz, "ARM Software (FPGA Idle)");
+	} else {
+		snprintf(out, out_sz, "ARM Software Engine");
+	}
+}
+
+static const char *tui_engine_value_str(const chd_app_config_t *cfg, const accel_backend_t *accel) {
+	if (!accel || !accel->fpga_detected) {
+		return "ARM Software (no FPGA core)";
+	}
+	if (cfg->force_sw) {
+		return "ARM Software (CPU only)";
+	}
+	if (accel->fpga_has_flac) {
+		return "FPGA Accel (Zstd+FLAC+SHA1)";
+	}
+	return "FPGA Accel (Zstd+SHA1)";
+}
+
+static const char *tui_audio_codec_str(const chd_app_config_t *cfg, const accel_backend_t *accel) {
+	if (cfg->opts.audio_codec == AUDIO_CODEC_FLAC) {
+		if (accel && accel->fpga_has_flac) return "FLAC (cdfl, FPGA HW)";
+		return "FLAC (cdfl, ARM SW)";
+	}
+	if (accel && accel->fpga_has_zstd) return "Zstd (cdzs, FPGA HW)";
+	return "Zstd (cdzs, ARM SW)";
+}
+
+// ============================================================================
 // Shared Action Executors (Optical Rip & Batch Conversion)
 // ============================================================================
 
 static int run_rip_now(input_ctx_t *in, chd_app_config_t *cfg,
-                       accel_backend_t *accel, const char *fpga_banner) {
+                       accel_backend_t *accel) {
+	char fpga_banner[64];
+	tui_format_banner(accel, fpga_banner, sizeof(fpga_banner));
+
 	tui_clear();
 	tui_printf("\033[1;36m====================================================================\033[0m\n");
 	tui_printf("\033[1;36m  SuperDock Optical Disc Ripper — Scanning %s...\033[0m\n", cfg->rip_device);
@@ -1023,7 +1077,10 @@ static int run_rip_now(input_ctx_t *in, chd_app_config_t *cfg,
 }
 
 static int run_convert_batch_now(input_ctx_t *in, chd_app_config_t *cfg,
-                                 accel_backend_t *accel, const char *fpga_banner) {
+                                 accel_backend_t *accel) {
+	char fpga_banner[64];
+	tui_format_banner(accel, fpga_banner, sizeof(fpga_banner));
+
 	cue_list_t scan;
 	memset(&scan, 0, sizeof(scan));
 	cue_scan_dir(cfg->target_dir, cfg->recursive, &scan);
@@ -1100,12 +1157,13 @@ static int run_convert_batch_now(input_ctx_t *in, chd_app_config_t *cfg,
 // ============================================================================
 
 static int run_page_home(input_ctx_t *in, chd_app_config_t *cfg,
-                         accel_backend_t *accel, const char *fpga_banner,
-                         tui_page_t *page_io) {
+                         accel_backend_t *accel, tui_page_t *page_io) {
 	int sel = 0;
 	int num_items = cfg->core_daemon ? 2 : 3;
 
 	for (;;) {
+		char fpga_banner[64];
+		tui_format_banner(accel, fpga_banner, sizeof(fpga_banner));
 		char rip_dest_sum[64];
 		format_rip_dest_summary(cfg, rip_dest_sum, sizeof(rip_dest_sum));
 
@@ -1130,14 +1188,17 @@ static int run_page_home(input_ctx_t *in, chd_app_config_t *cfg,
 		tui_printf("--------------------------------------------------------------------\n");
 		tui_printf("  \033[1;33mACTIVE SETTINGS\033[0m  (Live-synced with MiSTer Core OSD P1 / P2)\n");
 		tui_printf("--------------------------------------------------------------------\n");
-		tui_printf("  Rip Dest    : %-28.28s  Eject: %-3s  Redump: %s\n",
+		tui_printf("  Engine      : %s%-36.36s\033[0m\n",
+		           cfg->force_sw ? "\033[1;33m" : "\033[1;32m",
+		           tui_engine_value_str(cfg, accel));
+		tui_printf("  Rip Dest    : %-28.28s  Eject: %-3s  Lookup: %s\n",
 		           rip_dest_sum,
 		           cfg->rip_eject ? "ON" : "OFF",
 		           cfg->rip_offline ? "OFF" : "ON");
 		tui_printf("  Convert Dir : %-38.38s  Recurse: %s\n",
 		           cfg->target_dir, cfg->recursive ? "ON" : "OFF");
-		tui_printf("  Codecs/Hunk : %-11s | %u frames          Delete Orig: %s%s\033[0m\n",
-		           cfg->opts.audio_codec == AUDIO_CODEC_FLAC ? "FLAC (cdfl)" : "Zstd (cdzs)",
+		tui_printf("  Codecs/Hunk : %-20.20s | %u frm   Delete Orig: %s%s\033[0m\n",
+		           tui_audio_codec_str(cfg, accel),
 		           cfg->opts.frames_per_hunk,
 		           cfg->opts.delete_originals ? "\033[1;31m" : "",
 		           cfg->opts.delete_originals ? "ON" : "OFF");
@@ -1152,11 +1213,11 @@ static int run_page_home(input_ctx_t *in, chd_app_config_t *cfg,
 		if (k == NAV_DAEMON_EXIT) return 1;
 		if (k == NAV_OSD_CHANGED) continue;
 		if (k == NAV_OSD_TRIG_RIP) {
-			if (run_rip_now(in, cfg, accel, fpga_banner) != 0) return 1;
+			if (run_rip_now(in, cfg, accel) != 0) return 1;
 			continue;
 		}
 		if (k == NAV_OSD_TRIG_CONV) {
-			if (run_convert_batch_now(in, cfg, accel, fpga_banner) != 0) return 1;
+			if (run_convert_batch_now(in, cfg, accel) != 0) return 1;
 			continue;
 		}
 
@@ -1176,8 +1237,7 @@ static int run_page_home(input_ctx_t *in, chd_app_config_t *cfg,
 // ============================================================================
 
 static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
-                        accel_backend_t *accel, const char *fpga_banner,
-                        tui_page_t *page_io) {
+                        accel_backend_t *accel, tui_page_t *page_io) {
 	int has_disc = 0;
 	disc_identity_t id;
 	int disc_tracks = 0;
@@ -1186,10 +1246,13 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 	int need_disc_scan = 1;
 	int sel = 0;
 	int first_scan = 1;
-	const int num_items = 10;
+	const int num_items = 11;
 	char eject_msg[96] = {0};
 
 	for (;;) {
+		char fpga_banner[64];
+		tui_format_banner(accel, fpga_banner, sizeof(fpga_banner));
+
 		if (need_disc_scan) {
 			tui_clear();
 			tui_printf("\033[1;36m====================================================================\033[0m\n");
@@ -1212,7 +1275,7 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 				cd_drive_close(&drv);
 				has_disc = 1;
 				if (first_scan && !cfg->core_daemon) {
-					sel = 7; // Focus "START FPGA DISC RIP" when launched directly with a disc ready!
+					sel = 8; // Focus "START DISC RIP" when launched directly with a disc ready!
 				}
 			} else {
 				has_disc = 0;
@@ -1252,29 +1315,33 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 		}
 		tui_printf("--------------------------------------------------------------------\n");
 
-		char labels[10][96];
+		char labels[11][96];
 		snprintf(labels[0], sizeof(labels[0]), "Rip Destination : %.38s [L/R,A]", rip_dest_sum);
-		snprintf(labels[1], sizeof(labels[1]), "Audio Codec     : %s",
-		         cfg->opts.audio_codec == AUDIO_CODEC_FLAC ? "FLAC (cdfl, smaller)" : "Zstd (cdzs, pure FPGA)");
-		snprintf(labels[2], sizeof(labels[2]), "Hunk Size       : %u frames (%s)",
+		snprintf(labels[1], sizeof(labels[1]), "Engine          : %s",
+		         tui_engine_value_str(cfg, accel));
+		snprintf(labels[2], sizeof(labels[2]), "Audio Codec     : %s",
+		         tui_audio_codec_str(cfg, accel));
+		snprintf(labels[3], sizeof(labels[3]), "Hunk Size       : %u frames (%s)",
 		         cfg->opts.frames_per_hunk,
 		         cfg->opts.frames_per_hunk == 4 ? "9.8 KB, MiSTer fast-seek" : "19.6 KB, chdman std");
-		snprintf(labels[3], sizeof(labels[3]), "Eject After Rip : %s", cfg->rip_eject ? "ON" : "OFF");
-		snprintf(labels[4], sizeof(labels[4]), "Online Lookup   : %s",
+		snprintf(labels[4], sizeof(labels[4]), "Eject After Rip : %s", cfg->rip_eject ? "ON" : "OFF");
+		snprintf(labels[5], sizeof(labels[5]), "Online Lookup   : %s",
 		         cfg->rip_offline ? "OFF (offline header/CD-Text)" : "ON (Redump / MusicBrainz)");
-		snprintf(labels[5], sizeof(labels[5]), "Rescan Optical Drive (%.24s)", cfg->rip_device);
-		snprintf(labels[6], sizeof(labels[6]), "Eject Optical Tray Now (%.22s)%s",
+		snprintf(labels[6], sizeof(labels[6]), "Rescan Optical Drive (%.24s)", cfg->rip_device);
+		snprintf(labels[7], sizeof(labels[7]), "Eject Optical Tray Now (%.22s)%s",
 		         cfg->rip_device, eject_msg);
-		snprintf(labels[7], sizeof(labels[7]), "%s",
-		         has_disc ? ">>> START FPGA DISC RIP <<<" : ">>> SCAN & START FPGA DISC RIP <<<");
-		snprintf(labels[8], sizeof(labels[8]), "Switch to CUE / BIN / ISO Batch Converter ->");
-		snprintf(labels[9], sizeof(labels[9]), "%s",
+		snprintf(labels[8], sizeof(labels[8]), "%s",
+		         has_disc ? (cfg->force_sw ? ">>> START ARM SW DISC RIP <<<" : ">>> START FPGA DISC RIP <<<")
+		                  : (cfg->force_sw ? ">>> SCAN & START ARM DISC RIP <<<" : ">>> SCAN & START FPGA DISC RIP <<<"));
+		snprintf(labels[9], sizeof(labels[9]), "Switch to CUE / BIN / ISO Batch Converter ->");
+		snprintf(labels[10], sizeof(labels[10]), "%s",
 		         (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) ? "Back to Home" : "Quit");
 
 		for (int i = 0; i < num_items; i++) {
 			const char *color = "";
-			if (i == 7) color = has_disc ? "\033[1;32m" : "\033[1;33m";
-			if (i == 8) color = "\033[1;36m";
+			if (i == 1 && cfg->force_sw) color = "\033[1;33m";
+			if (i == 8) color = has_disc ? "\033[1;32m" : "\033[1;33m";
+			if (i == 9) color = "\033[1;36m";
 			if (i == sel) tui_printf("  \033[7m > %-62.62s \033[0m\n", labels[i]);
 			else          tui_printf("   %s  %-62.62s\033[0m\n", color, labels[i]);
 		}
@@ -1291,12 +1358,12 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 			continue;
 		}
 		if (k == NAV_OSD_TRIG_RIP) {
-			if (run_rip_now(in, cfg, accel, fpga_banner) != 0) return 1;
+			if (run_rip_now(in, cfg, accel) != 0) return 1;
 			need_disc_scan = 1;
 			continue;
 		}
 		if (k == NAV_OSD_TRIG_CONV) {
-			if (run_convert_batch_now(in, cfg, accel, fpga_banner) != 0) return 1;
+			if (run_convert_batch_now(in, cfg, accel) != 0) return 1;
 			continue;
 		}
 
@@ -1317,23 +1384,29 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 				else if (choose_rip_dest(in, cfg, accel) != 0) return 1;
 				tui_push_osd(in, cfg, accel);
 			} else if (sel == 1) {
+				if (accel && accel->fpga_detected) {
+					cfg->force_sw = !cfg->force_sw;
+					accel_set_force_sw(accel, cfg->force_sw);
+					tui_push_osd(in, cfg, accel);
+				}
+			} else if (sel == 2) {
 				cfg->opts.audio_codec = (cfg->opts.audio_codec == AUDIO_CODEC_FLAC)
 				                      ? AUDIO_CODEC_ZSTD : AUDIO_CODEC_FLAC;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 2) {
+			} else if (sel == 3) {
 				cfg->opts.frames_per_hunk = (cfg->opts.frames_per_hunk == 8) ? 4 : 8;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 3) {
+			} else if (sel == 4) {
 				cfg->rip_eject = !cfg->rip_eject;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 4) {
+			} else if (sel == 5) {
 				cfg->rip_offline = !cfg->rip_offline;
 				need_disc_scan = 1;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 5 && k == NAV_SELECT) {
+			} else if (sel == 6 && k == NAV_SELECT) {
 				eject_msg[0] = '\0';
 				need_disc_scan = 1;
-			} else if (sel == 6 && k == NAV_SELECT) {
+			} else if (sel == 7 && k == NAV_SELECT) {
 				if (cd_drive_eject(cfg->rip_device) == 0) {
 					snprintf(eject_msg, sizeof(eject_msg), " [Ejected]");
 					has_disc = 0;
@@ -1341,14 +1414,14 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 				} else {
 					snprintf(eject_msg, sizeof(eject_msg), " [Failed]");
 				}
-			} else if (sel == 7 && k == NAV_SELECT) {
-				eject_msg[0] = '\0';
-				if (run_rip_now(in, cfg, accel, fpga_banner) != 0) return 1;
-				need_disc_scan = 1;
 			} else if (sel == 8 && k == NAV_SELECT) {
+				eject_msg[0] = '\0';
+				if (run_rip_now(in, cfg, accel) != 0) return 1;
+				need_disc_scan = 1;
+			} else if (sel == 9 && k == NAV_SELECT) {
 				*page_io = TUI_PAGE_CONVERT;
 				return 0;
-			} else if (sel == 9 && k == NAV_SELECT) {
+			} else if (sel == 10 && k == NAV_SELECT) {
 				if (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) {
 					*page_io = TUI_PAGE_HOME;
 					return 0;
@@ -1364,15 +1437,17 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 // ============================================================================
 
 static int run_page_convert(input_ctx_t *in, chd_app_config_t *cfg,
-                            accel_backend_t *accel, const char *fpga_banner,
-                            tui_page_t *page_io) {
+                            accel_backend_t *accel, tui_page_t *page_io) {
 	int sel = 0;
-	const int num_items = 9;
+	const int num_items = 10;
 	cue_list_t scan;
 	memset(&scan, 0, sizeof(scan));
 	int need_rescan = 1;
 
 	for (;;) {
+		char fpga_banner[64];
+		tui_format_banner(accel, fpga_banner, sizeof(fpga_banner));
+
 		if (need_rescan) {
 			cue_list_free(&scan);
 			cue_scan_dir(cfg->target_dir, cfg->recursive, &scan);
@@ -1387,28 +1462,31 @@ static int run_page_convert(input_ctx_t *in, chd_app_config_t *cfg,
 		           (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) ? "Home" : "Quit");
 		tui_printf("--------------------------------------------------------------------\n");
 
-		char labels[9][96];
+		char labels[10][96];
 		snprintf(labels[0], sizeof(labels[0]), "Target Folder       : %.40s", cfg->target_dir);
 		snprintf(labels[1], sizeof(labels[1]), "Recursive Subfolders: %s", cfg->recursive ? "ON" : "OFF");
-		snprintf(labels[2], sizeof(labels[2]), "Audio Track Codec   : %s",
-		         cfg->opts.audio_codec == AUDIO_CODEC_FLAC ? "FLAC (cdfl, smaller)" : "Zstd (cdzs, pure FPGA)");
-		snprintf(labels[3], sizeof(labels[3]), "Hunk Size           : %u frames (%s)",
+		snprintf(labels[2], sizeof(labels[2]), "Engine              : %s",
+		         tui_engine_value_str(cfg, accel));
+		snprintf(labels[3], sizeof(labels[3]), "Audio Track Codec   : %s",
+		         tui_audio_codec_str(cfg, accel));
+		snprintf(labels[4], sizeof(labels[4]), "Hunk Size           : %u frames (%s)",
 		         cfg->opts.frames_per_hunk,
 		         cfg->opts.frames_per_hunk == 4 ? "9.8 KB, MiSTer fast-seek" : "19.6 KB, chdman std");
-		snprintf(labels[4], sizeof(labels[4]), "Zstd Level (SW)     : %d", cfg->opts.zstd_level);
-		snprintf(labels[5], sizeof(labels[5]), "Delete Originals    : %s",
+		snprintf(labels[5], sizeof(labels[5]), "Zstd Level (SW)     : %d", cfg->opts.zstd_level);
+		snprintf(labels[6], sizeof(labels[6]), "Delete Originals    : %s",
 		         cfg->opts.delete_originals ? "ON (ONLY after full libchdr verify!)" : "OFF (keep .bin/.cue/.iso)");
-		snprintf(labels[6], sizeof(labels[6]), ">>> START CONVERSION (%zu .cue/.iso disc%s found) <<<",
+		snprintf(labels[7], sizeof(labels[7]), ">>> START CONVERSION (%zu .cue/.iso disc%s found) <<<",
 		         scan.count, scan.count == 1 ? "" : "s");
-		snprintf(labels[7], sizeof(labels[7]), "Switch to SuperDock Optical Disc Ripper ->");
-		snprintf(labels[8], sizeof(labels[8]), "%s",
+		snprintf(labels[8], sizeof(labels[8]), "Switch to SuperDock Optical Disc Ripper ->");
+		snprintf(labels[9], sizeof(labels[9]), "%s",
 		         (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) ? "Back to Home" : "Quit");
 
 		for (int i = 0; i < num_items; i++) {
 			const char *color = "";
-			if (i == 5 && cfg->opts.delete_originals) color = "\033[1;31m";
-			if (i == 6 && scan.count > 0)             color = "\033[1;32m";
-			if (i == 7)                               color = "\033[1;36m";
+			if (i == 2 && cfg->force_sw)              color = "\033[1;33m";
+			if (i == 6 && cfg->opts.delete_originals) color = "\033[1;31m";
+			if (i == 7 && scan.count > 0)             color = "\033[1;32m";
+			if (i == 8)                               color = "\033[1;36m";
 			if (i == sel) tui_printf("  \033[7m > %-62.62s \033[0m\n", labels[i]);
 			else          tui_printf("   %s  %-62.62s\033[0m\n", color, labels[i]);
 		}
@@ -1420,12 +1498,12 @@ static int run_page_convert(input_ctx_t *in, chd_app_config_t *cfg,
 		if (k == NAV_DAEMON_EXIT) { cue_list_free(&scan); return 1; }
 		if (k == NAV_OSD_CHANGED) continue;
 		if (k == NAV_OSD_TRIG_RIP) {
-			if (run_rip_now(in, cfg, accel, fpga_banner) != 0) { cue_list_free(&scan); return 1; }
+			if (run_rip_now(in, cfg, accel) != 0) { cue_list_free(&scan); return 1; }
 			need_rescan = 1;
 			continue;
 		}
 		if (k == NAV_OSD_TRIG_CONV) {
-			if (run_convert_batch_now(in, cfg, accel, fpga_banner) != 0) { cue_list_free(&scan); return 1; }
+			if (run_convert_batch_now(in, cfg, accel) != 0) { cue_list_free(&scan); return 1; }
 			need_rescan = 1;
 			continue;
 		}
@@ -1455,30 +1533,36 @@ static int run_page_convert(input_ctx_t *in, chd_app_config_t *cfg,
 				need_rescan = 1;
 				tui_push_osd(in, cfg, accel);
 			} else if (sel == 2) {
+				if (accel && accel->fpga_detected) {
+					cfg->force_sw = !cfg->force_sw;
+					accel_set_force_sw(accel, cfg->force_sw);
+					tui_push_osd(in, cfg, accel);
+				}
+			} else if (sel == 3) {
 				cfg->opts.audio_codec = (cfg->opts.audio_codec == AUDIO_CODEC_FLAC)
 				                      ? AUDIO_CODEC_ZSTD : AUDIO_CODEC_FLAC;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 3) {
+			} else if (sel == 4) {
 				cfg->opts.frames_per_hunk = (cfg->opts.frames_per_hunk == 8) ? 4 : 8;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 4) {
+			} else if (sel == 5) {
 				if (k == NAV_LEFT) cfg->opts.zstd_level = (cfg->opts.zstd_level > 1) ? cfg->opts.zstd_level - 1 : 6;
 				else               cfg->opts.zstd_level = (cfg->opts.zstd_level < 6) ? cfg->opts.zstd_level + 1 : 1;
 				accel->zstd_level = cfg->opts.zstd_level;
-			} else if (sel == 5) {
+			} else if (sel == 6) {
 				cfg->opts.delete_originals = !cfg->opts.delete_originals;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 6 && k == NAV_SELECT) {
-				if (run_convert_batch_now(in, cfg, accel, fpga_banner) != 0) {
+			} else if (sel == 7 && k == NAV_SELECT) {
+				if (run_convert_batch_now(in, cfg, accel) != 0) {
 					cue_list_free(&scan);
 					return 1;
 				}
 				need_rescan = 1;
-			} else if (sel == 7 && k == NAV_SELECT) {
+			} else if (sel == 8 && k == NAV_SELECT) {
 				cue_list_free(&scan);
 				*page_io = TUI_PAGE_RIP;
 				return 0;
-			} else if (sel == 8 && k == NAV_SELECT) {
+			} else if (sel == 9 && k == NAV_SELECT) {
 				cue_list_free(&scan);
 				if (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) {
 					*page_io = TUI_PAGE_HOME;
@@ -1514,21 +1598,10 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 		uint8_t trigs = 0;
 		if (accel_read_osd_pad(accel, &osd, &trigs, &jlive, &jedge) == 0) {
 			tui_apply_osd_bits(cfg, osd, 0, 1, NULL);
+			accel_set_force_sw(accel, cfg->force_sw);
 			in.last_osd  = osd;
 			in.osd_valid = 1;
 		}
-	}
-
-	char fpga_banner[96];
-	if (accel->fpga_has_zstd || accel->fpga_has_sha1) {
-		snprintf(fpga_banner, sizeof(fpga_banner), "Cyclone V FPGA v%u.%u (%u lanes%s)",
-		         accel->fpga_ver_maj, accel->fpga_ver_min, accel->fpga_lanes,
-		         accel->fpga_has_sha1 ? " + SHA-1" : "");
-	} else if (accel->fpga_detected) {
-		snprintf(fpga_banner, sizeof(fpga_banner), "FPGA CHDZ v%u.%u (ARM SW mode)",
-		         accel->fpga_ver_maj, accel->fpga_ver_min);
-	} else {
-		snprintf(fpga_banner, sizeof(fpga_banner), "ARM Software Engine");
 	}
 
 	if (s_stdout_tty) {
@@ -1540,11 +1613,11 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 	for (;;) {
 		int exit_tui = 0;
 		if (page == TUI_PAGE_HOME) {
-			exit_tui = run_page_home(&in, cfg, accel, fpga_banner, &page);
+			exit_tui = run_page_home(&in, cfg, accel, &page);
 		} else if (page == TUI_PAGE_RIP) {
-			exit_tui = run_page_rip(&in, cfg, accel, fpga_banner, &page);
+			exit_tui = run_page_rip(&in, cfg, accel, &page);
 		} else {
-			exit_tui = run_page_convert(&in, cfg, accel, fpga_banner, &page);
+			exit_tui = run_page_convert(&in, cfg, accel, &page);
 		}
 		if (exit_tui) break;
 	}
