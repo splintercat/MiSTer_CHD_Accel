@@ -29,7 +29,9 @@ RBF_PATH="${ASSET_DIR}/chd_accel.rbf"
 MISTER_CMD="/dev/MiSTer_cmd"
 MENU_RBF="/media/fat/menu.rbf"
 BUSY_FLAG="/var/run/chd_accel.busy"
+LOCK_FILE="/var/run/chd_accel.lock"
 DAEMON_PID_FILE="/var/run/chd_daemon.pid"
+LOCK_HELD=0
 
 export TERM="${TERM:-linux}"
 
@@ -55,15 +57,27 @@ wait_for_fpga() {
 }
 
 acquire_busy_lock() {
+    # Atomic single-session FPGA mailbox lock (prevents TV TUI + SSH CLI collisions!)
+    exec 8>>"${LOCK_FILE}"
+    if ! flock -n 8 2>/dev/null; then
+        local holder=""
+        holder="$(cat "${BUSY_FLAG}" 2>/dev/null || true)"
+        echo "ERROR: Another MiSTer CHD session is already using the FPGA mailbox${holder:+ (PID ${holder})}." >&2
+        echo "       Close the active TV/Scripts UI (or wait for the other CLI job to finish)," >&2
+        echo "       or pass --sw to run in ARM software mode without touching the FPGA." >&2
+        exit 1
+    fi
+    LOCK_HELD=1
     printf '%s\n' "$$" > "${BUSY_FLAG}" 2>/dev/null || true
+
     # If the optional _Utility core-watcher daemon is running, wait briefly for it to yield
     if [[ -f "${DAEMON_PID_FILE}" ]]; then
         local dpid
         dpid="$(cat "${DAEMON_PID_FILE}" 2>/dev/null || true)"
         if [[ -n "${dpid}" ]] && kill -0 "${dpid}" 2>/dev/null; then
-            local tries=10
+            local tries=15
             while (( tries > 0 )) && kill -0 "${dpid}" 2>/dev/null; do
-                if (( tries == 5 )); then
+                if (( tries == 8 )); then
                     kill -TERM "${dpid}" 2>/dev/null || true
                 fi
                 sleep 0.1
@@ -71,10 +85,25 @@ acquire_busy_lock() {
             done
         fi
     fi
+
+    # Final safety check: if any non-daemon mister-chd-accel is still running (e.g. started
+    # before this lock existed), refuse to collide on the 0x30000000 DDR3 mailbox.
+    local other_pid=""
+    other_pid="$(ps w | awk '/mister-chd-accel/ && !/--core-daemon/ && !/awk/ {print $1; exit}')"
+    if [[ -n "${other_pid}" ]]; then
+        echo "ERROR: Another mister-chd-accel instance (PID ${other_pid}) is already running!" >&2
+        echo "       Close it on the TV first (or run 'kill ${other_pid}'), then retry." >&2
+        rm -f "${BUSY_FLAG}" 2>/dev/null || true
+        LOCK_HELD=0
+        exit 1
+    fi
 }
 
 release_busy_lock() {
-    rm -f "${BUSY_FLAG}" 2>/dev/null || true
+    if [[ "${LOCK_HELD}" -eq 1 ]]; then
+        rm -f "${BUSY_FLAG}" 2>/dev/null || true
+        LOCK_HELD=0
+    fi
 }
 
 run_probe() {
@@ -93,8 +122,9 @@ run_probe() {
     fi
 
     cleanup_probe() {
+        local had_lock="${LOCK_HELD}"
         release_busy_lock
-        if [[ "${PROBE_RESTORE_MENU:-0}" -eq 1 && -f "${MENU_RBF}" ]]; then
+        if [[ "${had_lock}" -eq 1 && "${PROBE_RESTORE_MENU:-0}" -eq 1 && -f "${MENU_RBF}" ]]; then
             echo "Restoring MiSTer menu (${MENU_RBF})..."
             send_mister_cmd "load_core ${MENU_RBF}" || true
         fi
@@ -192,9 +222,9 @@ fi
 
 on_exit() {
     printf '\033[?25h\033[0m' 2>/dev/null || true
-    # Restore MiSTer menu after CLI batch (or whenever we auto-loaded chd_accel.rbf),
-    # unless the user explicitly passed --keep-core.
-    if [[ "${KEEP_CORE}" -eq 0 && -f "${MENU_RBF}" ]]; then
+    # Only restore MiSTer menu if THIS instance actually acquired the FPGA lock
+    # (never kick an active TV session out to menu.rbf if we exited due to lock conflict!).
+    if [[ "${LOCK_HELD}" -eq 1 && "${KEEP_CORE}" -eq 0 && -f "${MENU_RBF}" ]]; then
         if [[ "${FORCE_RESTORE_MENU}" -eq 1 || "${AUTO_LOADED_FPGA}" -eq 1 || ( "${IS_CLI}" -eq 1 && "${USE_FPGA}" -eq 1 ) ]]; then
             echo "[INFO] Restoring MiSTer menu (${MENU_RBF})..."
             send_mister_cmd "load_core ${MENU_RBF}" || true

@@ -557,8 +557,8 @@ static uint32_t dedup_lookup_or_insert(dedup_table_t *dt, uint64_t h0, uint64_t 
 
 #define BIN_READ_BUF_SIZE      (2U * 1024U * 1024U)
 #define BIN_FADVISE_STEP       (16ULL * 1024ULL * 1024ULL)
-#define CD_PREFETCH_SECTORS    256U // ~602 KiB per optical async prefetch chunk
-#define CD_BURST_SECTORS       16U  // 37.6 KiB per SCSI SG_IO READ CD burst
+#define CD_PREFETCH_SECTORS    260U // ~611 KiB (10 x 26) per optical async prefetch chunk
+#define CD_BURST_SECTORS       26U  // 61.1 KiB per SCSI SG_IO READ CD burst (fits <64 KiB USB limit)
 
 typedef struct {
 	int             fds[CUE_MAX_FILES];

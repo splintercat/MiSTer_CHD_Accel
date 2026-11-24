@@ -31,6 +31,7 @@ DISABLE_FLAG="${ASSET_DIR}/disable_watcher"
 STARTUP_FILE="/media/fat/linux/user-startup.sh"
 CORENAME_FILE="/tmp/CORENAME"
 BUSY_FLAG="/var/run/chd_accel.busy"
+LOCK_FILE="/var/run/chd_accel.lock"
 WATCHER_PID_FILE="/var/run/chd_watcher.pid"
 WATCHER_LOCK_FILE="/var/run/chd_watcher.lock"
 DAEMON_PID_FILE="/var/run/chd_daemon.pid"
@@ -103,6 +104,10 @@ run_daemon() {
             continue
         fi
         if [[ -f "${BUSY_FLAG}" ]]; then
+            sleep 1
+            continue
+        fi
+        if [[ -f "${LOCK_FILE}" ]] && ! flock -n "${LOCK_FILE}" true 2>/dev/null; then
             sleep 1
             continue
         fi

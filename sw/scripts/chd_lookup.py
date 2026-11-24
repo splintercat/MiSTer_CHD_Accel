@@ -18,7 +18,11 @@ import sys
 import urllib.parse
 import urllib.request
 
-USER_AGENT = "mister-chd-accel/1.4 (https://github.com/mister-chd-accel)"
+USER_AGENT = "mister-chd-accel/1.5 (https://github.com/mister-chd-accel)"
+CA_BUNDLE_CANDIDATES = (
+    "/media/fat/Scripts/.config/downloader/cacert.pem",  # Up-to-date Mozilla CA bundle on MiSTer
+    "/etc/ssl/certs/ca-certificates.crt",                # Debian / Ubuntu / Mint
+)
 BASE_URL = "https://raw.githubusercontent.com/libretro/libretro-database/master"
 
 SYSTEM_DATS = {
@@ -63,23 +67,52 @@ def norm_title(s: str) -> str:
     return re.sub(r"[^A-Z0-9]", "", s.upper())
 
 
+def find_ca_bundle() -> str:
+    for path in CA_BUNDLE_CANDIDATES:
+        if os.path.isfile(path) and os.path.getsize(path) > 0:
+            return path
+    return ""
+
+
 def fetch_text(url: str, timeout: int = 25) -> str:
-    # Prefer curl on MiSTer Linux (reliable CA bundle + fast).
-    # Only fall back to urllib if curl binary is missing (avoid double timeout on misses!).
+    # Prefer curl on MiSTer Linux with an up-to-date CA bundle (MiSTer's /etc/ssl/certs/cacert.pem
+    # predates Let's Encrypt ISRG Root X1 used by MusicBrainz, whereas MiSTer downloader ships a
+    # fresh Mozilla cacert.pem). Only fall back to urllib if curl binary is missing.
+    ca_bundle = find_ca_bundle()
+    base_cmd = [
+        "curl", "-fsSL",
+        "-A", USER_AGENT,
+        "--connect-timeout", "5",
+        "--max-time", str(timeout),
+    ]
+    if ca_bundle:
+        base_cmd += ["--cacert", ca_bundle]
+
     try:
         res = subprocess.run(
-            [
-                "curl", "-fsSL",
-                "-A", USER_AGENT,
-                "--connect-timeout", "5",
-                "--max-time", str(timeout),
-                url,
-            ],
+            base_cmd + [url],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            check=True,
         )
-        return res.stdout.decode("utf-8", errors="replace")
+        if res.returncode == 0:
+            return res.stdout.decode("utf-8", errors="replace")
+        # Exit 60 = SSL CA issuer missing (e.g. fresh MiSTer without downloader/cacert.pem):
+        # retry read-only metadata fetch without strict CA verification.
+        if res.returncode == 60 and url.startswith("https://"):
+            res2 = subprocess.run(
+                [
+                    "curl", "-fsSLk",
+                    "-A", USER_AGENT,
+                    "--connect-timeout", "5",
+                    "--max-time", str(timeout),
+                    url,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            if res2.returncode == 0:
+                return res2.stdout.decode("utf-8", errors="replace")
+        return ""
     except FileNotFoundError:
         pass
     except Exception:

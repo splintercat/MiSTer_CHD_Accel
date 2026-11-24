@@ -16,6 +16,25 @@ static const uint8_t s_cd_sync[12] = {
 	0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00
 };
 
+// Request maximum optical spindle speed via SCSI MMC SET CD SPEED (0xBB, 0xFFFF).
+// Prevents LG/Hitachi slimline drives (e.g. HL-DT-ST GUD1N) from staying throttled
+// at 4x-7x quiet/riplock speed on CDDA audio tracks or after a single sector retry.
+static void sg_set_max_speed(int fd) {
+	uint8_t cdb[12] = { 0xBB, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0 };
+	uint8_t sense[32];
+	memset(sense, 0, sizeof(sense));
+	sg_io_hdr_t io;
+	memset(&io, 0, sizeof(io));
+	io.interface_id    = 'S';
+	io.dxfer_direction = SG_DXFER_NONE;
+	io.cmd_len         = sizeof(cdb);
+	io.mx_sb_len       = sizeof(sense);
+	io.cmdp            = cdb;
+	io.sbp             = sense;
+	io.timeout         = 5000;
+	(void)ioctl(fd, SG_IO, &io);
+}
+
 // Low-level SCSI MMC READ CD (opcode 0xBE) for `count` raw 2352-byte sectors at `lba`.
 // Expected Sector Type = 0x00 (Any Type), Main Channel = 0xF8 (Sync+Hdr+Subhdr+User+EDC/ECC).
 static int sg_read_cd_raw(int fd, uint32_t lba, uint32_t count, uint8_t *buf,
@@ -101,6 +120,8 @@ int cd_drive_read_raw(cd_drive_t *drv, uint32_t lba, uint32_t count,
 			}
 		}
 	}
+	// Ask drive to ramp back up to max speed after recovering from a retry burst
+	sg_set_max_speed(drv->fd);
 	return 0;
 }
 
@@ -237,6 +258,9 @@ int cd_drive_open(cd_drive_t *drv, const char *dev_path, char *errbuf, size_t er
 			}
 		}
 	}
+
+	// Request full 24x CAV optical read speed (especially important for CDDA tracks!)
+	sg_set_max_speed(drv->fd);
 
 	return 0;
 }
