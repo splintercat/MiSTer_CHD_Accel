@@ -1,0 +1,1414 @@
+// =============================================================================
+// zstd_lane.sv — Synthesizable RFC 8878 Fast-Zstandard Hardware Compressor Lane
+//
+// Target: Intel Cyclone V SE (MiSTer FPGA / SuperStation One) @ 100 MHz
+//
+// Features:
+//   - Produces 100% RFC 8878 compliant Zstandard frames verified directly
+//     against libzstd ZSTD_decompress().
+//   - Sized for CHD cdzs base hunks: 9,408 B (4-frame) and 18,816 B (8-frame),
+//     supporting any in_len from 0 to 20,480 bytes.
+//   - RLE Block fast-path (all identical bytes -> 10-11 byte Zstd frame).
+//   - 2-way set-associative MRU 4-byte hash table (2 x 2048 entries, 8 M10K)
+//     with 5-bit generation tag for zero-cycle reset between hunks.
+//   - RFC 8878 repeat-offset tracking (rep1=1, rep2=4, rep3=8, ll==0 aware).
+//   - Raw and RLE Literals blocks.
+//   - Predefined-mode FSE sequence encoder (LL, ML, OF) using ROM tables in
+//     zstd_fse_rom.svh + LSB-first reverse sequence bitstream + sentinel bit.
+//   - Automatic Raw Block fallback whenever compressed block >= in_len.
+// =============================================================================
+`timescale 1ns/1ps
+
+module zstd_lane #(
+    parameter int MAX_IN_BYTES = 20480
+)(
+    input  logic        clk,
+    input  logic        rst_n,
+
+    // Input buffer write port (load bytes 0..in_len-1 while busy==0)
+    input  logic        in_wr_en,
+    input  logic [14:0] in_wr_addr,
+    input  logic [7:0]  in_wr_data,
+
+    // Control & status
+    input  logic        start,
+    input  logic [14:0] in_len,
+    output logic        busy,
+    output logic        done,
+    output logic [15:0] out_len,
+
+    // Output buffer read port (read bytes 0..out_len-1 after done==1)
+    input  logic [14:0] out_rd_addr,
+    output logic [7:0]  out_rd_data
+);
+
+    `include "zstd_fse_rom.svh"
+
+    // =========================================================================
+    // RFC 8878 Code/Bits Mapping Functions (LL, ML, OF)
+    // =========================================================================
+
+    // Literal Length -> {ll_bits[4:0], ll_code[5:0]}
+    function automatic logic [10:0] map_ll_code(input logic [14:0] ll);
+        logic [5:0] code;
+        logic [4:0] bits;
+        begin
+            if      (ll < 15'd16)    begin code = ll[5:0];                       bits = 5'd0;  end
+            else if (ll < 15'd18)    begin code = 6'd16;                         bits = 5'd1;  end
+            else if (ll < 15'd20)    begin code = 6'd17;                         bits = 5'd1;  end
+            else if (ll < 15'd22)    begin code = 6'd18;                         bits = 5'd1;  end
+            else if (ll < 15'd24)    begin code = 6'd19;                         bits = 5'd1;  end
+            else if (ll < 15'd28)    begin code = 6'd20;                         bits = 5'd2;  end
+            else if (ll < 15'd32)    begin code = 6'd21;                         bits = 5'd2;  end
+            else if (ll < 15'd40)    begin code = 6'd22;                         bits = 5'd3;  end
+            else if (ll < 15'd48)    begin code = 6'd23;                         bits = 5'd3;  end
+            else if (ll < 15'd64)    begin code = 6'd24;                         bits = 5'd4;  end
+            else if (ll < 15'd128)   begin code = 6'd25;                         bits = 5'd6;  end
+            else if (ll < 15'd256)   begin code = 6'd26;                         bits = 5'd7;  end
+            else if (ll < 15'd512)   begin code = 6'd27;                         bits = 5'd8;  end
+            else if (ll < 15'd1024)  begin code = 6'd28;                         bits = 5'd9;  end
+            else if (ll < 15'd2048)  begin code = 6'd29;                         bits = 5'd10; end
+            else if (ll < 15'd4096)  begin code = 6'd30;                         bits = 5'd11; end
+            else if (ll < 15'd8192)  begin code = 6'd31;                         bits = 5'd12; end
+            else if (ll < 15'd16384) begin code = 6'd32;                         bits = 5'd13; end
+            else                     begin code = 6'd33;                         bits = 5'd14; end
+            map_ll_code = {bits, code};
+        end
+    endfunction
+
+    // Match Length Base (match_len - 3) -> {ml_bits[4:0], ml_code[5:0]}
+    function automatic logic [10:0] map_ml_code(input logic [14:0] mlb);
+        logic [5:0] code;
+        logic [4:0] bits;
+        begin
+            if      (mlb < 15'd32)    begin code = mlb[5:0];                     bits = 5'd0;  end
+            else if (mlb < 15'd34)    begin code = 6'd32;                        bits = 5'd1;  end
+            else if (mlb < 15'd36)    begin code = 6'd33;                        bits = 5'd1;  end
+            else if (mlb < 15'd38)    begin code = 6'd34;                        bits = 5'd1;  end
+            else if (mlb < 15'd40)    begin code = 6'd35;                        bits = 5'd1;  end
+            else if (mlb < 15'd44)    begin code = 6'd36;                        bits = 5'd2;  end
+            else if (mlb < 15'd48)    begin code = 6'd37;                        bits = 5'd2;  end
+            else if (mlb < 15'd56)    begin code = 6'd38;                        bits = 5'd3;  end
+            else if (mlb < 15'd64)    begin code = 6'd39;                        bits = 5'd3;  end
+            else if (mlb < 15'd80)    begin code = 6'd40;                        bits = 5'd4;  end
+            else if (mlb < 15'd96)    begin code = 6'd41;                        bits = 5'd4;  end
+            else if (mlb < 15'd128)   begin code = 6'd42;                        bits = 5'd5;  end
+            else if (mlb < 15'd256)   begin code = 6'd43;                        bits = 5'd7;  end
+            else if (mlb < 15'd512)   begin code = 6'd44;                        bits = 5'd8;  end
+            else if (mlb < 15'd1024)  begin code = 6'd45;                        bits = 5'd9;  end
+            else if (mlb < 15'd2048)  begin code = 6'd46;                        bits = 5'd10; end
+            else if (mlb < 15'd4096)  begin code = 6'd47;                        bits = 5'd11; end
+            else if (mlb < 15'd8192)  begin code = 6'd48;                        bits = 5'd12; end
+            else if (mlb < 15'd16384) begin code = 6'd49;                        bits = 5'd13; end
+            else                      begin code = 6'd50;                        bits = 5'd14; end
+            map_ml_code = {bits, code};
+        end
+    endfunction
+
+    /* verilator lint_off UNUSED */
+    // Offset Base (>= 1) -> of_code = floor(log2(offBase)) (0..15)
+    function automatic logic [5:0] map_of_code(input logic [15:0] offb);
+        begin
+            if      (offb[15]) map_of_code = 6'd15;
+            else if (offb[14]) map_of_code = 6'd14;
+            else if (offb[13]) map_of_code = 6'd13;
+            else if (offb[12]) map_of_code = 6'd12;
+            else if (offb[11]) map_of_code = 6'd11;
+            else if (offb[10]) map_of_code = 6'd10;
+            else if (offb[9])  map_of_code = 6'd9;
+            else if (offb[8])  map_of_code = 6'd8;
+            else if (offb[7])  map_of_code = 6'd7;
+            else if (offb[6])  map_of_code = 6'd6;
+            else if (offb[5])  map_of_code = 6'd5;
+            else if (offb[4])  map_of_code = 6'd4;
+            else if (offb[3])  map_of_code = 6'd3;
+            else if (offb[2])  map_of_code = 6'd2;
+            else if (offb[1])  map_of_code = 6'd1;
+            else               map_of_code = 6'd0;
+        end
+    endfunction
+
+    // 4-byte Knuth multiplicative hash -> 11-bit index (0..2047)
+    function automatic logic [10:0] hash4_idx(
+        input logic [7:0] b0,
+        input logic [7:0] b1,
+        input logic [7:0] b2,
+        input logic [7:0] b3
+    );
+        logic [31:0] prod;
+        begin
+            prod = {b3, b2, b1, b0} * 32'h9E3779B1;
+            hash4_idx = prod[31:21];
+        end
+    endfunction
+
+    // Low-bit mask helper for up to 16 bits
+    function automatic logic [15:0] mask_low16(input logic [15:0] val, input logic [4:0] nb);
+        logic [16:0] m;
+        begin
+            m = (17'd1 << nb) - 17'd1;
+            mask_low16 = val & m[15:0];
+        end
+    endfunction
+    /* verilator lint_on UNUSED */
+
+    // =========================================================================
+    // On-Chip BRAMs (M10K Inferred on Cyclone V)
+    // =========================================================================
+
+    // 1. Input buffer (True Dual-Port M10K: Port A muxes DMA write / scan read, Port B match read)
+    //    Explicit altsyncram wrapper avoids duplicating the 20 KB RAM (20 M10K instead of 40 M10K!)
+    logic [14:0] in_a_addr;
+    logic [14:0] in_b_addr;
+    logic [7:0]  in_a_q;
+    logic [7:0]  in_b_q;
+    wire  [14:0] in_port_a_addr = in_wr_en ? in_wr_addr : in_a_addr;
+
+    zstd_in_ram #(
+        .DEPTH(MAX_IN_BYTES)
+    ) u_in_mem (
+        .clk    (clk),
+        .we_a   (in_wr_en),
+        .addr_a (in_port_a_addr),
+        .din_a  (in_wr_data),
+        .q_a    (in_a_q),
+        .addr_b (in_b_addr),
+        .q_b    (in_b_q)
+    );
+
+    // 2. Literals buffer (Single-Port Write / Read)
+    (* ramstyle = "M10K" *) logic [7:0] lit_mem [0:MAX_IN_BYTES-1];
+    logic        lit_wr_en;
+    logic [14:0] lit_wr_addr;
+    logic [7:0]  lit_wr_data;
+    logic [14:0] lit_rd_addr;
+    logic [7:0]  lit_rd_q;
+
+    always_ff @(posedge clk) begin
+        if (lit_wr_en) begin
+            lit_mem[lit_wr_addr] <= lit_wr_data;
+        end
+        lit_rd_q <= lit_mem[lit_rd_addr];
+    end
+
+    // 3. Output Zstd frame buffer (Port A internal write, Port B external read)
+    //    +16 bytes headroom for Frame Header (7B) + Block Header (3B) on Raw fallback
+    localparam int MAX_OUT_BYTES = MAX_IN_BYTES + 16;
+    (* ramstyle = "M10K" *) logic [7:0] out_mem [0:MAX_OUT_BYTES-1];
+    logic        out_wr_en;
+    logic [14:0] out_wr_addr;
+    logic [7:0]  out_wr_data;
+
+    always_ff @(posedge clk) begin
+        if (out_wr_en) begin
+            out_mem[out_wr_addr] <= out_wr_data;
+        end
+    end
+    always_ff @(posedge clk) begin
+        out_rd_data <= out_mem[out_rd_addr];
+    end
+
+    // 4. 2-Way Set-Associative MRU Hash Table (2 x 2048 x 20-bit = {gen[4:0], pos[14:0]})
+    (* ramstyle = "M10K" *) logic [19:0] hash_mem0 [0:2047];
+    (* ramstyle = "M10K" *) logic [19:0] hash_mem1 [0:2047];
+    logic        hash_wr_en;
+    logic [10:0] hash_wr_addr;
+    logic [19:0] hash_wr_d0;
+    logic [19:0] hash_wr_d1;
+    logic [10:0] hash_rd_addr;
+    logic [19:0] hash_q0;
+    logic [19:0] hash_q1;
+
+    always_ff @(posedge clk) begin
+        if (hash_wr_en) begin
+            hash_mem0[hash_wr_addr] <= hash_wr_d0;
+            hash_mem1[hash_wr_addr] <= hash_wr_d1;
+        end
+        hash_q0 <= hash_mem0[hash_rd_addr];
+        hash_q1 <= hash_mem1[hash_rd_addr];
+    end
+
+    // 5. Sequence Buffer (4096 x 46-bit: {lit_len[14:0], ml_base[14:0], off_base[15:0]})
+    localparam int MAX_SEQS = 4095;
+    (* ramstyle = "M10K" *) logic [45:0] seq_mem [0:4095];
+    logic        seq_wr_en;
+    logic [11:0] seq_wr_addr;
+    logic [45:0] seq_wr_data;
+    logic [11:0] seq_rd_addr;
+    logic [45:0] seq_rd_q;
+
+    always_ff @(posedge clk) begin
+        if (seq_wr_en) begin
+            seq_mem[seq_wr_addr] <= seq_wr_data;
+        end
+        seq_rd_q <= seq_mem[seq_rd_addr];
+    end
+
+    // =========================================================================
+    // Main FSM State Definitions
+    // =========================================================================
+    typedef enum logic [5:0] {
+        ST_IDLE           = 6'd0,
+        ST_CLEAR_HASH     = 6'd1,
+        ST_RLE_CHECK_RD   = 6'd2,
+        ST_RLE_CHECK      = 6'd3,
+
+        // LZ77 Pass 1
+        ST_LZ_WIN_LOAD    = 6'd4,
+        ST_LZ_HASH_CALC   = 6'd37,
+        ST_LZ_HASH_RD     = 6'd5,
+        ST_LZ_HASH_DECIDE = 6'd6,
+        ST_LZ_CAND_INIT   = 6'd7,
+        ST_LZ_CAND_CMP    = 6'd8,
+        ST_LZ_CAND_NEXT   = 6'd9,
+        ST_LZ_EMIT_SEQ    = 6'd10,
+        ST_LZ_TAIL_RD     = 6'd11,
+        ST_LZ_TAIL_CPY    = 6'd12,
+
+        // Output Assembly: Frame Header + Block Header
+        ST_HDR_WRITE      = 6'd13,
+
+        // RLE Block Path
+        ST_RLE_BLK_BODY   = 6'd14,
+
+        // Compressed Block: Literals Section
+        ST_LIT_HDR        = 6'd15,
+        ST_LIT_CPY_RD     = 6'd16,
+        ST_LIT_CPY        = 6'd17,
+
+        // Compressed Block: Sequences Section Header
+        ST_SEQ_HDR        = 6'd18,
+
+        // Compressed Block: Reverse FSE Bitstream Encoder
+        ST_FSE_RD         = 6'd19,
+        ST_FSE_LATCH      = 6'd20,
+        ST_FSE_STEP_OF    = 6'd21,
+        ST_FSE_STEP_ML    = 6'd22,
+        ST_FSE_STEP_LL    = 6'd23,
+        ST_FSE_EX_LL      = 6'd24,
+        ST_FSE_EX_ML      = 6'd25,
+        ST_FSE_EX_OF      = 6'd26,
+        ST_FSE_FLUSH_ML   = 6'd27,
+        ST_FSE_FLUSH_OF   = 6'd28,
+        ST_FSE_FLUSH_LL   = 6'd29,
+        ST_FSE_SENTINEL   = 6'd30,
+        ST_FSE_DRAIN_LAST = 6'd31,
+
+        // Block Header Backpatch or Raw Block Fallback
+        ST_BLK_FINISH     = 6'd32,
+        ST_RAW_HDR        = 6'd33,
+        ST_RAW_CPY_RD     = 6'd34,
+        ST_RAW_CPY        = 6'd35,
+        ST_DONE           = 6'd36
+    } state_t;
+
+    state_t state;
+    state_t drain_ret_state; // Return state after draining bit_acc bytes
+
+    // =========================================================================
+    // Working Registers
+    // =========================================================================
+    logic [14:0] len_reg;
+    logic [4:0]  gen_tag;          // 1..31; 0 triggers one-time full hash_mem clear
+    logic [10:0] clear_idx;
+    logic        hash_inited;
+
+    // RLE detection
+    logic [7:0]  in_first_byte;
+    logic [14:0] scan_idx;
+
+    // LZ77 registers
+    logic [14:0] ip;
+    logic [14:0] cur_lit_len;
+    logic [14:0] total_lits;
+    logic        lit_all_same;
+    logic [7:0]  lit_first_byte;
+    logic [11:0] nb_seq;
+
+    // 4-byte sliding window at ip..ip+3
+    logic [7:0]  win0, win1, win2, win3;
+    logic [2:0]  win_load_cnt;
+
+    // Repeat offsets
+    logic [14:0] rep1, rep2, rep3;
+
+    // Candidate matching (try up to 3 candidates: rep, hash way0, hash way1)
+    logic [10:0] cur_hash;
+    logic [19:0] saved_q0, saved_q1;
+    logic [1:0]  cand_stage;       // 0=rep, 1=way0, 2=way1
+    logic [14:0] cand_pos;
+    logic [14:0] cand_len;
+    logic [14:0] best_len;
+    logic [14:0] best_offset;
+    logic        cand_is_rep;
+
+    // Output assembly registers
+    logic [14:0] out_pos;
+    logic [14:0] blk_hdr_pos;
+    logic [14:0] blk_body_start;
+    logic [3:0]  hdr_step;
+    logic [14:0] cpy_idx;
+    logic        use_rle_block;
+
+    // FSE reverse encoder registers
+    logic [11:0] fse_seq_idx;
+    logic        fse_is_first;     // 1 on seq[nb_seq-1]
+    logic [14:0] fse_ll;
+    logic [14:0] fse_mlb;
+    logic [15:0] fse_offb;
+    logic [5:0]  fse_ll_code;
+    logic [4:0]  fse_ll_bits;
+    logic [5:0]  fse_ml_code;
+    logic [4:0]  fse_ml_bits;
+    logic [5:0]  fse_of_code;      // also == of_bits
+    logic [6:0]  st_ll;
+    logic [6:0]  st_ml;
+    logic [5:0]  st_of;
+
+    // LSB-first 32-bit bit accumulator (drains 1 byte/cycle whenever bit_cnt >= 8)
+    logic [31:0] bit_acc;
+    logic [5:0]  bit_cnt;
+    logic        draining;
+
+    // Combinational FSE step results
+    logic [9:0]  step_ll_res;
+    logic [9:0]  step_ml_res;
+    logic [8:0]  step_of_res;
+
+    always_comb begin
+        step_ll_res = fse_ll_step(st_ll, fse_ll_code);
+        step_ml_res = fse_ml_step(st_ml, fse_ml_code);
+        step_of_res = fse_of_step(st_of, fse_of_code);
+    end
+
+    // Combinational code mappings for latched sequence
+    logic [10:0] latched_ll_map;
+    logic [10:0] latched_ml_map;
+    logic [5:0]  latched_of_code;
+    always_comb begin
+        latched_ll_map  = map_ll_code(seq_rd_q[45:31]);
+        latched_ml_map  = map_ml_code(seq_rd_q[30:16]);
+        latched_of_code = map_of_code(seq_rd_q[15:0]);
+    end
+
+    // Combinational hash for current window
+    logic [10:0] win_hash;
+    always_comb begin
+        win_hash = hash4_idx(win0, win1, win2, win3);
+    end
+
+    // Status outputs
+    assign busy = (state != ST_IDLE);
+
+    // =========================================================================
+    // Combinational BRAM Read Address Muxes
+    // =========================================================================
+    always_comb begin
+        in_a_addr    = 15'd0;
+        in_b_addr    = 15'd0;
+        lit_rd_addr  = 15'd0;
+        hash_rd_addr = cur_hash;
+        seq_rd_addr  = fse_seq_idx;
+
+        case (state)
+            ST_RLE_CHECK_RD,
+            ST_RLE_CHECK: begin
+                in_a_addr = scan_idx;
+            end
+            ST_LZ_WIN_LOAD: begin
+                in_a_addr = (win_load_cnt == 3'd5) ? (ip + 15'd3) : (ip + {12'd0, win_load_cnt});
+            end
+            ST_LZ_CAND_INIT: begin
+                in_a_addr = ip;
+                in_b_addr = cand_pos;
+            end
+            ST_LZ_CAND_CMP: begin
+                in_a_addr = ip + cand_len + 15'd1;
+                in_b_addr = cand_pos + cand_len + 15'd1;
+            end
+            ST_LZ_TAIL_RD: begin
+                in_a_addr = ip;
+            end
+            ST_LZ_TAIL_CPY: begin
+                in_a_addr = ip + 15'd1;
+            end
+            ST_LIT_CPY_RD: begin
+                lit_rd_addr = cpy_idx;
+            end
+            ST_LIT_CPY: begin
+                lit_rd_addr = cpy_idx + 15'd1;
+            end
+            ST_RAW_CPY_RD: begin
+                in_a_addr = cpy_idx;
+            end
+            ST_RAW_CPY: begin
+                in_a_addr = cpy_idx + 15'd1;
+            end
+            default: begin
+                in_a_addr = ip;
+                in_b_addr = cand_pos;
+            end
+        endcase
+    end
+
+    // Helper: compute compressed block size and overflow check
+    wire [15:0] cur_blk_bytes = {1'b0, out_pos} - {1'b0, blk_body_start};
+    wire        comp_overflow = (cur_blk_bytes >= {1'b0, len_reg});
+
+    // Helper: next repeat-offset candidate for current ip & cur_lit_len
+    logic        rep_cand_valid;
+    logic [14:0] rep_cand_off;
+    always_comb begin
+        if (cur_lit_len > 15'd0) begin
+            rep_cand_off   = rep1;
+            rep_cand_valid = (rep1 >= 15'd1) && (ip >= rep1);
+        end else begin
+            rep_cand_off   = rep2;
+            rep_cand_valid = (rep2 >= 15'd1) && (ip >= rep2);
+        end
+    end
+
+    // Helper: calculate offBase and updated rep1/2/3 for (best_offset, cur_lit_len)
+    logic [15:0] calc_off_base;
+    logic [14:0] next_rep1, next_rep2, next_rep3;
+    always_comb begin
+        if (cur_lit_len > 15'd0) begin
+            if (best_offset == rep1) begin
+                calc_off_base = 16'd1;
+                next_rep1     = rep1;
+                next_rep2     = rep2;
+                next_rep3     = rep3;
+            end else if (best_offset == rep2) begin
+                calc_off_base = 16'd2;
+                next_rep1     = rep2;
+                next_rep2     = rep1;
+                next_rep3     = rep3;
+            end else if (best_offset == rep3) begin
+                calc_off_base = 16'd3;
+                next_rep1     = rep3;
+                next_rep2     = rep1;
+                next_rep3     = rep2;
+            end else begin
+                calc_off_base = {1'b0, best_offset} + 16'd3;
+                next_rep1     = best_offset;
+                next_rep2     = rep1;
+                next_rep3     = rep2;
+            end
+        end else begin
+            // RFC 8878 Section 3.1.1.5 special rule when litLength == 0
+            if (best_offset == rep2) begin
+                calc_off_base = 16'd1;
+                next_rep1     = rep2;
+                next_rep2     = rep1;
+                next_rep3     = rep3;
+            end else if (best_offset == rep3) begin
+                calc_off_base = 16'd2;
+                next_rep1     = rep3;
+                next_rep2     = rep1;
+                next_rep3     = rep2;
+            end else if ((rep1 > 15'd1) && (best_offset == (rep1 - 15'd1))) begin
+                calc_off_base = 16'd3;
+                next_rep1     = best_offset;
+                next_rep2     = rep1;
+                next_rep3     = rep2;
+            end else begin
+                calc_off_base = {1'b0, best_offset} + 16'd3;
+                next_rep1     = best_offset;
+                next_rep2     = rep1;
+                next_rep3     = rep2;
+            end
+        end
+    end
+
+    // Combinational helpers for Quartus 17.0.2 compatibility (no local decls in always_ff)
+    wire [15:0] fcs16_val    = {1'b0, len_reg} - 16'd256;
+    wire [1:0]  lit_blk_type = (total_lits >= 15'd2 && lit_all_same) ? 2'b01 : 2'b00;
+    wire        cand_beats_best =
+        (cand_is_rep  && cand_len >= 15'd3 && cand_len > best_len) ||
+        (!cand_is_rep && cand_len >= 15'd4 && cand_len > best_len);
+    wire [14:0] eff_best_len = cand_beats_best ? cand_len : best_len;
+    wire [4:0]  fse_of_nb    = fse_of_code[4:0];
+    state_t     next_after_of_st;
+    assign      next_after_of_st = (fse_seq_idx == 12'd0) ? ST_FSE_FLUSH_ML : ST_FSE_RD;
+
+    // =========================================================================
+    // Main Sequential FSM
+    // =========================================================================
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state           <= ST_IDLE;
+            drain_ret_state <= ST_IDLE;
+            done            <= 1'b0;
+            out_len         <= 16'd0;
+            len_reg         <= 15'd0;
+            gen_tag         <= 5'd0;
+            clear_idx       <= 11'd0;
+            hash_inited     <= 1'b0;
+
+            in_first_byte   <= 8'd0;
+            scan_idx        <= 15'd0;
+
+            ip              <= 15'd0;
+            cur_lit_len     <= 15'd0;
+            total_lits      <= 15'd0;
+            lit_all_same    <= 1'b1;
+            lit_first_byte  <= 8'd0;
+            nb_seq          <= 12'd0;
+            win0            <= 8'd0;
+            win1            <= 8'd0;
+            win2            <= 8'd0;
+            win3            <= 8'd0;
+            win_load_cnt    <= 3'd0;
+            rep1            <= 15'd1;
+            rep2            <= 15'd4;
+            rep3            <= 15'd8;
+            cur_hash        <= 11'd0;
+            saved_q0        <= 20'd0;
+            saved_q1        <= 20'd0;
+            cand_stage      <= 2'd0;
+            cand_pos        <= 15'd0;
+            cand_len        <= 15'd0;
+            best_len        <= 15'd0;
+            best_offset     <= 15'd0;
+            cand_is_rep     <= 1'b0;
+
+            out_pos         <= 15'd0;
+            blk_hdr_pos     <= 15'd0;
+            blk_body_start  <= 15'd0;
+            hdr_step        <= 4'd0;
+            cpy_idx         <= 15'd0;
+            use_rle_block   <= 1'b0;
+
+            fse_seq_idx     <= 12'd0;
+            fse_is_first    <= 1'b1;
+            fse_ll          <= 15'd0;
+            fse_mlb         <= 15'd0;
+            fse_offb        <= 16'd0;
+            fse_ll_code     <= 6'd0;
+            fse_ll_bits     <= 5'd0;
+            fse_ml_code     <= 6'd0;
+            fse_ml_bits     <= 5'd0;
+            fse_of_code     <= 6'd0;
+            st_ll           <= 7'd64;
+            st_ml           <= 7'd64;
+            st_of           <= 6'd32;
+
+            bit_acc         <= 32'd0;
+            bit_cnt         <= 6'd0;
+            draining        <= 1'b0;
+
+            lit_wr_en       <= 1'b0;
+            lit_wr_addr     <= 15'd0;
+            lit_wr_data     <= 8'd0;
+            out_wr_en       <= 1'b0;
+            out_wr_addr     <= 15'd0;
+            out_wr_data     <= 8'd0;
+            hash_wr_en      <= 1'b0;
+            hash_wr_addr    <= 11'd0;
+            hash_wr_d0      <= 20'd0;
+            hash_wr_d1      <= 20'd0;
+            seq_wr_en       <= 1'b0;
+            seq_wr_addr     <= 12'd0;
+            seq_wr_data     <= 46'd0;
+        end else begin
+            // Default write enables low every cycle
+            lit_wr_en  <= 1'b0;
+            out_wr_en  <= 1'b0;
+            hash_wr_en <= 1'b0;
+            seq_wr_en  <= 1'b0;
+
+            // -----------------------------------------------------------------
+            // Shared 1-byte/cycle Bitstream Drainer (runs whenever draining==1)
+            // -----------------------------------------------------------------
+            if (draining) begin
+                if (bit_cnt >= 6'd8) begin
+                    if (comp_overflow) begin
+                        // Compressed block grew >= in_len; abort to Raw Block
+                        draining <= 1'b0;
+                        hdr_step <= 4'd0;
+                        state    <= ST_RAW_HDR;
+                    end else begin
+                        out_wr_en   <= 1'b1;
+                        out_wr_addr <= out_pos;
+                        out_wr_data <= bit_acc[7:0];
+                        out_pos     <= out_pos + 15'd1;
+                        bit_acc     <= {8'd0, bit_acc[31:8]};
+                        bit_cnt     <= bit_cnt - 6'd8;
+                        if (bit_cnt < 6'd16) begin
+                            draining <= 1'b0;
+                            state    <= drain_ret_state;
+                        end
+                    end
+                end else begin
+                    draining <= 1'b0;
+                    state    <= drain_ret_state;
+                end
+            end else begin
+                case (state)
+                    // ---------------------------------------------------------
+                    // IDLE: wait for start pulse
+                    // ---------------------------------------------------------
+                    ST_IDLE: begin
+                        if (start) begin
+                            done          <= 1'b0;
+                            len_reg       <= in_len;
+                            scan_idx      <= 15'd0;
+                            ip            <= 15'd0;
+                            cur_lit_len   <= 15'd0;
+                            total_lits    <= 15'd0;
+                            lit_all_same  <= 1'b1;
+                            lit_first_byte<= 8'd0;
+                            nb_seq        <= 12'd0;
+                            rep1          <= 15'd1;
+                            rep2          <= 15'd4;
+                            rep3          <= 15'd8;
+                            out_pos       <= 15'd0;
+                            hdr_step      <= 4'd0;
+                            use_rle_block <= 1'b0;
+                            bit_acc       <= 32'd0;
+                            bit_cnt       <= 6'd0;
+
+                            if (in_len == 15'd0) begin
+                                // Empty frame -> 6B header + 3B empty raw block
+                                state <= ST_HDR_WRITE;
+                            end else if (!hash_inited || gen_tag == 5'd31) begin
+                                gen_tag   <= 5'd1;
+                                clear_idx <= 11'd0;
+                                state     <= ST_CLEAR_HASH;
+                            end else begin
+                                gen_tag <= gen_tag + 5'd1;
+                                state   <= ST_RLE_CHECK_RD;
+                            end
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // Clear 2048-entry hash table (once on boot & every 31 hunks)
+                    // ---------------------------------------------------------
+                    ST_CLEAR_HASH: begin
+                        hash_wr_en   <= 1'b1;
+                        hash_wr_addr <= clear_idx;
+                        hash_wr_d0   <= 20'd0;
+                        hash_wr_d1   <= 20'd0;
+                        if (clear_idx == 11'd2047) begin
+                            hash_inited <= 1'b1;
+                            scan_idx    <= 15'd0;
+                            state       <= ST_RLE_CHECK_RD;
+                        end else begin
+                            clear_idx <= clear_idx + 11'd1;
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // Quick RLE pre-check (aborts on first mismatching byte!)
+                    // For normal data this takes only ~2-5 cycles; for all-zero
+                    // hunks it skips LZ77 completely and emits an 11B RLE frame!
+                    // ---------------------------------------------------------
+                    ST_RLE_CHECK_RD: begin
+                        scan_idx <= 15'd1;
+                        state    <= ST_RLE_CHECK;
+                    end
+
+                    ST_RLE_CHECK: begin
+                        if (scan_idx == 15'd1) begin
+                            in_first_byte <= in_a_q;
+                            if (len_reg == 15'd1) begin
+                                use_rle_block <= 1'b1;
+                                state         <= ST_HDR_WRITE;
+                            end else begin
+                                scan_idx <= 15'd2;
+                            end
+                        end else begin
+                            if (in_a_q != in_first_byte) begin
+                                // Not uniform RLE -> proceed to LZ77 (or Raw if < 16 B)
+                                if (len_reg < 15'd16) begin
+                                    use_rle_block <= 1'b0;
+                                    state         <= ST_HDR_WRITE;
+                                end else begin
+                                    ip           <= 15'd0;
+                                    win_load_cnt <= 3'd0;
+                                    state        <= ST_LZ_WIN_LOAD;
+                                end
+                            end else if (scan_idx == len_reg) begin
+                                // Every byte matched in_first_byte!
+                                use_rle_block <= 1'b1;
+                                state         <= ST_HDR_WRITE;
+                            end else begin
+                                scan_idx <= scan_idx + 15'd1;
+                            end
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // LZ77 Pass 1: Load 4-byte window at ip..ip+3
+                    //   win_load_cnt 0..4: full 4-byte window reload
+                    //   win_load_cnt 5->4: 1-byte shift reload (only fetches win3)
+                    // ---------------------------------------------------------
+                    ST_LZ_WIN_LOAD: begin
+                        if (win_load_cnt == 3'd5) begin
+                            win_load_cnt <= 3'd4;
+                        end else begin
+                            if (win_load_cnt == 3'd1) win0 <= in_a_q;
+                            if (win_load_cnt == 3'd2) win1 <= in_a_q;
+                            if (win_load_cnt == 3'd3) win2 <= in_a_q;
+                            if (win_load_cnt == 3'd4) begin
+                                win3  <= in_a_q;
+                                state <= ST_LZ_HASH_CALC;
+                            end else begin
+                                win_load_cnt <= win_load_cnt + 3'd1;
+                            end
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // Register 4-byte Knuth hash (breaks DSP -> M10K path!)
+                    // ---------------------------------------------------------
+                    ST_LZ_HASH_CALC: begin
+                        cur_hash <= win_hash;
+                        state    <= ST_LZ_HASH_RD;
+                    end
+
+                    // ---------------------------------------------------------
+                    // Issue hash lookup for registered cur_hash
+                    // ---------------------------------------------------------
+                    ST_LZ_HASH_RD: begin
+                        state    <= ST_LZ_HASH_DECIDE;
+                    end
+
+                    // ---------------------------------------------------------
+                    // Latch hash way0/way1, update 2-way MRU table, start candidate checks
+                    // ---------------------------------------------------------
+                    ST_LZ_HASH_DECIDE: begin
+                        saved_q0     <= hash_q0;
+                        saved_q1     <= hash_q1;
+                        hash_wr_en   <= 1'b1;
+                        hash_wr_addr <= cur_hash;
+                        hash_wr_d0   <= {gen_tag, ip};
+                        // Shift old way0 into way1 if it belongs to current generation
+                        hash_wr_d1   <= (hash_q0[19:15] == gen_tag) ? hash_q0 : 20'd0;
+
+                        best_len     <= 15'd0;
+                        best_offset  <= 15'd0;
+
+                        // Candidate 0: Repeat offset (rep1 if cur_lit_len>0 else rep2)
+                        if (rep_cand_valid) begin
+                            cand_stage  <= 2'd0;
+                            cand_pos    <= ip - rep_cand_off;
+                            cand_len    <= 15'd0;
+                            cand_is_rep <= 1'b1;
+                            state       <= ST_LZ_CAND_INIT;
+                        end else if (hash_q0[19:15] == gen_tag && hash_q0[14:0] < ip) begin
+                            cand_stage  <= 2'd1;
+                            cand_pos    <= hash_q0[14:0];
+                            cand_len    <= 15'd0;
+                            cand_is_rep <= 1'b0;
+                            state       <= ST_LZ_CAND_INIT;
+                        end else if (hash_q1[19:15] == gen_tag && hash_q1[14:0] < ip) begin
+                            cand_stage  <= 2'd2;
+                            cand_pos    <= hash_q1[14:0];
+                            cand_len    <= 15'd0;
+                            cand_is_rep <= 1'b0;
+                            state       <= ST_LZ_CAND_INIT;
+                        end else begin
+                            // No candidates -> emit win0 as literal & advance ip by 1
+                            lit_wr_en   <= 1'b1;
+                            lit_wr_addr <= total_lits;
+                            lit_wr_data <= win0;
+                            if (total_lits == 15'd0) begin
+                                lit_first_byte <= win0;
+                                lit_all_same   <= 1'b1;
+                            end else if (win0 != lit_first_byte) begin
+                                lit_all_same   <= 1'b0;
+                            end
+                            total_lits  <= total_lits + 15'd1;
+                            cur_lit_len <= cur_lit_len + 15'd1;
+
+                            if (ip + 15'd5 <= len_reg) begin
+                                // Advance 1 byte using window shift + 1 BRAM read (load only win3!)
+                                ip           <= ip + 15'd1;
+                                win0         <= win1;
+                                win1         <= win2;
+                                win2         <= win3;
+                                win_load_cnt <= 3'd5; // reads ip_new + 3 into win3!
+                                state        <= ST_LZ_WIN_LOAD;
+                            end else begin
+                                ip    <= ip + 15'd1;
+                                state <= ST_LZ_TAIL_RD;
+                            end
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // Candidate Match Extension (1 byte/cycle via dual-port in_mem)
+                    // ---------------------------------------------------------
+                    ST_LZ_CAND_INIT: begin
+                        // Address ip+0 and cand_pos+0 issued this cycle; result ready next cycle
+                        cand_len <= 15'd0;
+                        state    <= ST_LZ_CAND_CMP;
+                    end
+
+                    ST_LZ_CAND_CMP: begin
+                        if ((ip + cand_len < len_reg) && (in_a_q == in_b_q)) begin
+                            cand_len <= cand_len + 15'd1;
+                            if (ip + cand_len + 15'd1 >= len_reg) begin
+                                // Reached end of input buffer with full match
+                                state <= ST_LZ_CAND_NEXT;
+                            end
+                        end else begin
+                            state <= ST_LZ_CAND_NEXT;
+                        end
+                    end
+
+                    ST_LZ_CAND_NEXT: begin
+                        if (cand_beats_best) begin
+                            best_len    <= cand_len;
+                            best_offset <= ip - cand_pos;
+                        end
+
+                        if (cand_stage == 2'd0 && eff_best_len < 15'd16 &&
+                            saved_q0[19:15] == gen_tag && saved_q0[14:0] < ip) begin
+                            cand_stage  <= 2'd1;
+                            cand_pos    <= saved_q0[14:0];
+                            cand_len    <= 15'd0;
+                            cand_is_rep <= 1'b0;
+                            state       <= ST_LZ_CAND_INIT;
+                        end else if (cand_stage < 2'd2 && eff_best_len < 15'd16 &&
+                                     saved_q1[19:15] == gen_tag && saved_q1[14:0] < ip &&
+                                     saved_q1[14:0] != saved_q0[14:0]) begin
+                            cand_stage  <= 2'd2;
+                            cand_pos    <= saved_q1[14:0];
+                            cand_len    <= 15'd0;
+                            cand_is_rep <= 1'b0;
+                            state       <= ST_LZ_CAND_INIT;
+                        end else if (eff_best_len >= 15'd3) begin
+                            state <= ST_LZ_EMIT_SEQ;
+                        end else begin
+                            // No match found -> emit win0 as literal & advance 1 byte
+                            lit_wr_en   <= 1'b1;
+                            lit_wr_addr <= total_lits;
+                            lit_wr_data <= win0;
+                            if (total_lits == 15'd0) begin
+                                lit_first_byte <= win0;
+                                lit_all_same   <= 1'b1;
+                            end else if (win0 != lit_first_byte) begin
+                                lit_all_same   <= 1'b0;
+                            end
+                            total_lits  <= total_lits + 15'd1;
+                            cur_lit_len <= cur_lit_len + 15'd1;
+
+                            if (ip + 15'd5 <= len_reg) begin
+                                ip           <= ip + 15'd1;
+                                win0         <= win1;
+                                win1         <= win2;
+                                win2         <= win3;
+                                win_load_cnt <= 3'd5;
+                                state        <= ST_LZ_WIN_LOAD;
+                            end else begin
+                                ip    <= ip + 15'd1;
+                                state <= ST_LZ_TAIL_RD;
+                            end
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // Emit Matched Sequence into seq_mem & Update Repeat Offsets
+                    // ---------------------------------------------------------
+                    ST_LZ_EMIT_SEQ: begin
+                        seq_wr_en   <= 1'b1;
+                        seq_wr_addr <= nb_seq;
+                        seq_wr_data <= {cur_lit_len, (best_len - 15'd3), calc_off_base};
+                        nb_seq      <= nb_seq + 12'd1;
+                        cur_lit_len <= 15'd0;
+                        rep1        <= next_rep1;
+                        rep2        <= next_rep2;
+                        rep3        <= next_rep3;
+
+                        if ((ip + best_len + 15'd4 <= len_reg) && (nb_seq + 12'd1 < MAX_SEQS[11:0])) begin
+                            ip           <= ip + best_len;
+                            win_load_cnt <= 3'd0;
+                            state        <= ST_LZ_WIN_LOAD;
+                        end else begin
+                            ip    <= ip + best_len;
+                            state <= ST_LZ_TAIL_RD;
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // Copy Remaining Trailing Bytes into lit_mem (1 byte/cycle)
+                    // ---------------------------------------------------------
+                    ST_LZ_TAIL_RD: begin
+                        if (ip >= len_reg) begin
+                            hdr_step <= 4'd0;
+                            state    <= ST_HDR_WRITE;
+                        end else begin
+                            state <= ST_LZ_TAIL_CPY;
+                        end
+                    end
+
+                    ST_LZ_TAIL_CPY: begin
+                        lit_wr_en   <= 1'b1;
+                        lit_wr_addr <= total_lits;
+                        lit_wr_data <= in_a_q;
+                        if (total_lits == 15'd0) begin
+                            lit_first_byte <= in_a_q;
+                            lit_all_same   <= 1'b1;
+                        end else if (in_a_q != lit_first_byte) begin
+                            lit_all_same   <= 1'b0;
+                        end
+                        total_lits <= total_lits + 15'd1;
+                        ip         <= ip + 15'd1;
+                        if (ip + 15'd1 >= len_reg) begin
+                            hdr_step <= 4'd0;
+                            state    <= ST_HDR_WRITE;
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // Write RFC 8878 Zstd Frame Header + 3-byte Block Header
+                    // ---------------------------------------------------------
+                    ST_HDR_WRITE: begin
+                        out_wr_en   <= 1'b1;
+                        out_wr_addr <= out_pos;
+                        out_pos     <= out_pos + 15'd1;
+
+                        case (hdr_step)
+                            4'd0: begin out_wr_data <= 8'h28; hdr_step <= 4'd1; end
+                            4'd1: begin out_wr_data <= 8'hB5; hdr_step <= 4'd2; end
+                            4'd2: begin out_wr_data <= 8'h2F; hdr_step <= 4'd3; end
+                            4'd3: begin out_wr_data <= 8'hFD; hdr_step <= 4'd4; end
+                            4'd4: begin
+                                // FHD: Single_Segment=1, FCS=00 (1B if <256) or 01 (2B if >=256)
+                                out_wr_data <= (len_reg < 15'd256) ? 8'h20 : 8'h60;
+                                hdr_step    <= 4'd5;
+                            end
+                            4'd5: begin
+                                if (len_reg < 15'd256) begin
+                                    out_wr_data <= len_reg[7:0];
+                                    blk_hdr_pos <= out_pos + 15'd1;
+                                    hdr_step    <= 4'd7; // skip 2nd FCS byte
+                                end else begin
+                                    out_wr_data <= fcs16_val[7:0];
+                                    hdr_step    <= 4'd6;
+                                end
+                            end
+                            4'd6: begin
+                                out_wr_data <= fcs16_val[15:8];
+                                blk_hdr_pos <= out_pos + 15'd1;
+                                hdr_step    <= 4'd7;
+                            end
+                            4'd7: begin
+                                // Block Header Byte 0: {blk_size[4:0], blk_type[1:0], last=1}
+                                if (use_rle_block) begin
+                                    out_wr_data <= {len_reg[4:0], 2'b01, 1'b1};
+                                end else if (nb_seq == 12'd0) begin
+                                    out_wr_data <= {len_reg[4:0], 2'b00, 1'b1};
+                                end else begin
+                                    out_wr_data <= 8'h00; // placeholder; backpatched in ST_BLK_FINISH
+                                end
+                                hdr_step <= 4'd8;
+                            end
+                            4'd8: begin
+                                out_wr_data <= (use_rle_block || nb_seq == 12'd0) ? len_reg[12:5] : 8'h00;
+                                hdr_step    <= 4'd9;
+                            end
+                            default: begin // 4'd9: Block Header Byte 2
+                                out_wr_data    <= (use_rle_block || nb_seq == 12'd0) ? {6'd0, len_reg[14:13]} : 8'h00;
+                                blk_body_start <= out_pos + 15'd1;
+                                hdr_step       <= 4'd0;
+                                cpy_idx        <= 15'd0;
+                                if (use_rle_block) begin
+                                    state <= ST_RLE_BLK_BODY;
+                                end else if (nb_seq == 12'd0) begin
+                                    state <= (len_reg == 15'd0) ? ST_DONE : ST_RAW_CPY_RD;
+                                end else begin
+                                    state <= ST_LIT_HDR;
+                                end
+                            end
+                        endcase
+                    end
+
+                    // ---------------------------------------------------------
+                    // RLE Block: emit 1 single repeated byte and finish!
+                    // ---------------------------------------------------------
+                    ST_RLE_BLK_BODY: begin
+                        out_wr_en   <= 1'b1;
+                        out_wr_addr <= out_pos;
+                        out_wr_data <= in_first_byte;
+                        out_pos     <= out_pos + 15'd1;
+                        state       <= ST_DONE;
+                    end
+
+                    // ---------------------------------------------------------
+                    // Compressed Block: Literals Section Header (Raw or RLE)
+                    // ---------------------------------------------------------
+                    ST_LIT_HDR: begin
+                        out_wr_en   <= 1'b1;
+                        out_wr_addr <= out_pos;
+                        out_pos     <= out_pos + 15'd1;
+
+                        if (total_lits < 15'd32) begin
+                            // 1-byte header: {Regenerated_Size[4:0], Size_Format=0, ltype[1:0]}
+                            out_wr_data <= {total_lits[4:0], 1'b0, lit_blk_type};
+                            cpy_idx     <= 15'd0;
+                            hdr_step    <= 4'd0;
+                            if (total_lits == 15'd0) begin
+                                state <= ST_SEQ_HDR;
+                            end else if (lit_blk_type == 2'b01) begin
+                                state <= ST_LIT_CPY; // emit single RLE literal byte
+                            end else begin
+                                state <= ST_LIT_CPY_RD;
+                            end
+                        end else if (total_lits < 15'd4096) begin
+                            // 2-byte header: Size_Format=01, 12-bit Regenerated_Size
+                            if (hdr_step == 4'd0) begin
+                                out_wr_data <= {total_lits[3:0], 2'b01, lit_blk_type};
+                                hdr_step    <= 4'd1;
+                            end else begin
+                                out_wr_data <= total_lits[11:4];
+                                hdr_step    <= 4'd0;
+                                cpy_idx     <= 15'd0;
+                                state       <= (lit_blk_type == 2'b01) ? ST_LIT_CPY : ST_LIT_CPY_RD;
+                            end
+                        end else begin
+                            // 3-byte header: Size_Format=11, 20-bit Regenerated_Size
+                            if (hdr_step == 4'd0) begin
+                                out_wr_data <= {total_lits[3:0], 2'b11, lit_blk_type};
+                                hdr_step    <= 4'd1;
+                            end else if (hdr_step == 4'd1) begin
+                                out_wr_data <= total_lits[11:4];
+                                hdr_step    <= 4'd2;
+                            end else begin
+                                out_wr_data <= {5'd0, total_lits[14:12]};
+                                hdr_step    <= 4'd0;
+                                cpy_idx     <= 15'd0;
+                                state       <= (lit_blk_type == 2'b01) ? ST_LIT_CPY : ST_LIT_CPY_RD;
+                            end
+                        end
+                    end
+
+                    ST_LIT_CPY_RD: begin
+                        state <= ST_LIT_CPY;
+                    end
+
+                    ST_LIT_CPY: begin
+                        if (lit_blk_type == 2'b01) begin
+                            // RLE literals: 1 byte payload
+                            out_wr_en   <= 1'b1;
+                            out_wr_addr <= out_pos;
+                            out_wr_data <= lit_first_byte;
+                            out_pos     <= out_pos + 15'd1;
+                            hdr_step    <= 4'd0;
+                            state       <= ST_SEQ_HDR;
+                        end else if (comp_overflow) begin
+                            hdr_step <= 4'd0;
+                            state    <= ST_RAW_HDR;
+                        end else begin
+                            out_wr_en   <= 1'b1;
+                            out_wr_addr <= out_pos;
+                            out_wr_data <= lit_rd_q;
+                            out_pos     <= out_pos + 15'd1;
+                            cpy_idx     <= cpy_idx + 15'd1;
+                            if (cpy_idx + 15'd1 >= total_lits) begin
+                                hdr_step <= 4'd0;
+                                state    <= ST_SEQ_HDR;
+                            end
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // Compressed Block: Sequences Count + Modes Byte (0x00)
+                    // ---------------------------------------------------------
+                    ST_SEQ_HDR: begin
+                        if (comp_overflow) begin
+                            hdr_step <= 4'd0;
+                            state    <= ST_RAW_HDR;
+                        end else begin
+                            out_wr_en   <= 1'b1;
+                            out_wr_addr <= out_pos;
+                            out_pos     <= out_pos + 15'd1;
+
+                            if (nb_seq < 12'd128) begin
+                                if (hdr_step == 4'd0) begin
+                                    out_wr_data <= {1'b0, nb_seq[6:0]};
+                                    hdr_step    <= 4'd1;
+                                end else begin
+                                    out_wr_data  <= 8'h00; // Predefined LL, OF, ML
+                                    hdr_step     <= 4'd0;
+                                    fse_seq_idx  <= nb_seq - 12'd1;
+                                    fse_is_first <= 1'b1;
+                                    bit_acc      <= 32'd0;
+                                    bit_cnt      <= 6'd0;
+                                    state        <= ST_FSE_RD;
+                                end
+                            end else begin
+                                // 2-byte count: byte0 = (nb_seq >> 8) + 128, byte1 = nb_seq[7:0]
+                                if (hdr_step == 4'd0) begin
+                                    out_wr_data <= {4'd0, nb_seq[11:8]} + 8'd128;
+                                    hdr_step    <= 4'd1;
+                                end else if (hdr_step == 4'd1) begin
+                                    out_wr_data <= nb_seq[7:0];
+                                    hdr_step    <= 4'd2;
+                                end else begin
+                                    out_wr_data  <= 8'h00; // Predefined LL, OF, ML
+                                    hdr_step     <= 4'd0;
+                                    fse_seq_idx  <= nb_seq - 12'd1;
+                                    fse_is_first <= 1'b1;
+                                    bit_acc      <= 32'd0;
+                                    bit_cnt      <= 6'd0;
+                                    state        <= ST_FSE_RD;
+                                end
+                            end
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // Reverse FSE Sequence Bitstream (exact ZSTD_encodeSequences_body)
+                    // ---------------------------------------------------------
+                    ST_FSE_RD: begin
+                        // seq_rd_addr == fse_seq_idx; BRAM output ready next cycle
+                        state <= ST_FSE_LATCH;
+                    end
+
+                    ST_FSE_LATCH: begin
+                        fse_ll      <= seq_rd_q[45:31];
+                        fse_mlb     <= seq_rd_q[30:16];
+                        fse_offb    <= seq_rd_q[15:0];
+                        fse_ll_code <= latched_ll_map[5:0];
+                        fse_ll_bits <= latched_ll_map[10:6];
+                        fse_ml_code <= latched_ml_map[5:0];
+                        fse_ml_bits <= latched_ml_map[10:6];
+                        fse_of_code <= latched_of_code;
+
+                        if (fse_is_first) begin
+                            // First encoded sequence (nbSeq-1): init FSE states, emit extra bits only
+                            st_ml        <= fse_ml_init_state(latched_ml_map[5:0]);
+                            st_of        <= fse_of_init_state(latched_of_code);
+                            st_ll        <= fse_ll_init_state(latched_ll_map[5:0]);
+                            fse_is_first <= 1'b0;
+                            state        <= ST_FSE_EX_LL;
+                        end else begin
+                            // Subsequent sequences (nbSeq-2 .. 0): FSE encode OF -> ML -> LL, then extras
+                            state <= ST_FSE_STEP_OF;
+                        end
+                    end
+
+                    ST_FSE_STEP_OF: begin
+                        bit_acc <= bit_acc | ({16'd0, mask_low16({10'd0, st_of}, {2'd0, step_of_res[8:6]})} << bit_cnt);
+                        bit_cnt <= bit_cnt + {3'd0, step_of_res[8:6]};
+                        st_of   <= step_of_res[5:0];
+                        if ((bit_cnt + {3'd0, step_of_res[8:6]}) >= 6'd8) begin
+                            draining        <= 1'b1;
+                            drain_ret_state <= ST_FSE_STEP_ML;
+                        end else begin
+                            state <= ST_FSE_STEP_ML;
+                        end
+                    end
+
+                    ST_FSE_STEP_ML: begin
+                        bit_acc <= bit_acc | ({16'd0, mask_low16({9'd0, st_ml}, {2'd0, step_ml_res[9:7]})} << bit_cnt);
+                        bit_cnt <= bit_cnt + {3'd0, step_ml_res[9:7]};
+                        st_ml   <= step_ml_res[6:0];
+                        if ((bit_cnt + {3'd0, step_ml_res[9:7]}) >= 6'd8) begin
+                            draining        <= 1'b1;
+                            drain_ret_state <= ST_FSE_STEP_LL;
+                        end else begin
+                            state <= ST_FSE_STEP_LL;
+                        end
+                    end
+
+                    ST_FSE_STEP_LL: begin
+                        bit_acc <= bit_acc | ({16'd0, mask_low16({9'd0, st_ll}, {2'd0, step_ll_res[9:7]})} << bit_cnt);
+                        bit_cnt <= bit_cnt + {3'd0, step_ll_res[9:7]};
+                        st_ll   <= step_ll_res[6:0];
+                        if ((bit_cnt + {3'd0, step_ll_res[9:7]}) >= 6'd8) begin
+                            draining        <= 1'b1;
+                            drain_ret_state <= ST_FSE_EX_LL;
+                        end else begin
+                            state <= ST_FSE_EX_LL;
+                        end
+                    end
+
+                    ST_FSE_EX_LL: begin
+                        bit_acc <= bit_acc | ({16'd0, mask_low16({1'b0, fse_ll}, fse_ll_bits)} << bit_cnt);
+                        bit_cnt <= bit_cnt + {1'b0, fse_ll_bits};
+                        if ((bit_cnt + {1'b0, fse_ll_bits}) >= 6'd8) begin
+                            draining        <= 1'b1;
+                            drain_ret_state <= ST_FSE_EX_ML;
+                        end else begin
+                            state <= ST_FSE_EX_ML;
+                        end
+                    end
+
+                    ST_FSE_EX_ML: begin
+                        bit_acc <= bit_acc | ({16'd0, mask_low16({1'b0, fse_mlb}, fse_ml_bits)} << bit_cnt);
+                        bit_cnt <= bit_cnt + {1'b0, fse_ml_bits};
+                        if ((bit_cnt + {1'b0, fse_ml_bits}) >= 6'd8) begin
+                            draining        <= 1'b1;
+                            drain_ret_state <= ST_FSE_EX_OF;
+                        end else begin
+                            state <= ST_FSE_EX_OF;
+                        end
+                    end
+
+                    ST_FSE_EX_OF: begin
+                        bit_acc <= bit_acc | ({16'd0, mask_low16(fse_offb, fse_of_nb)} << bit_cnt);
+                        bit_cnt <= bit_cnt + {1'b0, fse_of_nb};
+                        if (fse_seq_idx != 12'd0) begin
+                            fse_seq_idx <= fse_seq_idx - 12'd1;
+                        end
+                        if ((bit_cnt + {1'b0, fse_of_nb}) >= 6'd8) begin
+                            draining        <= 1'b1;
+                            drain_ret_state <= next_after_of_st;
+                        end else begin
+                            state <= next_after_of_st;
+                        end
+                    end
+
+                    // Final FSE state flushes: ML (6b) -> OF (5b) -> LL (6b) -> sentinel 1 (1b)
+                    ST_FSE_FLUSH_ML: begin
+                        bit_acc <= bit_acc | ({26'd0, st_ml[5:0]} << bit_cnt);
+                        bit_cnt <= bit_cnt + 6'd6;
+                        if ((bit_cnt + 6'd6) >= 6'd8) begin
+                            draining        <= 1'b1;
+                            drain_ret_state <= ST_FSE_FLUSH_OF;
+                        end else begin
+                            state <= ST_FSE_FLUSH_OF;
+                        end
+                    end
+
+                    ST_FSE_FLUSH_OF: begin
+                        bit_acc <= bit_acc | ({27'd0, st_of[4:0]} << bit_cnt);
+                        bit_cnt <= bit_cnt + 6'd5;
+                        if ((bit_cnt + 6'd5) >= 6'd8) begin
+                            draining        <= 1'b1;
+                            drain_ret_state <= ST_FSE_FLUSH_LL;
+                        end else begin
+                            state <= ST_FSE_FLUSH_LL;
+                        end
+                    end
+
+                    ST_FSE_FLUSH_LL: begin
+                        bit_acc <= bit_acc | ({26'd0, st_ll[5:0]} << bit_cnt);
+                        bit_cnt <= bit_cnt + 6'd6;
+                        if ((bit_cnt + 6'd6) >= 6'd8) begin
+                            draining        <= 1'b1;
+                            drain_ret_state <= ST_FSE_SENTINEL;
+                        end else begin
+                            state <= ST_FSE_SENTINEL;
+                        end
+                    end
+
+                    ST_FSE_SENTINEL: begin
+                        // Append 1-bit endMark (BIT_closeCStream)
+                        bit_acc <= bit_acc | (32'd1 << bit_cnt);
+                        bit_cnt <= bit_cnt + 6'd1;
+                        if ((bit_cnt + 6'd1) >= 6'd8) begin
+                            draining        <= 1'b1;
+                            drain_ret_state <= ST_FSE_DRAIN_LAST;
+                        end else begin
+                            state <= ST_FSE_DRAIN_LAST;
+                        end
+                    end
+
+                    ST_FSE_DRAIN_LAST: begin
+                        if (bit_cnt > 6'd0) begin
+                            if (comp_overflow) begin
+                                hdr_step <= 4'd0;
+                                state    <= ST_RAW_HDR;
+                            end else begin
+                                out_wr_en   <= 1'b1;
+                                out_wr_addr <= out_pos;
+                                out_wr_data <= bit_acc[7:0];
+                                out_pos     <= out_pos + 15'd1;
+                                bit_cnt     <= 6'd0;
+                                hdr_step    <= 4'd0;
+                                state       <= ST_BLK_FINISH;
+                            end
+                        end else begin
+                            hdr_step <= 4'd0;
+                            state    <= ST_BLK_FINISH;
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // Backpatch 3-byte Compressed Block Header (or fallback to Raw)
+                    // ---------------------------------------------------------
+                    ST_BLK_FINISH: begin
+                        if (comp_overflow) begin
+                            hdr_step <= 4'd0;
+                            state    <= ST_RAW_HDR;
+                        end else begin
+                            out_wr_en   <= 1'b1;
+                            out_wr_addr <= blk_hdr_pos + {11'd0, hdr_step};
+                            case (hdr_step)
+                                4'd0: begin
+                                    out_wr_data <= {cur_blk_bytes[4:0], 2'b10, 1'b1};
+                                    hdr_step    <= 4'd1;
+                                end
+                                4'd1: begin
+                                    out_wr_data <= cur_blk_bytes[12:5];
+                                    hdr_step    <= 4'd2;
+                                end
+                                default: begin
+                                    out_wr_data <= {5'd0, cur_blk_bytes[15:13]};
+                                    state       <= ST_DONE;
+                                end
+                            endcase
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // Raw Block Fallback (rewrite 3-byte header + copy in_mem)
+                    // ---------------------------------------------------------
+                    ST_RAW_HDR: begin
+                        out_wr_en   <= 1'b1;
+                        out_wr_addr <= blk_hdr_pos + {11'd0, hdr_step};
+                        case (hdr_step)
+                            4'd0: begin
+                                out_wr_data <= {len_reg[4:0], 2'b00, 1'b1};
+                                hdr_step    <= 4'd1;
+                            end
+                            4'd1: begin
+                                out_wr_data <= len_reg[12:5];
+                                hdr_step    <= 4'd2;
+                            end
+                            default: begin
+                                out_wr_data <= {6'd0, len_reg[14:13]};
+                                out_pos     <= blk_body_start;
+                                cpy_idx     <= 15'd0;
+                                state       <= (len_reg == 15'd0) ? ST_DONE : ST_RAW_CPY_RD;
+                            end
+                        endcase
+                    end
+
+                    ST_RAW_CPY_RD: begin
+                        state <= ST_RAW_CPY;
+                    end
+
+                    ST_RAW_CPY: begin
+                        out_wr_en   <= 1'b1;
+                        out_wr_addr <= out_pos;
+                        out_wr_data <= in_a_q;
+                        out_pos     <= out_pos + 15'd1;
+                        cpy_idx     <= cpy_idx + 15'd1;
+                        if (cpy_idx + 15'd1 >= len_reg) begin
+                            state <= ST_DONE;
+                        end
+                    end
+
+                    // ---------------------------------------------------------
+                    // DONE: latch out_len, assert done, return to IDLE
+                    // ---------------------------------------------------------
+                    ST_DONE: begin
+                        out_len <= {1'b0, out_pos};
+                        done    <= 1'b1;
+                        state   <= ST_IDLE;
+                    end
+
+                    default: state <= ST_IDLE;
+                endcase
+            end
+        end
+    end
+
+endmodule

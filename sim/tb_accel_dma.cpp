@@ -1,0 +1,370 @@
+// =============================================================================
+// tb_accel_dma.cpp — Verilator System Testbench for 4-Lane chd_accel_dma.sv
+// Simulates MiSTer's 64-bit Avalon-MM DDR3 (with burst reads/writes, latency,
+// and random waitrequest stalls) and verifies ZSTD_BATCH + SHA1 + CRC16
+// bit-exact against libzstd 1.5.7 and software SHA-1/CRC-16.
+// =============================================================================
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <vector>
+
+#include "Vchd_accel_dma.h"
+#include "verilated.h"
+#include "zstd.h"
+#include "../sw/src/sha1.h"
+
+static constexpr uint32_t MAILBOX_WORD_BASE = 0x06000000U;
+static constexpr uint32_t DDR_WIN_WORDS     = 40960U; // 320 KiB window
+
+static constexpr uint32_t WORD_IN_BASE      = 512U;
+static constexpr uint32_t WORD_OUT_BASE     = 12800U;
+static constexpr uint32_t WORD_SLOT_STEP    = 3072U;
+static constexpr uint32_t WORD_SHA_BASE     = 25088U;
+
+static constexpr uint32_t CMD_PING_XOR      = 0x00000001U;
+static constexpr uint32_t CMD_ADD_ONE       = 0x00000002U;
+static constexpr uint32_t CMD_ZSTD_BATCH    = 0x00000010U;
+static constexpr uint32_t CMD_SHA1_INIT     = 0x00000020U;
+static constexpr uint32_t CMD_SHA1_UPDATE   = 0x00000021U;
+static constexpr uint32_t CMD_SHA1_FINAL    = 0x00000022U;
+
+struct PendingRead {
+    uint64_t ready_cycle;
+    uint64_t data;
+};
+
+struct DdrSim {
+    std::vector<uint64_t> mem;
+    std::deque<PendingRead> rd_q;
+    uint64_t cyc = 0;
+
+    // Active Avalon-MM write burst state
+    bool     wr_active = false;
+    uint32_t wr_addr   = 0;
+    uint32_t wr_rem    = 0;
+
+    DdrSim() : mem(DDR_WIN_WORDS, 0) {}
+
+    void write_bytes(uint32_t word_off, const uint8_t *src, size_t len) {
+        size_t nwords = (len + 7) / 8;
+        for (size_t w = 0; w < nwords; w++) {
+            uint64_t v = 0;
+            for (size_t b = 0; b < 8 && (w * 8 + b) < len; b++) {
+                v |= ((uint64_t)src[w * 8 + b]) << (b * 8);
+            }
+            mem[word_off + w] = v;
+        }
+    }
+
+    void read_bytes(uint32_t word_off, uint8_t *dst, size_t len) const {
+        for (size_t i = 0; i < len; i++) {
+            uint64_t v = mem[word_off + (i >> 3)];
+            dst[i] = (uint8_t)((v >> ((i & 7) * 8)) & 0xFFU);
+        }
+    }
+
+    void step(Vchd_accel_dma *dut) {
+        // Periodic realistic waitrequest stall (~1 in 7 cycles)
+        bool busy = ((cyc % 7) == 3);
+        dut->ddram_busy = busy ? 1 : 0;
+
+        // Drive read return if ready
+        if (!rd_q.empty() && rd_q.front().ready_cycle <= cyc) {
+            dut->ddram_dout       = rd_q.front().data;
+            dut->ddram_dout_ready = 1;
+            rd_q.pop_front();
+        } else {
+            dut->ddram_dout       = 0;
+            dut->ddram_dout_ready = 0;
+        }
+
+        // Evaluate combinational before clock edge
+        dut->clk = 0;
+        dut->eval();
+
+        // Sample Avalon-MM master commands accepted on this posedge
+        if (!busy) {
+            if (dut->ddram_we) {
+                uint32_t waddr;
+                if (!wr_active) {
+                    waddr = dut->ddram_addr - MAILBOX_WORD_BASE;
+                    uint32_t bcnt = dut->ddram_burstcnt;
+                    if (bcnt > 1) {
+                        wr_active = true;
+                        wr_addr   = waddr + 1;
+                        wr_rem    = bcnt - 1;
+                    }
+                } else {
+                    waddr = wr_addr++;
+                    if (--wr_rem == 0) wr_active = false;
+                }
+                if (waddr < DDR_WIN_WORDS) {
+                    mem[waddr] = dut->ddram_din;
+                } else {
+                    std::fprintf(stderr, "[DDR SIM ERR] Write out of bounds: 0x%08X\n", dut->ddram_addr);
+                    std::exit(1);
+                }
+            } else if (dut->ddram_rd) {
+                uint32_t base = dut->ddram_addr - MAILBOX_WORD_BASE;
+                uint32_t bcnt = dut->ddram_burstcnt;
+                uint64_t lat  = 16; // Realistic 16-cycle (160 ns) DDR3 read latency
+                uint64_t start_c = cyc + lat;
+                if (!rd_q.empty() && rd_q.back().ready_cycle >= start_c) {
+                    start_c = rd_q.back().ready_cycle + 1;
+                }
+                for (uint32_t i = 0; i < bcnt; i++) {
+                    uint64_t d = (base + i < DDR_WIN_WORDS) ? mem[base + i] : 0ULL;
+                    rd_q.push_back({start_c + i, d});
+                }
+            }
+        }
+
+        dut->clk = 1;
+        dut->eval();
+        cyc++;
+    }
+};
+
+static uint16_t ref_crc16(const uint8_t *data, size_t len) {
+    uint16_t crc = 0xFFFFU;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint16_t)data[i] << 8;
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 0x8000U) ? (uint16_t)((crc << 1) ^ 0x1021U) : (uint16_t)(crc << 1);
+        }
+    }
+    return crc;
+}
+
+static bool send_cmd(Vchd_accel_dma *dut, DdrSim &ddr,
+                     uint32_t &seq, uint32_t opcode,
+                     uint64_t arg0, uint64_t arg1,
+                     uint32_t &status_out, uint64_t &resp_out,
+                     uint64_t *cycles_out = nullptr) {
+    uint64_t c0 = ddr.cyc;
+    seq++;
+    ddr.mem[3] = arg0;
+    ddr.mem[9] = arg1;
+    ddr.mem[2] = (((uint64_t)seq) << 32) | opcode;
+
+    uint64_t timeout = 2000000ULL;
+    while (timeout-- > 0) {
+        ddr.step(dut);
+        uint32_t ack = (uint32_t)(ddr.mem[4] >> 32);
+        if (ack == seq) {
+            status_out = (uint32_t)(ddr.mem[4] & 0xFFFFFFFFU);
+            resp_out   = ddr.mem[5];
+            if (cycles_out) *cycles_out = ddr.cyc - c0;
+            return true;
+        }
+    }
+    std::fprintf(stderr, "[FAIL] Command 0x%X seq=%u timed out!\n", opcode, seq);
+    return false;
+}
+
+int main(int argc, char **argv) {
+    Verilated::commandArgs(argc, argv);
+
+    Vchd_accel_dma *dut = new Vchd_accel_dma;
+    DdrSim ddr;
+
+    // Reset
+    dut->reset = 1;
+    dut->ddram_busy = 0;
+    dut->ddram_dout = 0;
+    dut->ddram_dout_ready = 0;
+    for (int i = 0; i < 8; i++) ddr.step(dut);
+    dut->reset = 0;
+
+    // 1. Wait for startup MAGIC & verify ident word
+    for (int i = 0; i < 1000; i++) {
+        ddr.step(dut);
+        if ((uint32_t)(ddr.mem[0] & 0xFFFFFFFFU) == 0x4348445AU && ddr.mem[1] > 0) break;
+    }
+    uint64_t ident = ddr.mem[0];
+    uint32_t magic = (uint32_t)(ident & 0xFFFFFFFFU);
+    uint8_t  caps  = (uint8_t)((ident >> 32) & 0xFF);
+    uint8_t  lanes = (uint8_t)((ident >> 40) & 0xFF);
+    uint8_t  vmin  = (uint8_t)((ident >> 48) & 0xFF);
+    uint8_t  vmaj  = (uint8_t)((ident >> 56) & 0xFF);
+    if (magic != 0x4348445AU || vmaj != 1 || vmin != 0 || lanes != 4 || caps != 0x07) {
+        std::fprintf(stderr, "[FAIL] Bad ident: 0x%016llX\n", (unsigned long long)ident);
+        return 1;
+    }
+    std::printf("[PASS] Ident: MAGIC=0x%08X v%u.%u lanes=%u caps=0x%02X heartbeat=%llu\n",
+                magic, vmaj, vmin, lanes, caps, (unsigned long long)ddr.mem[1]);
+
+    // 2. Phase 0 backward-compat commands
+    uint32_t seq = 0, st = 0;
+    uint64_t resp = 0, cyc = 0;
+    if (!send_cmd(dut, ddr, seq, CMD_PING_XOR, 0x123456789ABCDEF0ULL, 0, st, resp) ||
+        st != 0 || resp != (0x123456789ABCDEF0ULL ^ 0xCAFEBABE4348445AULL)) {
+        std::fprintf(stderr, "[FAIL] CMD_PING_XOR failed (st=%u resp=0x%llX)\n", st, (unsigned long long)resp);
+        return 1;
+    }
+    if (!send_cmd(dut, ddr, seq, CMD_ADD_ONE, 0x00000000FFFFFFFFULL, 0, st, resp) ||
+        st != 0 || resp != 0x0000000100000000ULL) {
+        std::fprintf(stderr, "[FAIL] CMD_ADD_ONE failed\n");
+        return 1;
+    }
+    std::printf("[PASS] Phase 0 backward-compatible PING_XOR & ADD_ONE\n");
+
+    // 3. Hardware Streaming SHA-1 + 4-hunk simultaneous CCITT CRC-16 (78,336 + 1,000 bytes)
+    {
+        const size_t HUNKBYTES = 19584;
+        std::vector<uint8_t> chunk1(4 * HUNKBYTES);
+        std::vector<uint8_t> chunk2(1000);
+        uint32_t rng = 0x11223344U;
+        for (auto &b : chunk1) { rng = rng * 1664525U + 1013904223U; b = (uint8_t)(rng >> 24); }
+        for (auto &b : chunk2) { rng = rng * 1664525U + 1013904223U; b = (uint8_t)(rng >> 24); }
+
+        // Reference SHA-1 and 4x CRC-16
+        sha1_ctx_t sctx;
+        sha1_init(&sctx);
+        sha1_update(&sctx, chunk1.data(), chunk1.size());
+        sha1_update(&sctx, chunk2.data(), chunk2.size());
+        uint8_t exp_sha[20];
+        sha1_final(&sctx, exp_sha);
+
+        uint16_t exp_crc[4];
+        for (int h = 0; h < 4; h++) {
+            exp_crc[h] = ref_crc16(chunk1.data() + h * HUNKBYTES, HUNKBYTES);
+        }
+
+        // Run on FPGA DMA
+        if (!send_cmd(dut, ddr, seq, CMD_SHA1_INIT, 0, 0, st, resp) || st != 0) return 1;
+
+        ddr.write_bytes(WORD_SHA_BASE, chunk1.data(), chunk1.size());
+        uint64_t arg0_c1 = (uint64_t)chunk1.size() | (1ULL << 33); // do_crc16=1, do_finish=0
+        if (!send_cmd(dut, ddr, seq, CMD_SHA1_UPDATE, arg0_c1, HUNKBYTES, st, resp, &cyc) || st != 0) return 1;
+
+        for (int h = 0; h < 4; h++) {
+            uint16_t got_c = (uint16_t)((resp >> (h * 16)) & 0xFFFFU);
+            if (got_c != exp_crc[h]) {
+                std::fprintf(stderr, "[FAIL] HW CRC16 hunk %d mismatch: got 0x%04X exp 0x%04X\n", h, got_c, exp_crc[h]);
+                return 1;
+            }
+        }
+        double sha_mbps = ((double)chunk1.size() / (double)cyc) * 100.0;
+
+        ddr.write_bytes(WORD_SHA_BASE, chunk2.data(), chunk2.size());
+        uint64_t arg0_c2 = (uint64_t)chunk2.size() | (1ULL << 32); // do_finish=1
+        if (!send_cmd(dut, ddr, seq, CMD_SHA1_UPDATE, arg0_c2, 0, st, resp) || st != 0) return 1;
+
+        // Read 160-bit digest from Words 6, 7, 8
+        uint32_t hw_h[5] = {
+            (uint32_t)(ddr.mem[6] >> 32), (uint32_t)(ddr.mem[6] & 0xFFFFFFFFU),
+            (uint32_t)(ddr.mem[7] >> 32), (uint32_t)(ddr.mem[7] & 0xFFFFFFFFU),
+            (uint32_t)(ddr.mem[8] >> 32)
+        };
+        uint8_t got_sha[20];
+        for (int i = 0; i < 5; i++) {
+            got_sha[i * 4 + 0] = (uint8_t)(hw_h[i] >> 24);
+            got_sha[i * 4 + 1] = (uint8_t)(hw_h[i] >> 16);
+            got_sha[i * 4 + 2] = (uint8_t)(hw_h[i] >> 8);
+            got_sha[i * 4 + 3] = (uint8_t)(hw_h[i]);
+        }
+        if (std::memcmp(got_sha, exp_sha, 20) != 0) {
+            std::fprintf(stderr, "[FAIL] HW SHA-1 digest mismatch!\n");
+            return 1;
+        }
+        std::printf("[PASS] HW SHA-1 + 4x CRC-16 DMA (79,336 B across 2 updates): 4-hunk batch in %llu cyc (%.1f MB/s @ 100 MHz)\n",
+                    (unsigned long long)cyc, sha_mbps);
+    }
+
+    // 4. 4-Lane Parallel ZSTD_BATCH (all 4 lanes active simultaneously!)
+    {
+        std::vector<uint8_t> in_bufs[4];
+        // Lane 0: 18,816 B structured PSX-like data
+        in_bufs[0].resize(18816);
+        const char *p = "SUPERSTATION_ONE_MISTER_FPGA_CHD_ZSTD_HARDWARE_ACCELERATOR_PHASE3_";
+        size_t pl = std::strlen(p);
+        for (size_t i = 0; i < 18816; i++) in_bufs[0][i] = (uint8_t)p[(i + (i / 256) * 5) % pl];
+
+        // Lane 1: 18,816 B mixed compressible + random assets
+        in_bufs[1].resize(18816);
+        uint32_t rng = 0xDEADBEEFU;
+        std::vector<uint8_t> dict(512);
+        for (auto &b : dict) { rng = rng * 1664525U + 1013904223U; b = (uint8_t)(rng >> 24); }
+        for (size_t pos = 0; pos < 18816; ) {
+            rng = rng * 1664525U + 1013904223U;
+            if ((rng >> 24) < 120) {
+                size_t off = (rng >> 8) & 255, n = 10 + ((rng >> 16) & 31);
+                for (size_t k = 0; k < n && pos < 18816; k++) in_bufs[1][pos++] = dict[(off + k) & 511];
+            } else {
+                size_t n = 4 + ((rng >> 16) & 15);
+                for (size_t k = 0; k < n && pos < 18816; k++) {
+                    rng = rng * 1664525U + 1013904223U;
+                    in_bufs[1][pos++] = (uint8_t)(rng >> 24);
+                }
+            }
+        }
+
+        // Lane 2: 18,816 B all-zero RLE fast-path
+        in_bufs[2].assign(18816, 0x00);
+
+        // Lane 3: 9,408 B pure incompressible random (Raw block fallback)
+        in_bufs[3].resize(9408);
+        for (auto &b : in_bufs[3]) { rng = rng * 1664525U + 1013904223U; b = (uint8_t)(rng >> 24); }
+
+        for (int k = 0; k < 4; k++) {
+            ddr.write_bytes(WORD_IN_BASE + k * WORD_SLOT_STEP, in_bufs[k].data(), in_bufs[k].size());
+        }
+
+        uint64_t arg0 = ((uint64_t)in_bufs[0].size() << 0)  |
+                        ((uint64_t)in_bufs[1].size() << 16) |
+                        ((uint64_t)in_bufs[2].size() << 32) |
+                        ((uint64_t)in_bufs[3].size() << 48);
+        if (!send_cmd(dut, ddr, seq, CMD_ZSTD_BATCH, arg0, 0x0F, st, resp, &cyc) || st != 0) {
+            std::fprintf(stderr, "[FAIL] CMD_ZSTD_BATCH returned status=0x%X\n", st);
+            return 1;
+        }
+
+        size_t total_in = 0, total_out = 0;
+        for (int k = 0; k < 4; k++) {
+            uint16_t olen = (uint16_t)((resp >> (k * 16)) & 0xFFFFU);
+            total_in  += in_bufs[k].size();
+            total_out += olen;
+            std::vector<uint8_t> zframe(olen);
+            ddr.read_bytes(WORD_OUT_BASE + k * WORD_SLOT_STEP, zframe.data(), olen);
+
+            std::vector<uint8_t> dec(in_bufs[k].size() + 16);
+            size_t dr = ZSTD_decompress(dec.data(), in_bufs[k].size(), zframe.data(), zframe.size());
+            if (ZSTD_isError(dr) || dr != in_bufs[k].size() ||
+                std::memcmp(dec.data(), in_bufs[k].data(), in_bufs[k].size()) != 0) {
+                std::fprintf(stderr, "[FAIL] Lane %d libzstd decode error: %s (in=%zu out=%u)\n",
+                             k, ZSTD_isError(dr) ? ZSTD_getErrorName(dr) : "content mismatch",
+                             in_bufs[k].size(), olen);
+                return 1;
+            }
+            std::printf("  Lane %d: %5zu B -> %5u B (%5.1f%%) [libzstd VERIFIED]\n",
+                        k, in_bufs[k].size(), olen, 100.0 * olen / (double)in_bufs[k].size());
+        }
+        double mbps = ((double)total_in / (double)cyc) * 100.0;
+        std::printf("[PASS] 4-Lane ZSTD_BATCH end-to-end DMA: %zu B -> %zu B in %llu cyc (%.1f MB/s @ 100 MHz!)\n",
+                    total_in, total_out, (unsigned long long)cyc, mbps);
+    }
+
+    // 5. Partial lane mask test (only Lanes 0 & 2 active, with Lane 0 = 0 bytes)
+    {
+        std::vector<uint8_t> l2(500, 0x5A);
+        ddr.write_bytes(WORD_IN_BASE + 2 * WORD_SLOT_STEP, l2.data(), l2.size());
+        uint64_t arg0 = ((uint64_t)l2.size() << 32);
+        if (!send_cmd(dut, ddr, seq, CMD_ZSTD_BATCH, arg0, 0x05, st, resp) || st != 0) return 1;
+        uint16_t o0 = (uint16_t)(resp & 0xFFFFU);
+        uint16_t o2 = (uint16_t)((resp >> 32) & 0xFFFFU);
+        std::vector<uint8_t> z0(o0), z2(o2), d2(500);
+        ddr.read_bytes(WORD_OUT_BASE + 0 * WORD_SLOT_STEP, z0.data(), o0);
+        ddr.read_bytes(WORD_OUT_BASE + 2 * WORD_SLOT_STEP, z2.data(), o2);
+        if (ZSTD_decompress(d2.data(), 0, z0.data(), z0.size()) != 0) return 1;
+        if (ZSTD_decompress(d2.data(), 500, z2.data(), z2.size()) != 500 || d2 != l2) return 1;
+        std::printf("[PASS] Partial lane_mask=0x05 (0B lane0=%uB, 500B RLE lane2=%uB)\n", o0, o2);
+    }
+
+    delete dut;
+    std::printf("ALL PHASE 3 4-LANE DDR3 DMA VERILATOR TESTS PASSED!\n");
+    return 0;
+}

@@ -62,7 +62,7 @@ Each CD-ROM frame (sector) in CHD is **2,448 bytes**:
 
 ## 3. Exact `cdzs` Codec Hunk Binary Format
 
-Per MAME's `chd_cd_compressor<chd_zstd_compressor, chd_zlib_compressor>` (`src/lib/util/chdcodec.cpp`) and `libchdr`:
+Per MAME's `chd_cd_compressor<chd_zstd_compressor, chd_zstd_compressor>` (`src/lib/util/chdcodec.cpp`) and `libchdr` (`src/libchdr_codec_cdzs.c`):
 
 When compressing a CD hunk of $F$ frames ($F = 4$ or $8$, total $F \times 2448$ bytes):
 
@@ -72,17 +72,18 @@ When compressing a CD hunk of $F$ frames ($F = 4$ or $8$, total $F \times 2448$ 
      - `subcode_buf` ($F \times 96$ bytes): Subchannel data.
    - **ECC/Sync Scrubbing (`ecc_verify`):** For each 2352-byte data frame, check if the 12-byte CD sync header (`00 FF FF FF FF FF FF FF FF FF FF 00`) and Mode 1 / Mode 2 Form 1 ECC P/Q parity bytes are valid.
      - If valid, set bit $i$ in the `ecc_bitmap` byte array ($\lceil F/8 \rceil$ bytes = 1 byte for $F \le 8$) and **zero out** the 12-byte sync header + 276-byte ECC parity bytes in `base_buf`! (The decompressor deterministically regenerates them, dramatically improving compression!)
-2. **Compress `base_buf` with Zstandard (FPGA Hardware Engine):**
+2. **Compress `base_buf` with Zstandard (FPGA Hardware Engine / ARM Zstd):**
    - Produces a valid RFC 8878 Zstd frame of length `complen_base` bytes.
-3. **Compress `subcode_buf` with raw Deflate / Zlib (ARM CPU):**
-   - Produces a raw zlib/deflate stream of length `complen_sub` bytes. (When all 96-byte subcodes are zeros—true for 99.9% of `.bin`/`.cue` dumps—this compresses to a fixed ~10-byte constant blob that can even be cached!)
+3. **Compress `subcode_buf` with Zstandard (`cdzs`) — vs. raw Deflate (`cdfl`):**
+   - For `cdzs`, `subcode_buf` is compressed with **Zstandard** into a Zstd frame of length `complen_sub` bytes. (When all 96-byte subcodes are zeros—true for 99.9% of `.bin`/`.cue` dumps—this compresses to a small constant RLE Zstd frame that is cached!)
+   - For `cdfl`, `subcode_buf` is compressed with **raw Deflate** (no zlib header).
 4. **Assemble Final `cdzs` Hunk Output:**
    ```text
    +----------------------------------------------------+
    | ecc_bitmap         : (F + 7) / 8 bytes (1 byte)    |
    | complen_base       : 2 bytes BE (if hunk < 64 KB)  |  (3 bytes BE if hunk >= 64 KB)
    | base_zstd_payload  : complen_base bytes            |
-   | subcode_zlib_data  : complen_sub bytes             |
+   | subcode_zstd_data  : complen_sub bytes             |
    +----------------------------------------------------+
    ```
 5. **Incompressible Fallback:** If `total_cdzs_len >= hunkbytes`, discard the compressed output and store the raw hunk with `COMPRESSION_NONE`.
@@ -110,7 +111,7 @@ TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:123456 PAD:0 PREGAP:0 PGTYPE:MODE1 PG
 
 ### Dual SHA-1 Computation
 1. **`rawsha1` (Hardware FPGA SHA-1):** Computed over the **exact logical uncompressed bytes** of the entire disc (`logicalbytes` = total frames × 2448, excluding trailing partial-hunk zero padding beyond `logicalbytes`).
-2. **`sha1` (ARM Finalization):** Computed by feeding `rawsha1` (20 bytes) followed by all CHD metadata entries sorted by `(tag, index)` (each prefixed by its 4-byte tag + 4-byte big-endian length + payload) into SHA-1, matching MAME `chd_file::compute_overall_sha1()`.
+2. **`sha1` (ARM Finalization):** Computed by feeding `rawsha1` (20 bytes) followed by all checksummed CHD metadata entries sorted by `(tag_be[4], SHA1(payload))` — hashing each entry's 4-byte big-endian tag + 20-byte payload SHA-1 — matching MAME `chd_file::compute_overall_sha1()` and `libchdr`.
 
 ---
 

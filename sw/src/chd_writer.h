@@ -1,0 +1,45 @@
+#ifndef CHD_ACCEL_WRITER_H
+#define CHD_ACCEL_WRITER_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "accel_backend.h"
+#include "cue_parser.h"
+#include "telemetry.h"
+
+typedef enum {
+	AUDIO_CODEC_FLAC = 0, // cdfl (ARM FLAC) for AUDIO tracks + cdzs (Zstd) for data tracks
+	AUDIO_CODEC_ZSTD = 1  // cdzs (Zstd) for all tracks
+} chd_audio_codec_t;
+
+typedef struct {
+	chd_audio_codec_t audio_codec;
+	uint32_t          frames_per_hunk; // 8 (standard 19584 B) or 4 (MiSTer fast-seek 9792 B)
+	int               zstd_level;      // 1..9 (default 3)
+	int               verify_after;    // 1 = full libchdr read-back + SHA-1 check (required for safe delete)
+	int               delete_originals;// 1 = delete .cue + exclusively-referenced .bin files on verified success
+	int               overwrite;       // 0 = skip if output .chd already exists
+} chd_convert_opts_t;
+
+typedef void (*chd_progress_cb)(const char *phase, uint32_t done_hunks, uint32_t total_hunks,
+                                const chd_telemetry_t *telem, void *userdata);
+
+typedef enum {
+	CONVERT_OK = 0,
+	CONVERT_SKIPPED_EXISTS = 1,
+	CONVERT_ERROR = -1
+} chd_convert_result_t;
+
+// Convert one parsed CUE disc into a CHD v5 file (atomic .chd.tmp -> verify -> rename -> optional delete).
+// `all_cues` is optional (used to ensure we never delete a .bin shared by another .cue in the same folder).
+chd_convert_result_t chd_convert_disc(const cue_disc_t *disc,
+                                      const chd_convert_opts_t *opts,
+                                      accel_backend_t *accel,
+                                      chd_telemetry_t *telem_out,
+                                      chd_progress_cb progress_cb,
+                                      void *progress_userdata,
+                                      char *out_chd_path, size_t out_chd_path_sz,
+                                      char *errbuf, size_t errlen);
+
+#endif

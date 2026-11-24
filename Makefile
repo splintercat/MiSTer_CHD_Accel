@@ -33,12 +33,15 @@ sim:
 # 2. ARM Linux Host Software (DE10-Nano Cortex-A9 HPS)
 # -----------------------------------------------------------------------------
 arm:
-	@echo ">>> [ARM] Cross-compiling host software with $(ARM_CXX)..."
+	@echo ">>> [ARM] Cross-compiling host software with $(ARM_CC)..."
 	@if [ -f "$(SW_DIR)/CMakeLists.txt" ]; then \
 		mkdir -p "$(SW_DIR)/build"; \
 		cd "$(SW_DIR)/build" && cmake -GNinja \
+			-DCMAKE_SYSTEM_NAME=Linux \
+			-DCMAKE_SYSTEM_PROCESSOR=arm \
 			-DCMAKE_C_COMPILER="$(ARM_CC)" \
-			-DCMAKE_CXX_COMPILER="$(ARM_CXX)" .. && \
+			-DCMAKE_CXX_COMPILER="$(ARM_CXX)" \
+			-DCMAKE_BUILD_TYPE=Release .. && \
 		ninja -j"$(JOBS)"; \
 	elif [ -f "$(SW_DIR)/Makefile" ]; then \
 		$(MAKE) -C "$(SW_DIR)" CROSS_COMPILE="$(CROSS_COMPILE)" -j"$(JOBS)"; \
@@ -46,16 +49,24 @@ arm:
 		echo "    (No $(SW_DIR)/CMakeLists.txt or Makefile yet — see docs/DEVELOPMENT_ROADMAP.md Phase 1)"; \
 	fi
 
+host-sw:
+	@echo ">>> [HOST] Compiling native x86_64 sw binaries for golden tests..."
+	@mkdir -p "$(SW_DIR)/build_host"
+	@cd "$(SW_DIR)/build_host" && cmake -GNinja -DCMAKE_BUILD_TYPE=Release .. && ninja -j"$(JOBS)"
+
 # -----------------------------------------------------------------------------
 # 3. Cyclone V FPGA Compilation (Quartus Prime Lite 17.0.2 -> .rbf)
 # -----------------------------------------------------------------------------
+# Preload system libudev to prevent Quartus 17.0 sys_cpt realloc() crash in Docker
+QUARTUS_ENV := LD_PRELOAD=/lib/x86_64-linux-gnu/libudev.so.1
+
 fpga:
 	@echo ">>> [FPGA] Compiling $(FPGA_DIR)/$(FPGA_PROJECT).qpf with Quartus..."
 	@if [ -f "$(FPGA_DIR)/$(FPGA_PROJECT).qpf" ]; then \
-		cd "$(FPGA_DIR)" && quartus_sh --flow compile "$(FPGA_PROJECT)"; \
-		if [ -f "$(FPGA_DIR)/output_files/$(FPGA_PROJECT).sof" ] && [ ! -f "$(FPGA_DIR)/output_files/$(FPGA_PROJECT).rbf" ]; then \
+		cd "$(FPGA_DIR)" && $(QUARTUS_ENV) quartus_sh --flow compile "$(FPGA_PROJECT)" && \
+		if [ -f "output_files/$(FPGA_PROJECT).sof" ]; then \
 			echo ">>> [FPGA] Converting .sof to .rbf..."; \
-			cd "$(FPGA_DIR)" && quartus_cpf -c -o bitstream_compression=on \
+			$(QUARTUS_ENV) quartus_cpf -c -o bitstream_compression=on \
 				"output_files/$(FPGA_PROJECT).sof" "output_files/$(FPGA_PROJECT).rbf"; \
 		fi; \
 	else \
@@ -71,6 +82,9 @@ package:
 	@if [ -f "$(SW_DIR)/scripts/chd_converter.sh" ]; then \
 		cp "$(SW_DIR)/scripts/chd_converter.sh" "$(DIST_DIR)/chd_converter.sh"; \
 		chmod +x "$(DIST_DIR)/chd_converter.sh"; \
+	fi
+	@if [ -f "$(SW_DIR)/build/chd_probe" ]; then \
+		cp "$(SW_DIR)/build/chd_probe" "$(DIST_DIR)/.chd_accel/"; \
 	fi
 	@if [ -f "$(SW_DIR)/build/mister-chd-accel" ]; then \
 		cp "$(SW_DIR)/build/mister-chd-accel" "$(DIST_DIR)/.chd_accel/"; \

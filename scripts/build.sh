@@ -47,7 +47,9 @@ Commands:
   clean                 Clean build artifacts (fpga/output_files, sim/obj_dir, sw/build, dist)
   shell                 Open an interactive bash shell inside the Docker container
   run <cmd...>          Run an arbitrary command inside the Docker container
-  deploy <mister-ip>    Push dist/ bundle to MiSTer over SSH (default user: root)
+  deploy [opts] <host>  Push dist/ bundle to MiSTer over SSH (auto-detects SSH key/agent or falls back to password)
+                          Options: -k/--ssh-key (key/agent only, never prompt for password)
+                                   -i <keyfile> (explicit private key), -u <user> (default: root)
 
 Environment Variables:
   MISTER_CHD_IMAGE      Override Docker image tag (default: ${IMAGE_NAME})
@@ -126,6 +128,7 @@ cmd_image() {
     info "This typically takes 5-15 minutes depending on CPU and SSD speed."
     DOCKER_BUILDKIT=1 docker build \
         --progress=plain \
+        --ulimit nofile=65536:65536 \
         -f "${REPO_ROOT}/docker/Dockerfile" \
         -t "${IMAGE_NAME}" \
         "${REPO_ROOT}"
@@ -147,6 +150,7 @@ docker_exec() {
     # are owned by your Linux Mint user (never root).
     docker run --rm \
         "${tty_flags[@]}" \
+        --ulimit nofile=65536:65536 \
         --user "$(id -u):$(id -g)" \
         -e "JOBS=${jobs}" \
         -v "${REPO_ROOT}:/workspace" \
@@ -174,29 +178,124 @@ cmd_check() {
 }
 
 cmd_deploy() {
-    local target_ip="${1:-}"
-    if [[ -z "${target_ip}" ]]; then
-        err "Usage: ./scripts/build.sh deploy <mister-ip>"
+    local key_only=0
+    local identity_file=""
+    local ssh_user="${MISTER_SSH_USER:-root}"
+    local target_host=""
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -k|--ssh-key|--no-password)
+                key_only=1
+                shift
+                ;;
+            -i|--identity)
+                if [[ $# -lt 2 ]]; then
+                    err "Option $1 requires a key file path."
+                    exit 1
+                fi
+                identity_file="$2"
+                key_only=1
+                shift 2
+                ;;
+            -u|--user)
+                if [[ $# -lt 2 ]]; then
+                    err "Option $1 requires a username."
+                    exit 1
+                fi
+                ssh_user="$2"
+                shift 2
+                ;;
+            -h|--help)
+                cat <<EOF
+Usage: ./scripts/build.sh deploy [options] <host-or-ip>
+
+Options:
+  -k, --ssh-key, --no-password   Use SSH key / ssh-agent only (never attempt password auth)
+  -i, --identity <keyfile>       Use a specific SSH private key (implies --ssh-key)
+  -u, --user <user>              SSH username (default: root, or MISTER_SSH_USER)
+
+Note: Without -k, deploy automatically tests ssh-agent / keypair login first and
+uses bare SSH transparently if it succeeds, falling back to password login otherwise.
+If <host-or-ip> includes user@ (e.g. root@superstation), that user is used as-is.
+EOF
+                return 0
+                ;;
+            -*)
+                err "Unknown deploy option: $1"
+                exit 1
+                ;;
+            *)
+                if [[ -n "${target_host}" ]]; then
+                    err "Unexpected extra argument: $1"
+                    exit 1
+                fi
+                target_host="$1"
+                shift
+                ;;
+        esac
+    done
+
+    if [[ -z "${target_host}" ]]; then
+        err "Usage: ./scripts/build.sh deploy [-k|--ssh-key] [-i <keyfile>] [-u <user>] <host-or-ip>"
         exit 1
     fi
 
-    local ssh_user="${MISTER_SSH_USER:-root}"
     local dist_dir="${REPO_ROOT}/dist"
-
     if [[ ! -d "${dist_dir}" ]] || [[ -z "$(ls -A "${dist_dir}" 2>/dev/null)" ]]; then
         err "dist/ is empty. Run './scripts/build.sh all' first."
         exit 1
     fi
 
-    info "Deploying ${dist_dir}/ to ${ssh_user}@${target_ip}:/media/fat/Scripts/ ..."
-    ssh "${ssh_user}@${target_ip}" "mkdir -p /media/fat/Scripts/.chd_accel"
+    local target_spec="${target_host}"
+    if [[ "${target_host}" != *@* && -n "${ssh_user}" ]]; then
+        target_spec="${ssh_user}@${target_host}"
+    fi
+
+    local ssh_opts=(-o ConnectTimeout=5)
+    if [[ -n "${identity_file}" ]]; then
+        ssh_opts+=(-i "${identity_file}" -o IdentitiesOnly=yes)
+    fi
+
+    # Test keypair / ssh-agent auth first without prompting for a password
+    if ssh "${ssh_opts[@]}" -o BatchMode=yes "${target_spec}" true >/dev/null 2>&1; then
+        ok "Authenticated to ${target_spec} via SSH key / ssh-agent (skipping password auth)."
+        ssh_opts+=(-o BatchMode=yes)
+    elif [[ "${key_only}" -eq 1 ]]; then
+        err "SSH key / ssh-agent authentication to ${target_spec} failed (and --ssh-key / --no-password was set)."
+        err "Check that your key is loaded in ssh-agent ('ssh-add -l') or pass '-i <keyfile>'."
+        exit 1
+    else
+        info "SSH key auth unavailable; falling back to interactive password login for ${target_spec}."
+        # Reuse one SSH control connection so password users aren't prompted multiple times
+        local ctrl_path="/tmp/mister-chd-deploy-$$.sock"
+        ssh_opts+=(-o ControlMaster=auto -o "ControlPath=${ctrl_path}" -o ControlPersist=30)
+        trap 'ssh -o ControlPath="'"${ctrl_path}"'" -O exit "'"${target_spec}"'" >/dev/null 2>&1 || true' RETURN
+    fi
+
+    info "Deploying ${dist_dir}/ to ${target_spec}:/media/fat/Scripts/ ..."
+    ssh "${ssh_opts[@]}" "${target_spec}" "mkdir -p /media/fat/Scripts/.chd_accel /media/fat/_Utility"
+
     if [[ -f "${dist_dir}/chd_converter.sh" ]]; then
-        scp "${dist_dir}/chd_converter.sh" "${ssh_user}@${target_ip}:/media/fat/Scripts/"
+        scp "${ssh_opts[@]}" "${dist_dir}/chd_converter.sh" "${target_spec}:/media/fat/Scripts/"
     fi
     if [[ -d "${dist_dir}/.chd_accel" ]]; then
-        rsync -avz --progress "${dist_dir}/.chd_accel/" "${ssh_user}@${target_ip}:/media/fat/Scripts/.chd_accel/"
+        if ssh "${ssh_opts[@]}" "${target_spec}" "command -v rsync >/dev/null 2>&1"; then
+            local rsync_ssh_cmd
+            printf -v rsync_ssh_cmd '%q ' ssh "${ssh_opts[@]}"
+            # Omit -z (MiSTer's rsync 3.1.3 rejects old-style -z against rsync 3.2+,
+            # and .rbf bitstreams are already compressed) and skip POSIX perms for FAT/exFAT.
+            rsync -rtv --no-perms --no-owner --no-group --progress -e "${rsync_ssh_cmd}" \
+                "${dist_dir}/.chd_accel/" "${target_spec}:/media/fat/Scripts/.chd_accel/"
+        else
+            scp "${ssh_opts[@]}" -r "${dist_dir}/.chd_accel/"* "${target_spec}:/media/fat/Scripts/.chd_accel/"
+        fi
     fi
-    ok "Deployment complete. Launch 'chd_converter' from MiSTer's Scripts menu."
+    if [[ -f "${dist_dir}/.chd_accel/chd_accel.rbf" ]]; then
+        scp "${ssh_opts[@]}" "${dist_dir}/.chd_accel/chd_accel.rbf" "${target_spec}:/media/fat/_Utility/chd_accel.rbf"
+    fi
+
+    ok "Deployment complete. Run via SSH (/media/fat/Scripts/chd_converter.sh) or load '_Utility -> chd_accel' then Scripts -> chd_converter."
 }
 
 main() {

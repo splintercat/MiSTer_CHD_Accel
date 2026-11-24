@@ -71,43 +71,12 @@ ENV LANG=en_US.UTF-8 \
 
 # -----------------------------------------------------------------------------
 # 2. Install Intel Quartus Prime Lite 17.0.0.595 + Cyclone V + 17.0.2.602 Patch
-#    Uses BuildKit bind mount so the ~3.7 GB installers are NEVER baked into
+#    Uses BuildKit bind mounts so the ~3.7 GB installers are NEVER baked into
 #    any Docker image layer.
 # -----------------------------------------------------------------------------
 RUN --mount=type=bind,source=docker/installers,target=/installers,readonly \
-    set -eux; \
-    BASE_RUN="QuartusLiteSetup-17.0.0.595-linux.run"; \
-    DEV_QDZ="cyclonev-17.0.0.595.qdz"; \
-    UPD_RUN="QuartusSetup-17.0.2.602-linux.run"; \
-    for f in "$BASE_RUN" "$DEV_QDZ" "$UPD_RUN"; do \
-        if [ ! -f "/installers/$f" ]; then \
-            echo "ERROR: Missing required installer file: docker/installers/$f" >&2; \
-            echo "See docker/installers/README.md for download instructions." >&2; \
-            exit 1; \
-        fi; \
-    done; \
-    # Stage base installer + Cyclone V .qdz into ephemeral /tmp (chmod +x in case host
-    # mount is ro/noexec), install, clean up, then apply 17.0.2 update inside the same
-    # RUN layer so installers leave 0 bytes in the final image.
-    mkdir -p /tmp/qinstall; \
-    cp "/installers/$BASE_RUN" "/installers/$DEV_QDZ" /tmp/qinstall/; \
-    chmod +x "/tmp/qinstall/$BASE_RUN"; \
-    echo ">>> Installing Quartus Prime Lite 17.0.0.595 (Cyclone V)..." && \
-    "/tmp/qinstall/$BASE_RUN" \
-        --mode unattended \
-        --unattendedmodeui none \
-        --installdir "${QUARTUS_DIR}" \
-        --disable-components quartus_help,modelsim_ase,modelsim_ae,arria_lite,cyclone,cyclone10lp,max,max10,quartus_update; \
-    rm -f "/tmp/qinstall/$BASE_RUN" "/tmp/qinstall/$DEV_QDZ"; \
-    cp "/installers/$UPD_RUN" /tmp/qinstall/; \
-    chmod +x "/tmp/qinstall/$UPD_RUN"; \
-    echo ">>> Applying Quartus Prime 17.0.2.602 Update..." && \
-    "/tmp/qinstall/$UPD_RUN" \
-        --mode unattended \
-        --unattendedmodeui none \
-        --installdir "${QUARTUS_DIR}"; \
-    rm -rf /tmp/qinstall; \
-    rm -rf "${QUARTUS_DIR}/uninstall" "${QUARTUS_DIR}/logs"
+    --mount=type=bind,source=docker/install_quartus.sh,target=/tmp/install_quartus.sh,readonly \
+    QUARTUS_DIR="${QUARTUS_DIR}" bash /tmp/install_quartus.sh
 
 # -----------------------------------------------------------------------------
 # 3. Environment configuration
@@ -119,6 +88,8 @@ ENV QUARTUS_ROOTDIR="${QUARTUS_DIR}/quartus" \
     CROSS_COMPILE="arm-linux-gnueabihf-"
 
 # Keep HOME writable when container is invoked with --user $(id -u):$(id -g)
+# Note: Quartus 17.0 sys_cpt requires LD_PRELOAD=/lib/x86_64-linux-gnu/libudev.so.1
+# in Docker (applied automatically by Makefile for Quartus commands).
 ENV HOME=/tmp/builder_home
 RUN mkdir -p /workspace /tmp/builder_home && chmod 0777 /tmp/builder_home
 

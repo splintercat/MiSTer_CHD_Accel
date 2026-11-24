@@ -1,0 +1,83 @@
+#ifndef CHD_ACCEL_BACKEND_H
+#define CHD_ACCEL_BACKEND_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define ACCEL_MAX_LANES      4
+#define ACCEL_MAX_ZSTD_IN    20480U
+#define ACCEL_MAX_SHA_CHUNK  81920U
+
+typedef struct {
+	int      fpga_detected;
+	int      fpga_has_zstd;
+	int      fpga_has_sha1;
+	int      force_sw;
+	uint8_t  fpga_ver_maj;
+	uint8_t  fpga_ver_min;
+	uint8_t  fpga_lanes;
+	uint8_t  fpga_flags;
+	int      zstd_level;
+	void    *zstd_cctx;
+
+	// Mapped 320 KiB DDR3 shared window at 0x3000_0000 (ARM only)
+	int               mem_fd;
+	volatile uint8_t *ddr_map;
+	uint32_t          cmd_seq;
+
+	// Non-blocking in-flight command state (1 command in flight at a time)
+	int               inflight_active;
+	uint32_t          inflight_seq;
+	int               inflight_z_count;
+} accel_backend_t;
+
+int  accel_init(accel_backend_t *b, int zstd_level);
+int  accel_init_ex(accel_backend_t *b, int zstd_level, int force_sw);
+void accel_free(accel_backend_t *b);
+
+// Synchronous batch Zstd (1..4 lanes on FPGA, or SW fallback)
+int accel_zstd_batch(accel_backend_t *b,
+                     int count,
+                     const uint8_t *const srcs[],
+                     const size_t src_lens[],
+                     uint8_t *const dsts[],
+                     const size_t dst_caps[],
+                     size_t out_lens[],
+                     int *used_fpga_out);
+
+// Non-blocking FPGA Zstd batch (allows ARM to prep Batch N+1 while FPGA compresses Batch N!)
+// Returns 1 if submitted asynchronously to FPGA, 0 if FPGA unavailable (caller should use sync SW), -1 on error.
+int accel_zstd_batch_submit(accel_backend_t *b,
+                            int count,
+                            const uint8_t *const srcs[],
+                            const size_t src_lens[]);
+int accel_zstd_batch_collect(accel_backend_t *b,
+                             uint8_t *const dsts[],
+                             const size_t dst_caps[],
+                             size_t out_lens[]);
+
+// Single-block convenience wrapper
+size_t accel_zstd_compress(accel_backend_t *b,
+                           const uint8_t *src, size_t src_len,
+                           uint8_t *dst, size_t dst_cap,
+                           int *used_fpga_out);
+
+// Synchronous streaming SHA-1 + simultaneous per-hunk CCITT CRC-16 (up to 81,920 B/call)
+int accel_sha1_init(accel_backend_t *b, int *used_fpga_out);
+int accel_sha1_update_crc(accel_backend_t *b,
+                          const uint8_t *data, size_t len,
+                          int do_finish,
+                          int do_crc16, uint16_t crc_hunkbytes,
+                          uint16_t crcs_out[4],
+                          uint8_t digest_out[20],
+                          int *used_fpga_out);
+int accel_sha1_final(accel_backend_t *b, uint8_t digest_out[20], int *used_fpga_out);
+
+// Non-blocking SHA-1 update (for overlapping verify decompression with FPGA SHA-1!)
+int accel_sha1_update_submit(accel_backend_t *b, const uint8_t *data, size_t len, int do_finish);
+int accel_sha1_update_collect(accel_backend_t *b, int do_finish, uint8_t digest_out[20]);
+
+// Diagnostic benchmark helper (used by chd_probe to measure pure DDR3 burst copy MB/s)
+void accel_bench_ddr_copy(accel_backend_t *b, double *wr_mibs_out, double *rd_mibs_out);
+
+#endif
