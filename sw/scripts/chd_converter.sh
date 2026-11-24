@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
 # =============================================================================
-# chd_converter.sh — MiSTer Scripts Menu & SSH Launcher
+# chd_converter.sh — MiSTer Scripts Menu & SSH Launcher (CUE/ISO Batch Converter)
 # Installed to: /media/fat/Scripts/chd_converter.sh
+# Sibling:      /media/fat/Scripts/chd_ripper.sh (SuperDock Optical Ripper)
 # Assets in:    /media/fat/Scripts/.chd_accel/
-#                 ├── mister-chd-accel   (Phase 1+ TUI & CLI converter)
-#                 ├── chd_probe          (Phase 0 FPGA mailbox probe)
+#                 ├── mister-chd-accel   (Unified HDMI/Console TUI & CLI engine)
+#                 ├── chd_probe          (FPGA mailbox probe & self-test)
+#                 ├── chd_lookup.py      (Redump title lookup & cache helper)
+#                 ├── chd_watcher.sh     (Optional _Utility -> chd_accel watcher)
 #                 └── chd_accel.rbf      (Cyclone V FPGA bitstream)
 #
 # Usage:
-#   chd_converter.sh                       # Interactive TUI (HDMI / SSH)
+#   chd_converter.sh                       # Interactive Batch Converter HDMI TUI
+#   chd_converter.sh --ui-home             # Interactive Neutral Home HDMI TUI
+#   chd_converter.sh --ui-rip              # Interactive Optical Ripper HDMI TUI
 #   chd_converter.sh --cli [opts] <path>   # Non-interactive CLI batch mode (auto-restores menu.rbf)
-#   chd_converter.sh --cli --keep-core ... # Keep chd_accel.rbf loaded after CLI batch
-#   chd_converter.sh --help                # Show converter CLI help
-#   chd_converter.sh --probe [--restore-menu]  # Run Phase 0 FPGA hardware probe
+#   chd_converter.sh --rip [opts]          # Non-interactive SuperDock rip mode
+#   chd_converter.sh --rip-info            # Identify inserted disc without ripping
+#   chd_converter.sh --probe               # Run FPGA hardware probe & self-test
+#   chd_converter.sh --help                # Show CLI help
 # =============================================================================
 set -euo pipefail
 
@@ -22,6 +28,8 @@ PROBE_BIN="${ASSET_DIR}/chd_probe"
 RBF_PATH="${ASSET_DIR}/chd_accel.rbf"
 MISTER_CMD="/dev/MiSTer_cmd"
 MENU_RBF="/media/fat/menu.rbf"
+BUSY_FLAG="/var/run/chd_accel.busy"
+DAEMON_PID_FILE="/var/run/chd_daemon.pid"
 
 export TERM="${TERM:-linux}"
 
@@ -46,6 +54,29 @@ wait_for_fpga() {
     return 1
 }
 
+acquire_busy_lock() {
+    printf '%s\n' "$$" > "${BUSY_FLAG}" 2>/dev/null || true
+    # If the optional _Utility core-watcher daemon is running, wait briefly for it to yield
+    if [[ -f "${DAEMON_PID_FILE}" ]]; then
+        local dpid
+        dpid="$(cat "${DAEMON_PID_FILE}" 2>/dev/null || true)"
+        if [[ -n "${dpid}" ]] && kill -0 "${dpid}" 2>/dev/null; then
+            local tries=10
+            while (( tries > 0 )) && kill -0 "${dpid}" 2>/dev/null; do
+                if (( tries == 5 )); then
+                    kill -TERM "${dpid}" 2>/dev/null || true
+                fi
+                sleep 0.1
+                tries=$((tries - 1))
+            done
+        fi
+    fi
+}
+
+release_busy_lock() {
+    rm -f "${BUSY_FLAG}" 2>/dev/null || true
+}
+
 run_probe() {
     local restore_menu=0
     if [[ "${1:-}" == "--restore-menu" ]]; then
@@ -62,12 +93,14 @@ run_probe() {
     fi
 
     cleanup_probe() {
+        release_busy_lock
         if [[ "${restore_menu}" -eq 1 && -f "${MENU_RBF}" ]]; then
             echo "Restoring MiSTer menu (${MENU_RBF})..."
             send_mister_cmd "load_core ${MENU_RBF}" || true
         fi
     }
     trap cleanup_probe EXIT
+    acquire_busy_lock
 
     echo "============================================================"
     echo "  MiSTer CHD Accelerator (SuperStation One) — FPGA Probe"
@@ -120,6 +153,7 @@ fi
 # Parse launcher-specific flags (--restore-menu / --keep-core) and inspect mode
 USE_FPGA=1
 IS_CLI=0
+HAS_UI_PAGE=0
 FORCE_RESTORE_MENU=0
 KEEP_CORE=0
 AUTO_LOADED_FPGA=0
@@ -141,11 +175,20 @@ for arg in "$@"; do
             IS_CLI=1
             PASS_ARGS+=("${arg}")
             ;;
+        --ui-home|--ui-convert|--ui-rip)
+            HAS_UI_PAGE=1
+            PASS_ARGS+=("${arg}")
+            ;;
         *)
             PASS_ARGS+=("${arg}")
             ;;
     esac
 done
+
+# Default interactive Scripts launch opens directly on the Batch Converter page
+if [[ "${IS_CLI}" -eq 0 && "${USE_FPGA}" -eq 1 && "${HAS_UI_PAGE}" -eq 0 ]]; then
+    PASS_ARGS=(--ui-convert "${PASS_ARGS[@]+"${PASS_ARGS[@]}"}")
+fi
 
 on_exit() {
     printf '\033[?25h\033[0m' 2>/dev/null || true
@@ -157,18 +200,22 @@ on_exit() {
             send_mister_cmd "load_core ${MENU_RBF}" || true
         fi
     fi
+    release_busy_lock
 }
 trap on_exit EXIT
 
-# Auto-load chd_accel.rbf (v1.1 renders the 80x30 TUI & live dashboard directly on HDMI/CRT!)
-if [[ "${USE_FPGA}" -eq 1 && -x "${PROBE_BIN}" && -f "${RBF_PATH}" ]]; then
-    if ! "${PROBE_BIN}" --quiet 2>/dev/null; then
-        if send_mister_cmd "load_core ${RBF_PATH}"; then
-            AUTO_LOADED_FPGA=1
-            wait_for_fpga || true
+# Auto-load chd_accel.rbf (v1.2 renders the 80x30 TUI & live dashboard directly on HDMI/CRT!)
+if [[ "${USE_FPGA}" -eq 1 ]]; then
+    acquire_busy_lock
+    if [[ -x "${PROBE_BIN}" && -f "${RBF_PATH}" ]]; then
+        if ! "${PROBE_BIN}" --quiet 2>/dev/null; then
+            if send_mister_cmd "load_core ${RBF_PATH}"; then
+                AUTO_LOADED_FPGA=1
+                wait_for_fpga || true
+            fi
         fi
     fi
 fi
 
-# Launch interactive TUI (no args) or pass CLI flags directly to mister-chd-accel
+# Launch interactive TUI or pass CLI flags directly to mister-chd-accel
 "${APP_BIN}" "${PASS_ARGS[@]+"${PASS_ARGS[@]}"}"

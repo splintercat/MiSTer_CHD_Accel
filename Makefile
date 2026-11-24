@@ -83,6 +83,14 @@ package:
 		cp "$(SW_DIR)/scripts/chd_converter.sh" "$(DIST_DIR)/chd_converter.sh"; \
 		chmod +x "$(DIST_DIR)/chd_converter.sh"; \
 	fi
+	@if [ -f "$(SW_DIR)/scripts/chd_ripper.sh" ]; then \
+		cp "$(SW_DIR)/scripts/chd_ripper.sh" "$(DIST_DIR)/chd_ripper.sh"; \
+		chmod +x "$(DIST_DIR)/chd_ripper.sh"; \
+	fi
+	@if [ -f "$(SW_DIR)/scripts/chd_watcher.sh" ]; then \
+		cp "$(SW_DIR)/scripts/chd_watcher.sh" "$(DIST_DIR)/.chd_accel/chd_watcher.sh"; \
+		chmod +x "$(DIST_DIR)/.chd_accel/chd_watcher.sh"; \
+	fi
 	@if [ -f "$(SW_DIR)/scripts/chd_lookup.py" ]; then \
 		cp "$(SW_DIR)/scripts/chd_lookup.py" "$(DIST_DIR)/.chd_accel/chd_lookup.py"; \
 		chmod +x "$(DIST_DIR)/.chd_accel/chd_lookup.py"; \

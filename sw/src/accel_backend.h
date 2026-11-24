@@ -25,6 +25,7 @@ typedef struct {
 	int               mem_fd;
 	volatile uint8_t *ddr_map;
 	uint32_t          cmd_seq;
+	uint64_t          last_hb;
 
 	// Non-blocking in-flight command state (1 command in flight at a time)
 	int               inflight_active;
@@ -80,9 +81,13 @@ int accel_sha1_update_collect(accel_backend_t *b, int do_finish, uint8_t digest_
 
 // 80x30 Hardware HDMI/CRT Text Framebuffer & Core OSD status (v1.1+ FPGA)
 // `cells` must point to 2400 uint16_t cells (80x30, 4800 bytes).
+#define ACCEL_OSD_TRIG_RIP   0x01U
+#define ACCEL_OSD_TRIG_CONV  0x02U
+
 int accel_video_write(accel_backend_t *b, const uint16_t *cells_80x30);
 int accel_video_reset_splash(accel_backend_t *b);
-int accel_read_osd(accel_backend_t *b, uint16_t *osd_out);
+int accel_read_osd(accel_backend_t *b, uint16_t *osd_out, uint8_t *trigs_out);
+int accel_fpga_alive(accel_backend_t *b);
 
 // Diagnostic benchmark helper (used by chd_probe to measure pure DDR3 burst copy MB/s)
 void accel_bench_ddr_copy(accel_backend_t *b, double *wr_mibs_out, double *rd_mibs_out);

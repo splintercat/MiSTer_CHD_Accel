@@ -148,7 +148,7 @@ module status_video (
                 7'd40: ch = "c"; 7'd41: ch = "c"; 7'd42: ch = "e"; 7'd43: ch = "l";
                 7'd44: ch = "e"; 7'd45: ch = "r"; 7'd46: ch = "a"; 7'd47: ch = "t";
                 7'd48: ch = "o"; 7'd49: ch = "r"; 7'd50: ch = " "; 7'd51: ch = "v";
-                7'd52: ch = "1"; 7'd53: ch = "."; 7'd54: ch = "1";
+                7'd52: ch = "1"; 7'd53: ch = "."; 7'd54: ch = "2";
                 default: ;
             endcase
         end

@@ -7,7 +7,7 @@ A utility for the **MiSTer FPGA** ecosystem — specifically targeting the **Ret
 | Aspect | Choice |
 | :--- | :--- |
 | **Target Hardware** | **SuperStationᵒⁿᵉ + SuperDock** (Cyclone V SE `5CSEBA6U23I7`, built-in **128 MB FPGA SDRAM**, 1 GB HPS DDR3, HDMI + ADV7125 analog video, USB SSD + optical drive); compatible with DE10-Nano + 128 MB SDRAM |
-| **Launch & UI** | MiSTer **Scripts menu** (`/media/fat/Scripts/chd_converter.sh`) with controller/keyboard TUI over HDMI/analog video + `--cli` / `--rip` SSH modes (auto-restores `menu.rbf` after CLI/rip runs) |
+| **Launch & UI** | Unified **single FPGA core (`chd_accel.rbf`)** + **single ARM binary** powering: (1) MiSTer Scripts `chd_converter.sh` & `chd_ripper.sh` with native 80×30 FPGA HDMI/CRT TUI, (2) direct `_Utility -> chd_accel` launch via optional `chd_watcher.sh` with Core OSD **P1 (Rip)** & **P2 (Convert)** sub-menus, and (3) SSH `--cli` / `--rip` modes (auto-restores `menu.rbf` on exit) |
 | **FPGA Acceleration** | 4 parallel **fast-Zstd (levels 1–3 equivalent)** compression lanes + streaming **SHA-1 + CRC-16** hardware engine over 64-bit DDR3 burst DMA |
 | **CHD Codec Pipeline** | `cdzs` (CD Zstd) for data tracks; configurable **FLAC (`cdfl`)** on ARM or **Zstd (`cdzs`)** on FPGA for Redbook CD audio tracks |
 | **SuperDock Ripping** | Direct `/dev/sr0` → FPGA → `.chd` streaming (no temp `.bin`), console auto-ID (PSX, Saturn, MegaCD, TGFX16-CD, NeoGeo-CD, 3DO, CD-i), online Redump title lookup + local cache, per-game subfolder placement |
@@ -83,24 +83,54 @@ mister-chd-accel/
 
 ## Usage on MiSTer / SuperStationᵒⁿᵉ
 
+A single unified FPGA core (`chd_accel.rbf`) and single ARM binary (`mister-chd-accel`) support three convenient ways to run on your TV or over SSH:
+
+### 1. MiSTer Scripts Menu (Two Dedicated Launchers)
+- **`Scripts -> chd_converter`** (`/media/fat/Scripts/chd_converter.sh`) — Opens directly on the **CUE / BIN / ISO Batch Converter** HDMI page (with a one-click jump to the Ripper page) and restores `menu.rbf` when you quit.
+- **`Scripts -> chd_ripper`** (`/media/fat/Scripts/chd_ripper.sh`) — Opens directly on the **SuperDock Optical Disc Ripper** HDMI page (auto-scans `/dev/sr0`, resolves Redump title, lets you pick MiSTer Auto / Drive / Explicit destination, and restores `menu.rbf` when you quit).
+
+### 2. Direct Core Launch (`_Utility -> chd_accel`) & Core OSD Sub-Menus
+Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches the **Neutral Home** HDMI screen (with live-synced settings and access to both Ripper and Converter pages). Pressing the MiSTer OSD button (`F12` / controller Menu) opens two clean sub-menus:
+- **`Rip Optical Disc` (P1)** — Rip Drive (`MiSTer Auto` / `USB0` / `SD (fat)`), Eject After Rip, Redump Lookup, and **`Start Disc Rip`** trigger.
+- **`Convert CUE / ISO` (P2)** — Convert Source (`MiSTer Auto` / `USB0` / `SD (fat)`), Recursive Scan, Delete Originals, and **`Start Batch Convert`** trigger.
+- **Top-Level Shared Options** — Audio Codec (`FLAC` / `Zstd`), Hunk Size (`8 frames` / `4 frames`), and `Reset Accelerator`.
+
+#### Background Core Watcher (`chd_watcher.sh`) — How It Works & How to Disable It
+> **Note:** To make direct `_Utility -> chd_accel` launches interactive without going through the Scripts menu, `./scripts/build.sh deploy` installs a lightweight background watcher (`/media/fat/Scripts/.chd_accel/chd_watcher.sh`) in **`/media/fat/linux/user-startup.sh`**.
+>
+> - **Zero overhead when idle:** Checks `/tmp/CORENAME` once per second using shell built-ins (~0% CPU) and only launches the HDMI UI while `CHDAccel` is the active core.
+> - **Automatic yield:** Immediately yields control whenever you switch to another MiSTer core or run `chd_converter.sh` / `chd_ripper.sh` / CLI commands.
+> - **How to disable or uninstall at any time:**
+>   1. **Clean uninstall (recommended):** Run `/media/fat/Scripts/.chd_accel/chd_watcher.sh --uninstall` over SSH — removes the marked block from `/media/fat/linux/user-startup.sh` and stops the watcher.
+>   2. **Manual removal:** Delete the `# BEGIN mister-chd-accel watcher` … `# END mister-chd-accel watcher` lines from `/media/fat/linux/user-startup.sh`.
+>   3. **Temporary pause (without editing `user-startup.sh`):** Run `touch /media/fat/Scripts/.chd_accel/disable_watcher` (remove the file to re-enable).
+>   4. **Skip during deploy:** Pass `--no-watcher` to `./scripts/build.sh deploy --no-watcher <host>`.
+>   5. **Check status:** Run `/media/fat/Scripts/.chd_accel/chd_watcher.sh --status`.
+>
+> Even with the watcher disabled, both `Scripts -> chd_converter`, `Scripts -> chd_ripper`, and all SSH CLI commands continue to work normally.
+
+### 3. SSH / CLI Commands
+
 ```bash
-# Interactive HDMI / gamepad TUI (or launch via MiSTer Scripts -> chd_converter)
-/media/fat/Scripts/chd_converter.sh
+# Interactive HDMI / gamepad TUI pages
+/media/fat/Scripts/chd_converter.sh            # Opens CUE / ISO Batch Converter page
+/media/fat/Scripts/chd_ripper.sh               # Opens SuperDock Optical Ripper page
+/media/fat/Scripts/chd_converter.sh --ui-home  # Opens Neutral Home page
 
 # Batch convert .cue/.bin and .iso files recursively (writes each .chd next to its source, restores menu.rbf on exit)
 /media/fat/Scripts/chd_converter.sh --cli /media/usb0/games/PSX
 
 # Identify an inserted SuperDock optical disc (console, serial, Redump title, destination folder)
-/media/fat/Scripts/chd_converter.sh --rip-info
+/media/fat/Scripts/chd_ripper.sh --rip-info
 
 # Rip a physical disc using MiSTer drive priority (usb0..5 -> network -> fat/cifs -> fat) & eject
-/media/fat/Scripts/chd_converter.sh --rip --eject
+/media/fat/Scripts/chd_ripper.sh --eject
 
 # Rip to a specific drive (still auto-detects console folder, e.g. /media/fat/games/PSX/...)
-/media/fat/Scripts/chd_converter.sh --rip --drive fat
+/media/fat/Scripts/chd_ripper.sh --drive fat
 
 # Rip to an explicit destination folder (skips auto <System> folder)
-/media/fat/Scripts/chd_converter.sh --rip --dest /media/usb0/my_rips
+/media/fat/Scripts/chd_ripper.sh --dest /media/usb0/my_rips
 ```
 
 ## Documentation Index

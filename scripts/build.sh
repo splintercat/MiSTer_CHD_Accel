@@ -50,6 +50,7 @@ Commands:
   deploy [opts] <host>  Push dist/ bundle to MiSTer over SSH (auto-detects SSH key/agent or falls back to password)
                           Options: -k/--ssh-key (key/agent only, never prompt for password)
                                    -i <keyfile> (explicit private key), -u <user> (default: root)
+                                   --no-watcher (skip installing optional _Utility core watcher in user-startup.sh)
 
 Environment Variables:
   MISTER_CHD_IMAGE      Override Docker image tag (default: ${IMAGE_NAME})
@@ -197,6 +198,7 @@ cmd_check() {
 
 cmd_deploy() {
     local key_only=0
+    local install_watcher=1
     local identity_file=""
     local ssh_user="${MISTER_SSH_USER:-root}"
     local target_host=""
@@ -205,6 +207,10 @@ cmd_deploy() {
         case "$1" in
             -k|--ssh-key|--no-password)
                 key_only=1
+                shift
+                ;;
+            --no-watcher)
+                install_watcher=0
                 shift
                 ;;
             -i|--identity)
@@ -232,6 +238,7 @@ Options:
   -k, --ssh-key, --no-password   Use SSH key / ssh-agent only (never attempt password auth)
   -i, --identity <keyfile>       Use a specific SSH private key (implies --ssh-key)
   -u, --user <user>              SSH username (default: root, or MISTER_SSH_USER)
+  --no-watcher                   Do not install/start chd_watcher.sh in /media/fat/linux/user-startup.sh
 
 Note: Without -k, deploy automatically tests ssh-agent / keypair login first and
 uses bare SSH transparently if it succeeds, falling back to password login otherwise.
@@ -297,6 +304,9 @@ EOF
     if [[ -f "${dist_dir}/chd_converter.sh" ]]; then
         scp "${ssh_opts[@]}" "${dist_dir}/chd_converter.sh" "${target_spec}:/media/fat/Scripts/"
     fi
+    if [[ -f "${dist_dir}/chd_ripper.sh" ]]; then
+        scp "${ssh_opts[@]}" "${dist_dir}/chd_ripper.sh" "${target_spec}:/media/fat/Scripts/"
+    fi
     if [[ -d "${dist_dir}/.chd_accel" ]]; then
         if ssh "${ssh_opts[@]}" "${target_spec}" "command -v rsync >/dev/null 2>&1"; then
             local rsync_ssh_cmd
@@ -313,7 +323,14 @@ EOF
         scp "${ssh_opts[@]}" "${dist_dir}/.chd_accel/chd_accel.rbf" "${target_spec}:/media/fat/_Utility/chd_accel.rbf"
     fi
 
-    ok "Deployment complete. Run via SSH (/media/fat/Scripts/chd_converter.sh) or load '_Utility -> chd_accel' then Scripts -> chd_converter."
+    # Restart/install the optional _Utility -> chd_accel watcher unless --no-watcher was passed
+    if [[ "${install_watcher}" -eq 1 && -f "${dist_dir}/.chd_accel/chd_watcher.sh" ]]; then
+        info "Installing/refreshing optional _Utility core watcher in /media/fat/linux/user-startup.sh..."
+        ssh "${ssh_opts[@]}" "${target_spec}" \
+            "chmod +x /media/fat/Scripts/chd_converter.sh /media/fat/Scripts/chd_ripper.sh /media/fat/Scripts/.chd_accel/chd_watcher.sh 2>/dev/null || true; /media/fat/Scripts/.chd_accel/chd_watcher.sh --stop >/dev/null 2>&1 || true; /media/fat/Scripts/.chd_accel/chd_watcher.sh --install"
+    fi
+
+    ok "Deployment complete! Launch via Scripts (chd_converter / chd_ripper), '_Utility -> chd_accel', or SSH."
 }
 
 main() {

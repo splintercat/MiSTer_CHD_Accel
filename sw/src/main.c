@@ -19,7 +19,11 @@ static void usage(const char *prog) {
 		"Usage: %s [options] [target_folder_or_disc]\n"
 		"\n"
 		"Modes:\n"
-		"  (default)              Launch interactive HDMI/Console TUI (keyboard + gamepad)\n"
+		"  (default)              Launch interactive HDMI/Console TUI (Neutral Home page)\n"
+		"  --ui-home              Launch TUI on Neutral Home page (Ripper + Converter)\n"
+		"  --ui-convert           Launch TUI directly on CUE/BIN/ISO Batch Converter page\n"
+		"  --ui-rip               Launch TUI directly on SuperDock Optical Ripper page\n"
+		"  --core-daemon          Core-watcher mode (auto-exits on core switch or script lock)\n"
 		"  --cli <path>           Non-interactive CLI conversion of folder, .cue, or .iso\n"
 		"  --rip                  Rip physical CD-ROM from SuperDock directly to .chd\n"
 		"  --rip-info             Identify inserted SuperDock disc & destination without ripping\n"
@@ -259,6 +263,14 @@ int main(int argc, char **argv) {
 		if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
 			usage(argv[0]);
 			return 0;
+		} else if (strcmp(argv[i], "--ui-home") == 0) {
+			cfg.start_page = TUI_PAGE_HOME;
+		} else if (strcmp(argv[i], "--ui-convert") == 0) {
+			cfg.start_page = TUI_PAGE_CONVERT;
+		} else if (strcmp(argv[i], "--ui-rip") == 0) {
+			cfg.start_page = TUI_PAGE_RIP;
+		} else if (strcmp(argv[i], "--core-daemon") == 0) {
+			cfg.core_daemon = 1;
 		} else if (strcmp(argv[i], "--cli") == 0) {
 			cli_mode = 1;
 			if (i + 1 < argc && argv[i + 1][0] != '-') {
@@ -334,24 +346,10 @@ int main(int argc, char **argv) {
 	}
 
 	if (!cli_mode) {
-		// Apply any non-default MiSTer Core OSD switches as initial TUI defaults
-		uint16_t osd = 0;
-		if (accel_read_osd(&accel, &osd) == 0) {
-			uint16_t drv_sel = (osd >> 1) & 0x03U;
-			if (drv_sel == 1U && cfg.rip_dest_mode == RIP_DEST_MISTER_AUTO) {
-				cfg.rip_dest_mode = RIP_DEST_DRIVE;
-				snprintf(cfg.rip_drive_root, sizeof(cfg.rip_drive_root), "/media/usb0");
-			} else if (drv_sel == 2U && cfg.rip_dest_mode == RIP_DEST_MISTER_AUTO) {
-				cfg.rip_dest_mode = RIP_DEST_DRIVE;
-				snprintf(cfg.rip_drive_root, sizeof(cfg.rip_drive_root), "/media/fat");
-			}
-			if (osd & (1U << 3)) cfg.opts.audio_codec      = AUDIO_CODEC_ZSTD;
-			if (osd & (1U << 4)) cfg.opts.frames_per_hunk  = 4U;
-			if (osd & (1U << 5)) cfg.rip_eject             = 1;
-			if (osd & (1U << 6)) cfg.opts.delete_originals = 1;
-		}
 		int rc = tui_run(&cfg, &accel);
-		accel_video_reset_splash(&accel);
+		if (!cfg.core_daemon && accel_fpga_alive(&accel)) {
+			accel_video_reset_splash(&accel);
+		}
 		accel_free(&accel);
 		return rc;
 	}

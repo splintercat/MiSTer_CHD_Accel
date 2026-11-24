@@ -280,6 +280,7 @@ static void probe_and_map_fpga(accel_backend_t *b) {
 			b->mem_fd        = fd;
 			b->ddr_map       = (volatile uint8_t *)map;
 			b->cmd_seq       = (uint32_t)(w[4] >> 32);
+			b->last_hb       = hb1;
 
 			if (b->fpga_flags & CAPS_HDMI_TEXT) {
 				b->fpga_has_video = 1;
@@ -569,18 +570,45 @@ int accel_video_reset_splash(accel_backend_t *b) {
 #endif
 }
 
-int accel_read_osd(accel_backend_t *b, uint16_t *osd_out) {
-	if (osd_out) *osd_out = 0;
+int accel_read_osd(accel_backend_t *b, uint16_t *osd_out, uint8_t *trigs_out) {
+	if (osd_out)   *osd_out   = 0;
+	if (trigs_out) *trigs_out = 0;
 #if defined(__arm__) || defined(__aarch64__)
 	if (!b || !b->fpga_has_video || !b->ddr_map) return -1;
 	if (b->inflight_active) return -1;
 	uint64_t resp = 0;
 	if (fpga_exec_cmd(b, CMD_READ_OSD, 0, 0, &resp) != 0) return -1;
-	if (osd_out) *osd_out = (uint16_t)(resp & 0xFFFFU);
+	if (osd_out)   *osd_out   = (uint16_t)(resp & 0xFFFFU);
+	if (trigs_out) *trigs_out = (uint8_t)((resp >> 16) & 0x03U);
 	return 0;
 #else
 	(void)b;
 	return -1;
+#endif
+}
+
+int accel_fpga_alive(accel_backend_t *b) {
+#if defined(__arm__) || defined(__aarch64__)
+	if (!b || !b->fpga_detected || !b->ddr_map) return 0;
+	const volatile uint64_t *w = (const volatile uint64_t *)(const void *)b->ddr_map;
+	__sync_synchronize();
+	uint64_t ident = w[0];
+	if ((uint32_t)(ident & 0xFFFFFFFFU) != MAGIC_CHDZ) return 0;
+	uint64_t hb = w[1];
+	if (hb != b->last_hb) {
+		b->last_hb = hb;
+		return 1;
+	}
+	usleep(1500);
+	__sync_synchronize();
+	hb = w[1];
+	if (hb != b->last_hb) {
+		b->last_hb = hb;
+		return 1;
+	}
+	return 0;
+#else
+	return (b && b->fpga_detected) ? 1 : 0;
 #endif
 }
 
