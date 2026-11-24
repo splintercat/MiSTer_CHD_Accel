@@ -812,8 +812,10 @@ static void tui_progress_cb(const char *phase, uint32_t done, uint32_t total,
 	double ec_p   = 100.0 * (double)t->prep_ecc_ns   / (double)conv_ns;
 	double fp_p   = 100.0 * (double)t->fpga_wait_ns  / (double)conv_ns;
 
+	int is_verify = (phase && strcmp(phase, "VERIFYING") == 0);
+	uint64_t elapsed_ns = is_verify ? t->verify_ns : conv_ns;
 	double done_mb = (double)done * ((double)t->raw_bytes_in / (double)(total ? total : 1)) / (1024.0 * 1024.0);
-	double speed   = (conv_ns > 1000000ULL) ? (done_mb / ((double)conv_ns / 1e9)) : 0.0;
+	double speed   = (elapsed_ns > 1000000ULL) ? (done_mb / ((double)elapsed_ns / 1e9)) : 0.0;
 
 	tui_clear();
 	tui_printf("\033[1;36m====================================================================\033[0m\n");
@@ -1050,9 +1052,23 @@ static int run_rip_now(input_ctx_t *in, chd_app_config_t *cfg,
 	tui_clear();
 	tui_printf("\033[1;36m====================================================================\033[0m\n");
 	if (r == CONVERT_OK) {
+		const char *sl = strrchr(out_chd, '/');
+		const char *fname = sl ? (sl + 1) : out_chd;
+		char dir_disp[64];
+		if (sl && sl > out_chd) {
+			size_t dlen = (size_t)(sl - out_chd);
+			if (dlen <= 58) {
+				snprintf(dir_disp, sizeof(dir_disp), "%.*s", (int)dlen, out_chd);
+			} else {
+				snprintf(dir_disp, sizeof(dir_disp), "%.26s...%.*s", out_chd, 29, sl - 29);
+			}
+		} else {
+			snprintf(dir_disp, sizeof(dir_disp), ".");
+		}
 		tui_printf("\033[1;32m  SuperDock Rip Complete & Verified!\033[0m\n");
 		tui_printf("\033[1;36m====================================================================\033[0m\n");
-		tui_printf("  Saved : %.58s\n", out_chd);
+		tui_printf("  Dir   : %s\n", dir_disp);
+		tui_printf("  File  : %.58s\n", fname);
 		tui_printf("  Opts  : cdzs%s | %u frames/hunk%s\n",
 		           cfg->opts.audio_codec == AUDIO_CODEC_FLAC ? "+cdfl" : " (all)",
 		           cfg->opts.frames_per_hunk,

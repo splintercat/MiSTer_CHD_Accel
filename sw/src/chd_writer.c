@@ -1299,6 +1299,15 @@ static int verify_chd_file(const char *chd_path,
 // Safe Deletion Helper (never deletes a .bin shared by another sibling .cue)
 // ============================================================================
 
+static int same_file_inode(const char *a, const char *b) {
+	if (strcmp(a, b) == 0) return 1;
+	struct stat sa, sb;
+	if (stat(a, &sa) == 0 && stat(b, &sb) == 0) {
+		return (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino);
+	}
+	return 0;
+}
+
 static int bin_referenced_by_other_cue(const cue_disc_t *disc, const char *bin_path) {
 	DIR *d = opendir(disc->base_dir);
 	if (!d) return 1; // err on side of caution: do NOT delete if we cannot scan dir
@@ -1312,13 +1321,13 @@ static int bin_referenced_by_other_cue(const cue_disc_t *disc, const char *bin_p
 		if (nl < 5 || strcasecmp(ent->d_name + nl - 4, ".cue") != 0) continue;
 
 		snprintf(other_path, sizeof(other_path), "%s/%s", disc->base_dir, ent->d_name);
-		if (strcmp(other_path, disc->cue_path) == 0) continue;
+		if (same_file_inode(other_path, disc->cue_path)) continue;
 
 		cue_disc_t other;
 		char dummy_err[128];
 		if (cue_parse(other_path, &other, dummy_err, sizeof(dummy_err)) == 0) {
 			for (int i = 0; i < other.num_files; i++) {
-				if (strcmp(other.files[i].path, bin_path) == 0) {
+				if (same_file_inode(other.files[i].path, bin_path)) {
 					shared = 1;
 					break;
 				}

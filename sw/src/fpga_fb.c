@@ -212,14 +212,25 @@ void fpga_fb_show_cli_progress(accel_backend_t *accel,
 	double ec_p = 100.0 * (double)t->prep_ecc_ns   / (double)conv_ns;
 	double fp_p = 100.0 * (double)t->fpga_wait_ns  / (double)conv_ns;
 
+	int is_verify = (phase && strcmp(phase, "VERIFYING") == 0);
+	uint64_t elapsed_ns = is_verify ? t->verify_ns : conv_ns;
 	double done_mb = (double)done * ((double)t->raw_bytes_in / (double)(total ? total : 1)) / (1024.0 * 1024.0);
-	double speed   = (conv_ns > 1000000ULL) ? (done_mb / ((double)conv_ns / 1e9)) : 0.0;
+	double speed   = (elapsed_ns > 1000000ULL) ? (done_mb / ((double)elapsed_ns / 1e9)) : 0.0;
 
 	fpga_fb_hline(&fb, 2, 4, 72, FB_COL_BCYAN, FB_COL_BG, FB_GLYPH_DHLINE);
-	fpga_fb_printf(&fb, 3, 6, FB_COL_BCYAN, FB_COL_BG,
-	               "%s  |  Cyclone V FPGA v%u.%u (%u lanes + HW SHA-1)",
-	               mode_title ? mode_title : "MiSTer CHD Accelerator",
-	               accel->fpga_ver_maj, accel->fpga_ver_min, accel->fpga_lanes);
+	if (accel->fpga_has_zstd || accel->fpga_has_sha1 || accel->fpga_has_flac) {
+		fpga_fb_printf(&fb, 3, 6, FB_COL_BCYAN, FB_COL_BG,
+		               "%s  |  FPGA v%u.%u (%s%s%s)",
+		               mode_title ? mode_title : "MiSTer CHD Accelerator",
+		               accel->fpga_ver_maj, accel->fpga_ver_min,
+		               accel->fpga_has_zstd ? "Zstd" : "",
+		               accel->fpga_has_flac ? "+FLAC" : "",
+		               accel->fpga_has_sha1 ? "+SHA1" : "");
+	} else {
+		fpga_fb_printf(&fb, 3, 6, FB_COL_BYELLOW, FB_COL_BG,
+		               "%s  |  ARM Software Mode (FPGA Idle)",
+		               mode_title ? mode_title : "MiSTer CHD Accelerator");
+	}
 	fpga_fb_hline(&fb, 4, 4, 72, FB_COL_BCYAN, FB_COL_BG, FB_GLYPH_DHLINE);
 
 	fpga_fb_printf(&fb, 6, 6, FB_COL_GRAY, FB_COL_BG, "Disc [%zu/%zu] :", disc_idx + 1, disc_total ? disc_total : 1);

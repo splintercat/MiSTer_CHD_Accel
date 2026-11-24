@@ -123,38 +123,38 @@ void telemetry_print_report(FILE *out, const char *title, const chd_telemetry_t 
 	double dom_pct = 0.0;
 	const char *dom = telemetry_bottleneck_label(t, &dom_pct);
 
-	fprintf(out, "------------------------------------------------------------\n");
-	fprintf(out, "  Telemetry: %s\n", title);
-	fprintf(out, "------------------------------------------------------------\n");
-	fprintf(out, "  Input -> Output : %.2f MiB -> %.2f MiB (%.1f%% of raw)\n", in_mb, out_mb, ratio);
-	fprintf(out, "  Hunks           : %u total (cdzs=%u, cdfl=%u, self=%u, raw=%u)\n",
+	fprintf(out, "--------------------------------------------------------------------\n");
+	fprintf(out, "  Telemetry: %.55s\n", title);
+	fprintf(out, "--------------------------------------------------------------------\n");
+	fprintf(out, "  Size         : %.2f MiB -> %.2f MiB (%.1f%% of raw)\n", in_mb, out_mb, ratio);
+	fprintf(out, "  Hunks        : %u total (cdzs=%u, cdfl=%u, self=%u, raw=%u)\n",
 	        t->total_hunks, t->hunks_cdzs, t->hunks_cdfl, t->hunks_self, t->hunks_none);
-	fprintf(out, "  Throughput      : %.2f MiB/s (convert=%.2fs, verify=%.2fs, wall=%.2fs)\n",
+	fprintf(out, "  Throughput   : %.2f MiB/s (conv %.1fs, ver %.1fs, wall %.1fs)\n",
 	        speed_mbs, conv_s, (double)t->verify_ns / 1e9, wall_s);
-	fprintf(out, "  Dominant Limit  : %s (%.1f%% of conversion time)\n", dom, dom_pct);
-	fprintf(out, "  Stage Breakdown :\n");
+	fprintf(out, "  Bottleneck   : %s (%.1f%% of conversion time)\n", dom, dom_pct);
+	fprintf(out, "  Breakdown    :\n");
 	if (t->disk_read_bg_ns > 0) {
 		double rbg_s = (double)t->disk_read_bg_ns / 1e9;
 		double rd_mbs = (rbg_s > 0.0) ? (in_mb / rbg_s) : 0.0;
-		fprintf(out, "    Disk Read     : %6.2fs (%5.1f%%)  [bg I/O: %.2fs @ %.1f MiB/s]\n",
+		fprintf(out, "    Disk Read  : %6.2fs (%5.1f%%)  [bg %.1fs @ %.1f MiB/s]\n",
 		        (double)t->disk_read_ns / 1e9, 100.0 * (double)t->disk_read_ns / (double)conv_ns,
 		        rbg_s, rd_mbs);
 	} else {
-		fprintf(out, "    Disk Read     : %6.2fs (%5.1f%%)\n", (double)t->disk_read_ns / 1e9, 100.0 * (double)t->disk_read_ns / (double)conv_ns);
+		fprintf(out, "    Disk Read  : %6.2fs (%5.1f%%)\n", (double)t->disk_read_ns / 1e9, 100.0 * (double)t->disk_read_ns / (double)conv_ns);
 	}
 	if (t->disk_write_bg_ns > 0) {
 		double bg_s = (double)t->disk_write_bg_ns / 1e9;
 		double wr_mbs = (bg_s > 0.0) ? (out_mb / bg_s) : 0.0;
-		fprintf(out, "    Disk Write    : %6.2fs (%5.1f%%)  [bg I/O: %.2fs @ %.1f MiB/s, sync: %.2fs]\n",
+		fprintf(out, "    Disk Write : %6.2fs (%5.1f%%)  [bg %.1fs @ %.1fM/s, sync %.1fs]\n",
 		        (double)t->disk_write_ns / 1e9, 100.0 * (double)t->disk_write_ns / (double)conv_ns,
 		        bg_s, wr_mbs, (double)t->disk_sync_ns / 1e9);
 	} else {
-		fprintf(out, "    Disk Write    : %6.2fs (%5.1f%%)\n", (double)t->disk_write_ns / 1e9, 100.0 * (double)t->disk_write_ns / (double)conv_ns);
+		fprintf(out, "    Disk Write : %6.2fs (%5.1f%%)\n", (double)t->disk_write_ns / 1e9, 100.0 * (double)t->disk_write_ns / (double)conv_ns);
 	}
-	fprintf(out, "    ARM Zstd      : %6.2fs (%5.1f%%)\n", (double)t->zstd_arm_ns   / 1e9, 100.0 * (double)t->zstd_arm_ns   / (double)conv_ns);
-	fprintf(out, "    ARM FLAC      : %6.2fs (%5.1f%%)\n", (double)t->flac_arm_ns   / 1e9, 100.0 * (double)t->flac_arm_ns   / (double)conv_ns);
-	fprintf(out, "    ARM SHA-1     : %6.2fs (%5.1f%%)\n", (double)t->sha1_arm_ns   / 1e9, 100.0 * (double)t->sha1_arm_ns   / (double)conv_ns);
-	fprintf(out, "    ARM ECC/Prep  : %6.2fs (%5.1f%%)\n", (double)t->prep_ecc_ns   / 1e9, 100.0 * (double)t->prep_ecc_ns   / (double)conv_ns);
-	fprintf(out, "    FPGA Wait     : %6.2fs (%5.1f%%)\n", (double)t->fpga_wait_ns  / 1e9, 100.0 * (double)t->fpga_wait_ns  / (double)conv_ns);
-	fprintf(out, "------------------------------------------------------------\n");
+	fprintf(out, "    ARM Zstd   : %6.2fs (%5.1f%%)\n", (double)t->zstd_arm_ns   / 1e9, 100.0 * (double)t->zstd_arm_ns   / (double)conv_ns);
+	fprintf(out, "    ARM FLAC   : %6.2fs (%5.1f%%)\n", (double)t->flac_arm_ns   / 1e9, 100.0 * (double)t->flac_arm_ns   / (double)conv_ns);
+	fprintf(out, "    ARM SHA-1  : %6.2fs (%5.1f%%)\n", (double)t->sha1_arm_ns   / 1e9, 100.0 * (double)t->sha1_arm_ns   / (double)conv_ns);
+	fprintf(out, "    ARM ECC    : %6.2fs (%5.1f%%)\n", (double)t->prep_ecc_ns   / 1e9, 100.0 * (double)t->prep_ecc_ns   / (double)conv_ns);
+	fprintf(out, "    FPGA Wait  : %6.2fs (%5.1f%%)\n", (double)t->fpga_wait_ns  / 1e9, 100.0 * (double)t->fpga_wait_ns  / (double)conv_ns);
+	fprintf(out, "--------------------------------------------------------------------\n");
 }

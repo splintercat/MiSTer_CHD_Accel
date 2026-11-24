@@ -10,6 +10,15 @@
 #include <strings.h>
 #include <sys/stat.h>
 
+static int same_file_path(const char *a, const char *b) {
+	if (strcmp(a, b) == 0) return 1;
+	struct stat sa, sb;
+	if (stat(a, &sa) == 0 && stat(b, &sb) == 0) {
+		return (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino);
+	}
+	return 0;
+}
+
 static int ends_with_ci(const char *s, const char *suffix) {
 	size_t sl = strlen(s), sufl = strlen(suffix);
 	if (sl < sufl) return 0;
@@ -244,10 +253,10 @@ int cue_parse(const char *cue_path, cue_disc_t *disc, char *errbuf, size_t errle
 				return -1;
 			}
 
-			// Deduplicate identical file references
+			// Deduplicate identical file references (handles exFAT case variations via inode)
 			int found_idx = -1;
 			for (int i = 0; i < disc->num_files; i++) {
-				if (strcmp(disc->files[i].path, full_path) == 0) {
+				if (same_file_path(disc->files[i].path, full_path)) {
 					found_idx = i;
 					break;
 				}
@@ -474,7 +483,7 @@ static int scan_walk(const char *dir_path, int recursive, cue_list_t *list) {
 				if (cue_parse(local_cues.paths[c], &tmp_disc, dummy_err, sizeof(dummy_err)) == 0) {
 					for (int f = 0; f < tmp_disc.num_files; f++) {
 						for (size_t k = 0; k < local_isos.count; k++) {
-							if (strcmp(tmp_disc.files[f].path, local_isos.paths[k]) == 0) {
+							if (same_file_path(tmp_disc.files[f].path, local_isos.paths[k])) {
 								iso_owned[k] = 1;
 							}
 						}
