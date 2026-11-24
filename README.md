@@ -1,6 +1,8 @@
 # MiSTer FPGA Hardware-Accelerated CHD (`cdzs`) Converter
 
-A utility for the **MiSTer FPGA** ecosystem — specifically targeting the **Retro Remake SuperStationᵒⁿᵉ + SuperDock** (Cyclone V SE `5CSEBA6U23I7` with built-in **128 MB FPGA BGA SDRAM** and 1 GB HPS DDR3, while remaining compatible with DE10-Nano + 128 MB SDRAM setups) — that converts CD-ROM `.bin`/`.cue` and `.iso` images (single folder or recursive directory trees) and rips physical discs directly from the **SuperDock optical drive** into **CHD v5** files equivalent to `chdman createcd`, using **Zstandard (`cdzs`)** compression by default and offloading compression + SHA-1/CRC-16 hashing to 4 parallel engines in the FPGA.
+A utility for the **MiSTer FPGA** ecosystem — specifically targeting the **Retro Remake SuperStationᵒⁿᵉ + SuperDock** (Cyclone V SE `5CSEBA6U23I7` with built-in **128 MB FPGA BGA SDRAM** and 1 GB HPS DDR3, while remaining compatible with DE10-Nano + 128 MB SDRAM setups) — that converts CD-ROM `.bin`/`.cue` and `.iso` images (single folder or recursive directory trees) and rips physical discs directly from the **SuperDock optical drive** into **CHD v5** files equivalent to `chdman createcd`, using **Zstandard (`cdzs`)** and **FLAC (`cdfl`)** compression with hardware acceleration in the FPGA.
+
+> **Disclosure — AI-Assisted Development:** The SystemVerilog RTL, ARM Linux host engine, scripts, and documentation in this project were developed with substantial AI assistance and iteratively tested, verified, and refined on real **SuperStationᵒⁿᵉ + SuperDock** hardware. Every hardware engine is checked against reference testbenches (`libzstd`, `dr_flac`, NIST SHA-1 / CCITT CRC-16), and every generated `.chd` is verified end-to-end via full `libchdr` read-back decompression + SHA-1 checking before committing (or deleting any source files when `--delete` is enabled).
 
 ## Design Summary
 
@@ -19,6 +21,7 @@ A utility for the **MiSTer FPGA** ecosystem — specifically targeting the **Ret
 
 ```text
 mister-chd-accel/
+├── LICENSE                          # GNU General Public License v3.0
 ├── README.md                        # This file
 ├── .gitmodules                      # Third-party git submodules (zstd, libchdr, flac)
 ├── Makefile                         # Unified targets invoked inside the Docker container
@@ -139,3 +142,14 @@ Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches 
 - **[CHD v5 & Conversion Pipeline](docs/CHD_SPEC_AND_PIPELINE.md)** — Exact `chdman createcd` compatibility spec, `cdzs` hunk framing, CD sector/subcode layout, FLAC vs Zstd audio handling, and crash-safe source deletion.
 - **[Linux Host Tools (Debian / Ubuntu / Mint)](docs/HOST_TOOLS_LINUX.md)** — Docker setup (including Debian, Ubuntu, and Linux Mint `UBUNTU_CODENAME` instructions), Intel installer retrieval, and optional native tools (`chdman`, GTKWave).
 - **[Development Roadmap](docs/DEVELOPMENT_ROADMAP.md)** — Step-by-step engineering milestones and verification gates.
+
+## License & Third-Party Notices
+
+This project is licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for the full text.
+
+### Third-Party Components & Metadata Sources
+- **MiSTer FPGA `sys/` Framework** (`fpga/sys/`) — Copyright © Alexey Melnikov, Till Harbaum, and MiSTer contributors (GPL-3.0 / GPL-2.0-or-later).
+- **[Zstandard (`zstd`)](https://github.com/facebook/zstd)** (`sw/third_party/zstd`) — Dual-licensed under BSD-3-Clause and GPL-2.0.
+- **[`libchdr`](https://github.com/rtissera/libchdr)** (`sw/third_party/libchdr`, including `dr_flac`, `lzma`, `miniz`) — BSD-3-Clause / MIT / Public Domain.
+- **[`libFLAC`](https://github.com/xiph/flac)** (`sw/third_party/flac`) — Xiph.Org BSD-3-Clause license.
+- **Optical Disc Metadata:** Optional online title lookups query the community-maintained [Libretro Redump DAT database](https://github.com/libretro/libretro-database) (for console CD-ROMs), [MusicBrainz](https://musicbrainz.org/) (for Redbook Audio CDs), and [GnuDB](https://gnudb.org/) (Audio CD fallback).

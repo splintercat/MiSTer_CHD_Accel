@@ -9,6 +9,10 @@ fpga/db/
 fpga/incremental_db/
 fpga/output_files/
 fpga/greybox_tmp/
+fpga/build_id.v
+fpga/c5_pin_model_dump.txt
+fpga/jtag.cdf
+fpga/*.qdf
 fpga/*.rpt
 fpga/*.summary
 fpga/*.smsg
