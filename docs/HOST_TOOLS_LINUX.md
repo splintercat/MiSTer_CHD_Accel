@@ -1,6 +1,6 @@
-# Host Tools & Environment Setup (Linux Mint 22.3)
+# Host Tools & Environment Setup (Debian / Ubuntu / Linux Mint)
 
-This guide covers everything you need on **Linux Mint 22.3** (based on Ubuntu 24.04 LTS `noble`) to clone the repo (with submodules), build the self-contained Docker toolchain, simulate RTL, compile Cyclone V `.rbf` bitstreams, and cross-compile the ARM Linux MiSTer binary.
+This guide covers everything you need on **Debian**, **Ubuntu**, **Linux Mint**, or any modern x86_64 Linux host with Docker Engine to clone the repository (with submodules), build the self-contained Docker toolchain, simulate RTL, compile Cyclone V `.rbf` bitstreams, and cross-compile the ARM Linux MiSTer binary.
 
 ---
 
@@ -21,11 +21,39 @@ git submodule update --init --recursive
 
 ---
 
-## 1. Install Docker Engine on Linux Mint 22.3
+## 1. Install Docker Engine
 
-> **Linux Mint Gotcha:** Docker's official Ubuntu instructions use `$VERSION_CODENAME` from `/etc/os-release`, which evaluates to Mint's codename instead of Ubuntu's! On Linux Mint 22.x, always use **`UBUNTU_CODENAME`** (`noble`).
+### Ubuntu (22.04 LTS / 24.04 LTS+)
 
-Run the following on your Linux Mint 22.3 machine:
+```bash
+# 1. Remove any conflicting distro docker packages
+sudo apt-get remove -y docker.io docker-doc docker-compose docker-compose-v2 podman-docker containerd runc || true
+
+# 2. Install prerequisites
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg
+
+# 3. Add Docker's official GPG key
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+
+# 4. Add Docker's Ubuntu repository
+. /etc/os-release
+echo \
+  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
+  ${VERSION_CODENAME} stable" | \
+  sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+# 5. Install Docker Engine & Buildx
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+# 6. Allow running docker without sudo (log out & back in after running this)
+sudo usermod -aG docker "$USER"
+```
+
+### Debian (12 Bookworm / 13 Trixie)
 
 ```bash
 # 1. Remove any conflicting distro docker packages
@@ -37,14 +65,14 @@ sudo apt-get install -y ca-certificates curl gnupg
 
 # 3. Add Docker's official GPG key
 sudo install -m 0755 -d /etc/apt/keyrings
-curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+curl -fsSL https://download.docker.com/linux/debian/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
 sudo chmod a+r /etc/apt/keyrings/docker.gpg
 
-# 4. Add Docker repository using UBUNTU_CODENAME (noble on Mint 22.3)
+# 4. Add Docker's Debian repository
 . /etc/os-release
 echo \
-  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
-  ${UBUNTU_CODENAME} stable" | \
+  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian \
+  ${VERSION_CODENAME} stable" | \
   sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
 
 # 5. Install Docker Engine & Buildx
@@ -55,7 +83,23 @@ sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plug
 sudo usermod -aG docker "$USER"
 ```
 
-Verify Docker works after logging out and back in:
+### Linux Mint (21.x / 22.x)
+
+> **Linux Mint Gotcha:** Docker's official Ubuntu instructions use `$VERSION_CODENAME` from `/etc/os-release`, which evaluates to Mint's codename (e.g. `xia` / `wilma` / `zena`) instead of Ubuntu's! On Linux Mint 21.x/22.x, follow the **Ubuntu** steps above, replacing `${VERSION_CODENAME}` in step 4 with **`${UBUNTU_CODENAME}`** (e.g. `noble` on Mint 22.x):
+>
+> ```bash
+> . /etc/os-release
+> echo \
+>   "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
+>   ${UBUNTU_CODENAME} stable" | \
+>   sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+> ```
+>
+> *(If you are on **LMDE** — Linux Mint Debian Edition — follow the **Debian** section above using `${DEBIAN_CODENAME}` instead of `${VERSION_CODENAME}`.)*
+
+### Verify Docker
+
+After logging out and back in so your `docker` group membership takes effect:
 ```bash
 docker --version
 docker run --rm hello-world
@@ -87,9 +131,9 @@ The MiSTer FPGA project standardizes on **Intel Quartus Prime Lite 17.0.2** (`17
 
 ---
 
-## 3. Recommended Native Host Tools on Linux Mint 22.3
+## 3. Recommended Native Host Tools (Debian / Ubuntu / Linux Mint)
 
-While all compilation and RTL simulation run cleanly inside Docker, installing these lightweight native tools on Linux Mint 22.3 improves day-to-day productivity:
+While all FPGA compilation, ARM cross-compilation, and RTL simulation run cleanly inside Docker, installing these lightweight native tools on your Linux host improves day-to-day productivity:
 
 ```bash
 sudo apt-get update
@@ -104,19 +148,19 @@ sudo apt-get install -y \
 
 | Tool | Why It Helps on the Host |
 | :--- | :--- |
-| **`mame-tools` (`chdman`)** | Golden reference tool! Run `chdman verify -i out.chd` and `chdman info -i out.chd` on Linux Mint to validate every CHD generated by simulation or MiSTer. |
+| **`mame-tools` (`chdman`)** | Golden reference tool! Run `chdman verify -i out.chd` and `chdman info -i out.chd` on your host to validate every CHD generated by simulation or MiSTer. |
 | **`gtkwave`** | Inspect `.vcd` / `.fst` simulation waveforms generated by Verilator / Icarus Verilog inside Docker. |
 | **`zstd`** | Quickly verify raw RFC 8878 Zstd frames emitted by RTL testbenches (`zstd -t frame.zst`). |
-| **`openssh-client` / `rsync`** | Used by `./scripts/build.sh deploy <mister-ip>` to push updated `.rbf` and ARM binaries directly to your DE10-Nano. |
+| **`openssh-client` / `rsync`** | Used by `./scripts/build.sh deploy <mister-host>` to push updated `.rbf` and ARM binaries directly to your SuperStationᵒⁿᵉ / DE10-Nano. |
 
 ### Optional Editor Setup
-- **VS Code** on Linux Mint with the **TerosHDL** or **Verilog-HDL/SystemVerilog** + **C/C++** extensions provides fast linting and navigation while `./scripts/build.sh` handles all builds inside Docker.
+- **VS Code** with the **TerosHDL** or **Verilog-HDL/SystemVerilog** + **C/C++** extensions provides fast linting and navigation while `./scripts/build.sh` handles all builds inside Docker.
 
 ---
 
 ## 4. What Lives Inside the Docker Container
 
-The self-contained `docker/Dockerfile` installs everything needed so builds are 100% reproducible regardless of host OS upgrades:
+The self-contained `docker/Dockerfile` installs everything needed so builds are 100% reproducible regardless of host distro or OS upgrades:
 
 - **Base OS:** `ubuntu:18.04` (native compatibility with Quartus 17.0.2 legacy 32/64-bit shared libraries like `libpng12` and `libncurses5`)
 - **FPGA Toolchain:** Intel Quartus Prime Lite `17.0.2.602` + Cyclone V device files (`quartus_sh`, `quartus_map`, `quartus_fit`, `quartus_asm`, `quartus_sta`, `quartus_cpf`)

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # build.sh - Docker-powered build & deploy script for mister-chd-accel
-# Host OS: Linux Mint 22.3 (or any Linux with Docker Engine + BuildKit)
+# Host OS: Debian / Ubuntu / Linux Mint (or any Linux with Docker Engine + BuildKit)
 # =============================================================================
 set -euo pipefail
 
@@ -61,7 +61,7 @@ EOF
 
 require_docker() {
     if ! command -v docker >/dev/null 2>&1; then
-        err "Docker is not installed. See docs/HOST_TOOLS_MINT.md for Linux Mint 22.3 installation steps."
+        err "Docker is not installed. See docs/HOST_TOOLS_LINUX.md for Debian/Ubuntu/Linux Mint installation steps."
         exit 1
     fi
     if ! docker info >/dev/null 2>&1; then
@@ -166,7 +166,7 @@ docker_exec() {
     local jobs="${JOBS:-$(nproc)}"
 
     # Run as host UID:GID so generated .rbf, binaries, and sim artifacts
-    # are owned by your Linux Mint user (never root).
+    # are owned by your Linux host user (never root).
     docker run --rm \
         "${tty_flags[@]}" \
         --ulimit nofile=65536:65536 \

@@ -13,7 +13,7 @@ A utility for the **MiSTer FPGA** ecosystem — specifically targeting the **Ret
 | **SuperDock Ripping** | Direct `/dev/sr0` → FPGA → `.chd` streaming (no temp `.bin`), console auto-ID (PSX, Saturn, MegaCD, TGFX16-CD, NeoGeo-CD, 3DO, CD-i) + Audio CD metadata (CD-Text, MusicBrainz DiscID/TOC, GnuDB → `AudioCD/Artist - Album`), online Redump lookup + local cache, per-game subfolder placement |
 | **Safe Deletion** | Optional deletion of `.cue`/`.bin`/`.iso` files **only after** atomic write + full read-back CHD verification passes |
 | **HDL & Simulation** | SystemVerilog / Verilog with **Verilator** + **Icarus Verilog** golden-vector testbenches against reference `zstd` / `chdman` |
-| **Build Environment** | Self-contained **Docker** image (Intel Quartus Prime Lite **17.0.2**, Cyclone V support, ARMv7 `gnueabihf` cross-compiler, Verilator, Icarus Verilog) built and invoked from **Linux Mint 22.3** |
+| **Build Environment** | Self-contained **Docker** image (Intel Quartus Prime Lite **17.0.2**, Cyclone V support, ARMv7 `gnueabihf` cross-compiler, Verilator, Icarus Verilog) built and invoked from **Linux** (Debian, Ubuntu, Linux Mint, etc.) |
 
 ## Repository Layout
 
@@ -29,17 +29,17 @@ mister-chd-accel/
 ├── docs/
 │   ├── ARCHITECTURE.md              # Cyclone V hardware/software co-design, DMA, Zstd RTL & resource budget
 │   ├── CHD_SPEC_AND_PIPELINE.md     # Exact CHD v5 / cdzs / cdfl / SHA-1 format & safe deletion rules
-│   ├── HOST_TOOLS_MINT.md           # Linux Mint 22.3 setup (Docker, Quartus downloads, host debug tools)
+│   ├── HOST_TOOLS_LINUX.md          # Linux host setup (Debian/Ubuntu/Mint Docker, Quartus downloads, debug tools)
 │   └── DEVELOPMENT_ROADMAP.md       # Phased milestones from passthrough .rbf to parallel Zstd hardware
 ├── scripts/
-│   └── build.sh                     # Linux Mint wrapper script for Docker build, FPGA compile, sim, ARM, deploy
+│   └── build.sh                     # Linux wrapper script for Docker build, FPGA compile, sim, ARM, deploy
 ├── fpga/                            # Quartus project (.qpf/.qsf), MiSTer sys/ wrapper, SystemVerilog RTL
 ├── sim/                             # Verilator / Icarus Verilog testbenches and golden vectors
 └── sw/                              # ARM Linux C host engine, TUI, CUE/ISO parser, optical ripper, MiSTer scripts
     └── third_party/                 # Git submodules: zstd (v1.5.7), libchdr, flac (1.4.3)
 ```
 
-## Quick Start (Linux Mint 22.3)
+## Quick Start (Debian / Ubuntu / Linux Mint)
 
 1. **Clone the repository with its Git submodules** (`zstd`, `libchdr`, and `flac` under `sw/third_party/`):
    ```bash
@@ -50,7 +50,7 @@ mister-chd-accel/
    ```bash
    git submodule update --init --recursive
    ```
-2. **Install Docker on Linux Mint 22.3**: Follow [docs/HOST_TOOLS_MINT.md](docs/HOST_TOOLS_MINT.md) to set up Docker Engine.
+2. **Install Docker on your Linux host**: Follow [docs/HOST_TOOLS_LINUX.md](docs/HOST_TOOLS_LINUX.md) to set up Docker Engine (Debian, Ubuntu, and Linux Mint instructions included).
 3. **Download the 3 Intel Quartus Prime Lite 17.0.2 installers** into `docker/installers/`:
    - Sign in to your free Intel/Altera account at the [Quartus Prime Lite 17.0 for Linux Download Page](https://www.intel.com/content/www/us/en/software-kit/665980/quartus-prime-lite-edition-design-software-version-17-0-for-linux.html).
    - Once signed in, download these exact 3 files (~3.7 GB total) from the **Individual Files** and **Updates** tabs (or click the direct links below while signed in) and place them in `docker/installers/`:
@@ -137,5 +137,5 @@ Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches 
 
 - **[System & FPGA Architecture](docs/ARCHITECTURE.md)** — How the Scripts-menu TUI keeps HDMI alive while loading the `.rbf`, HPS-to-FPGA bridge & DDR3 DMA design, Cyclone V LE/BRAM budget, parallel Zstd RTL microarchitecture, and hardware SHA-1 offload.
 - **[CHD v5 & Conversion Pipeline](docs/CHD_SPEC_AND_PIPELINE.md)** — Exact `chdman createcd` compatibility spec, `cdzs` hunk framing, CD sector/subcode layout, FLAC vs Zstd audio handling, and crash-safe source deletion.
-- **[Linux Mint 22.3 Host Tools](docs/HOST_TOOLS_MINT.md)** — Docker setup (handling Mint 22.3's Ubuntu `noble` base), Intel installer retrieval, and optional native tools (`chdman`, GTKWave).
+- **[Linux Host Tools (Debian / Ubuntu / Mint)](docs/HOST_TOOLS_LINUX.md)** — Docker setup (including Debian, Ubuntu, and Linux Mint `UBUNTU_CODENAME` instructions), Intel installer retrieval, and optional native tools (`chdman`, GTKWave).
 - **[Development Roadmap](docs/DEVELOPMENT_ROADMAP.md)** — Step-by-step engineering milestones and verification gates.

@@ -168,6 +168,43 @@ run_probe() {
     fi
 }
 
+usage_converter() {
+    cat <<EOF
+Usage: $(basename "$0") [options] [target_folder_or_file]
+
+MiSTer FPGA Hardware-Accelerated CUE / BIN / ISO -> CHD v5 Converter
+
+Modes:
+  (no arguments)         Launch interactive Batch Converter HDMI/Console TUI
+  --ui-home              Launch TUI on Neutral Home page (Ripper + Converter)
+  --cli <path>           Non-interactive CLI conversion of a folder, .cue, or .iso
+  --probe                Load chd_accel.rbf (if needed) and run FPGA hardware self-test
+
+Conversion Options:
+  -r, --recursive        Recursively scan subdirectories for .cue and .iso files (default)
+  --no-recursive         Scan only the specified target directory
+  --audio flac|zstd      Audio track codec: flac (cdfl, FPGA HW default) or zstd (cdzs)
+  --hunk-frames 8|4      Frames per hunk: 8 (19.6 KiB, default) or 4 (9.8 KiB, fast-seek)
+  --level <1..9>         Zstd compression level when running in ARM SW mode (default: 3)
+  --delete               Delete original .bin/.cue/.iso ONLY after full libchdr verify passes
+  --overwrite            Overwrite existing .chd files (default: skip existing)
+  --no-verify            Skip libchdr read-back verification (ignored if --delete is set)
+  --sw                   Force ARM software engine (skip Cyclone V FPGA offload)
+
+Core Lifecycle:
+  --restore-menu         Restore MiSTer menu.rbf on exit (default in --cli mode)
+  --keep-core            Keep chd_accel.rbf loaded after exit
+  -h, --help             Show this help
+
+For SuperDock optical disc ripping, see: chd_ripper.sh --help
+EOF
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    usage_converter
+    exit 0
+fi
+
 if [[ "${1:-}" == "--probe" ]]; then
     shift
     run_probe "$@"
@@ -197,7 +234,11 @@ for arg in "$@"; do
         --keep-core)
             KEEP_CORE=1
             ;;
-        --sw|-h|--help|--rip-info)
+        -h|--help)
+            usage_converter
+            exit 0
+            ;;
+        --sw|--rip-info)
             USE_FPGA=0
             PASS_ARGS+=("${arg}")
             ;;

@@ -15,6 +15,50 @@
 # =============================================================================
 set -euo pipefail
 
+usage_ripper() {
+    cat <<EOF
+Usage: $(basename "$0") [options]
+
+MiSTer SuperDock Optical Disc Ripper (CD-ROM / Audio CD -> CHD v5)
+
+Modes:
+  (no arguments)         Launch interactive SuperDock Ripper HDMI/Console TUI
+  --rip                  Rip inserted disc directly to .chd (default when options are passed)
+  --rip-info             Identify inserted disc (system, title, tracks, output path) without ripping
+
+Rip Destination & Lookup:
+  --device <dev>         Optical drive device (default: /dev/sr0)
+  --drive <drv>          Rip to a specific drive root + auto <System> folder
+                         (e.g. usb0..usb5, fat/sd, cifs, network, or /media/usb0)
+  --dest <dir>           Rip to an explicit folder (skips auto <System> subfolder)
+                         (default: MiSTer priority usb0..5 -> network -> fat/cifs -> fat)
+  --name <title>         Override disc title (skips Redump / MusicBrainz lookup)
+  --offline              Skip online Redump / MusicBrainz lookup (header / CD-Text / cache only)
+  --eject                Eject optical disc tray after verified rip completes
+
+Encoding & Safety:
+  --audio flac|zstd      Audio track codec: flac (cdfl, FPGA HW default) or zstd (cdzs)
+  --hunk-frames 8|4      Frames per hunk: 8 (19.6 KiB, default) or 4 (9.8 KiB, fast-seek)
+  --overwrite            Overwrite existing .chd file (default: skip if already exists)
+  --no-verify            Skip libchdr read-back verification after ripping
+  --sw                   Force ARM software engine (skip Cyclone V FPGA offload)
+
+Core Lifecycle:
+  --restore-menu         Restore MiSTer menu.rbf on exit (default in CLI rip mode)
+  --keep-core            Keep chd_accel.rbf loaded after exit
+  -h, --help             Show this help
+
+For CUE / BIN / ISO batch conversion, see: chd_converter.sh --help
+EOF
+}
+
+for arg in "$@"; do
+    if [[ "${arg}" == "-h" || "${arg}" == "--help" ]]; then
+        usage_ripper
+        exit 0
+    fi
+done
+
 CONVERTER_SCRIPT="/media/fat/Scripts/chd_converter.sh"
 if [[ ! -x "${CONVERTER_SCRIPT}" ]]; then
     CONVERTER_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/chd_converter.sh"

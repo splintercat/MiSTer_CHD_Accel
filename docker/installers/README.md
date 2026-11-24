@@ -16,4 +16,4 @@ Intel/Altera requires signing in to a free account to download legacy Quartus 17
 ## Notes
 - These installer binaries are **ignored by `.gitignore`** so they are never accidentally committed to git.
 - `docker/Dockerfile` mounts this directory via Docker BuildKit (`--mount=type=bind`), so the ~3.7 GB installer files are **not** stored inside the final Docker image.
-- Once the Docker image is built (`./scripts/build.sh image`), you may archive or remove the files in this directory if you need to reclaim disk space on Linux Mint.
+- Once the Docker image is built (`./scripts/build.sh image`), you may archive or remove the files in this directory if you need to reclaim disk space on your Linux host.
