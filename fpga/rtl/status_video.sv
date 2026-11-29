@@ -129,32 +129,32 @@ module status_video (
         bg = 4'd0;  // dark slate navy
 
         // Top & bottom double horizontal divider bars
-        if ((row == 5'd3 || row == 5'd7 || row == 5'd21 || row == 5'd25) &&
+        if ((row == 5'd2 || row == 5'd6 || row == 5'd18 || row == 5'd26) &&
             col >= 7'd6 && col <= 7'd73) begin
             ch = 8'h04; // double horizontal bar
             fg = 4'd14; // bright cyan
         end
 
-        // Row 5: Title Banner
-        if (row == 5'd5) begin
+        // Row 4: Title Banner
+        if (row == 5'd4) begin
             fg = 4'd14; // bright cyan
             case (col)
-                7'd16: ch = "M"; 7'd17: ch = "i"; 7'd18: ch = "S"; 7'd19: ch = "T";
-                7'd20: ch = "e"; 7'd21: ch = "r"; 7'd22: ch = " "; 7'd23: ch = "F";
-                7'd24: ch = "P"; 7'd25: ch = "G"; 7'd26: ch = "A"; 7'd27: ch = " ";
-                7'd28: ch = "C"; 7'd29: ch = "H"; 7'd30: ch = "D"; 7'd31: ch = " ";
-                7'd32: ch = "("; 7'd33: ch = "c"; 7'd34: ch = "d"; 7'd35: ch = "z";
-                7'd36: ch = "s"; 7'd37: ch = ")"; 7'd38: ch = " "; 7'd39: ch = "A";
-                7'd40: ch = "c"; 7'd41: ch = "c"; 7'd42: ch = "e"; 7'd43: ch = "l";
-                7'd44: ch = "e"; 7'd45: ch = "r"; 7'd46: ch = "a"; 7'd47: ch = "t";
-                7'd48: ch = "o"; 7'd49: ch = "r"; 7'd50: ch = " "; 7'd51: ch = "v";
-                7'd52: ch = "1"; 7'd53: ch = "."; 7'd54: ch = "5";
+                7'd20: ch = "M"; 7'd21: ch = "i"; 7'd22: ch = "S"; 7'd23: ch = "T";
+                7'd24: ch = "e"; 7'd25: ch = "r"; 7'd26: ch = " "; 7'd27: ch = "F";
+                7'd28: ch = "P"; 7'd29: ch = "G"; 7'd30: ch = "A"; 7'd31: ch = " ";
+                7'd32: ch = "C"; 7'd33: ch = "H"; 7'd34: ch = "D"; 7'd35: ch = " ";
+                7'd36: ch = "("; 7'd37: ch = "c"; 7'd38: ch = "d"; 7'd39: ch = "z";
+                7'd40: ch = "s"; 7'd41: ch = ")"; 7'd42: ch = " "; 7'd43: ch = "A";
+                7'd44: ch = "c"; 7'd45: ch = "c"; 7'd46: ch = "e"; 7'd47: ch = "l";
+                7'd48: ch = "e"; 7'd49: ch = "r"; 7'd50: ch = "a"; 7'd51: ch = "t";
+                7'd52: ch = "o"; 7'd53: ch = "r"; 7'd54: ch = " "; 7'd55: ch = "v";
+                7'd56: ch = "1"; 7'd57: ch = "."; 7'd58: ch = "5";
                 default: ;
             endcase
         end
 
-        // Row 9: Hardware specs
-        if (row == 5'd9) begin
+        // Row 8: Hardware specs
+        if (row == 5'd8) begin
             fg = 4'd15; // bright white
             case (col)
                 7'd10: ch = "H"; 7'd11: ch = "a"; 7'd12: ch = "r"; 7'd13: ch = "d";
@@ -174,9 +174,9 @@ module status_video (
             endcase
         end
 
-        // Row 11: FPGA Status
-        if (row == 5'd11) begin
-            fg = (col >= 7'd21) ? (act ? 4'd10 : 4'd11) : 4'd7;
+        // Row 10: FPGA Status
+        if (row == 5'd10) begin
+            fg = (col >= 7'd21 && col <= 7'd26) ? (act ? 4'd10 : 4'd11) : 4'd7;
             case (col)
                 7'd10: ch = "S"; 7'd11: ch = "t"; 7'd12: ch = "a"; 7'd13: ch = "t";
                 7'd14: ch = "u"; 7'd15: ch = "s"; 7'd16: ch = " "; 7'd17: ch = " ";
@@ -184,12 +184,20 @@ module status_video (
                 7'd21: ch = act ? "A" : "R"; 7'd22: ch = act ? "C" : "E";
                 7'd23: ch = act ? "T" : "A"; 7'd24: ch = act ? "I" : "D";
                 7'd25: ch = act ? "V" : "Y"; 7'd26: ch = act ? "E" : " ";
+                7'd28: ch = act ? " " : "("; 7'd29: ch = act ? " " : "w"; 7'd30: ch = act ? " " : "a";
+                7'd31: ch = act ? " " : "i"; 7'd32: ch = act ? " " : "t"; 7'd33: ch = act ? " " : "i";
+                7'd34: ch = act ? " " : "n"; 7'd35: ch = act ? " " : "g"; 7'd36: ch = act ? " " : " ";
+                7'd37: ch = act ? " " : "f"; 7'd38: ch = act ? " " : "o"; 7'd39: ch = act ? " " : "r";
+                7'd40: ch = act ? " " : " "; 7'd41: ch = act ? " " : "A"; 7'd42: ch = act ? " " : "R";
+                7'd43: ch = act ? " " : "M"; 7'd44: ch = act ? " " : " "; 7'd45: ch = act ? " " : "h";
+                7'd46: ch = act ? " " : "o"; 7'd47: ch = act ? " " : "s"; 7'd48: ch = act ? " " : "t";
+                7'd49: ch = act ? " " : ")";
                 default: ;
             endcase
         end
 
-        // Row 13: OSD Rip Drive (status[2:1])
-        if (row == 5'd13) begin
+        // Row 12: OSD Rip Drive (status[2:1])
+        if (row == 5'd12) begin
             fg = (col >= 7'd21) ? 4'd11 : 4'd7;
             case (col)
                 7'd10: ch = "R"; 7'd11: ch = "i"; 7'd12: ch = "p"; 7'd13: ch = " ";
@@ -212,8 +220,8 @@ module status_video (
             endcase
         end
 
-        // Row 15: OSD Audio Codec (status[3]) & Hunk Size (status[4])
-        if (row == 5'd15) begin
+        // Row 14: OSD Audio Codec (status[3]) & Hunk Size (status[4])
+        if (row == 5'd14) begin
             fg = (col >= 7'd21) ? 4'd11 : 4'd7;
             case (col)
                 7'd10: ch = "A"; 7'd11: ch = "u"; 7'd12: ch = "d"; 7'd13: ch = "i";
@@ -229,8 +237,8 @@ module status_video (
             endcase
         end
 
-        // Row 17: OSD Eject (status[5]) & Delete (status[6])
-        if (row == 5'd17) begin
+        // Row 16: OSD Eject (status[5]) & Delete (status[6])
+        if (row == 5'd16) begin
             fg = (col >= 7'd21) ? (osd[6] ? 4'd9 : 4'd11) : 4'd7;
             case (col)
                 7'd10: ch = "E"; 7'd11: ch = "j"; 7'd12: ch = "e"; 7'd13: ch = "c";
@@ -248,23 +256,67 @@ module status_video (
             endcase
         end
 
-        // Row 23: Usage hint
-        if (row == 5'd23) begin
-            fg = 4'd10; // bright green
+        // Row 20: Scripts menu launch hint
+        if (row == 5'd20) begin
+            fg = (col >= 7'd21) ? 4'd10 : 4'd7; // label gray, Scripts hint bright green
             case (col)
-                7'd10: ch = "R"; 7'd11: ch = "u"; 7'd12: ch = "n"; 7'd13: ch = " ";
-                7'd14: ch = "S"; 7'd15: ch = "c"; 7'd16: ch = "r"; 7'd17: ch = "i";
-                7'd18: ch = "p"; 7'd19: ch = "t"; 7'd20: ch = "s"; 7'd21: ch = " ";
-                7'd22: ch = "-"; 7'd23: ch = ">"; 7'd24: ch = " "; 7'd25: ch = "c";
-                7'd26: ch = "h"; 7'd27: ch = "d"; 7'd28: ch = "_"; 7'd29: ch = "c";
-                7'd30: ch = "o"; 7'd31: ch = "n"; 7'd32: ch = "v"; 7'd33: ch = "e";
-                7'd34: ch = "r"; 7'd35: ch = "t"; 7'd36: ch = "e"; 7'd37: ch = "r";
-                7'd38: ch = " "; 7'd39: ch = "o"; 7'd40: ch = "r"; 7'd41: ch = " ";
-                7'd42: ch = "S"; 7'd43: ch = "S"; 7'd44: ch = "H"; 7'd45: ch = " ";
-                7'd46: ch = "-"; 7'd47: ch = "-"; 7'd48: ch = "c"; 7'd49: ch = "l";
-                7'd50: ch = "i"; 7'd51: ch = " "; 7'd52: ch = "/"; 7'd53: ch = " ";
-                7'd54: ch = "-"; 7'd55: ch = "-"; 7'd56: ch = "r"; 7'd57: ch = "i";
-                7'd58: ch = "p";
+                7'd10: ch = "L"; 7'd11: ch = "a"; 7'd12: ch = "u"; 7'd13: ch = "n";
+                7'd14: ch = "c"; 7'd15: ch = "h"; 7'd16: ch = " "; 7'd17: ch = "U";
+                7'd18: ch = "I"; 7'd19: ch = ":"; 7'd20: ch = " "; 7'd21: ch = "S";
+                7'd22: ch = "c"; 7'd23: ch = "r"; 7'd24: ch = "i"; 7'd25: ch = "p";
+                7'd26: ch = "t"; 7'd27: ch = "s"; 7'd28: ch = " "; 7'd29: ch = "-";
+                7'd30: ch = ">"; 7'd31: ch = " "; 7'd32: ch = "c"; 7'd33: ch = "h";
+                7'd34: ch = "d"; 7'd35: ch = "_"; 7'd36: ch = "c"; 7'd37: ch = "o";
+                7'd38: ch = "n"; 7'd39: ch = "v"; 7'd40: ch = "e"; 7'd41: ch = "r";
+                7'd42: ch = "t"; 7'd43: ch = "e"; 7'd44: ch = "r"; 7'd45: ch = " ";
+                7'd46: ch = "o"; 7'd47: ch = "r"; 7'd48: ch = " "; 7'd49: ch = "c";
+                7'd50: ch = "h"; 7'd51: ch = "d"; 7'd52: ch = "_"; 7'd53: ch = "r";
+                7'd54: ch = "i"; 7'd55: ch = "p"; 7'd56: ch = "p"; 7'd57: ch = "e";
+                7'd58: ch = "r";
+                default: ;
+            endcase
+        end
+
+        // Row 22: Direct _Utility watcher note
+        if (row == 5'd22) begin
+            fg = 4'd11; // bright yellow
+            case (col)
+                7'd10: ch = "D"; 7'd11: ch = "i"; 7'd12: ch = "r"; 7'd13: ch = "e";
+                7'd14: ch = "c"; 7'd15: ch = "t"; 7'd16: ch = " "; 7'd17: ch = "_";
+                7'd18: ch = "U"; 7'd19: ch = "t"; 7'd20: ch = "i"; 7'd21: ch = "l";
+                7'd22: ch = "i"; 7'd23: ch = "t"; 7'd24: ch = "y"; 7'd25: ch = " ";
+                7'd26: ch = "U"; 7'd27: ch = "I"; 7'd28: ch = " "; 7'd29: ch = "r";
+                7'd30: ch = "e"; 7'd31: ch = "q"; 7'd32: ch = "u"; 7'd33: ch = "i";
+                7'd34: ch = "r"; 7'd35: ch = "e"; 7'd36: ch = "s"; 7'd37: ch = " ";
+                7'd38: ch = "w"; 7'd39: ch = "a"; 7'd40: ch = "t"; 7'd41: ch = "c";
+                7'd42: ch = "h"; 7'd43: ch = "e"; 7'd44: ch = "r"; 7'd45: ch = " ";
+                7'd46: ch = "("; 7'd47: ch = "r"; 7'd48: ch = "u"; 7'd49: ch = "n";
+                7'd50: ch = " "; 7'd51: ch = "o"; 7'd52: ch = "n"; 7'd53: ch = "c";
+                7'd54: ch = "e"; 7'd55: ch = " "; 7'd56: ch = "o"; 7'd57: ch = "v";
+                7'd58: ch = "e"; 7'd59: ch = "r"; 7'd60: ch = " "; 7'd61: ch = "S";
+                7'd62: ch = "S"; 7'd63: ch = "H"; 7'd64: ch = ")"; 7'd65: ch = ":";
+                default: ;
+            endcase
+        end
+
+        // Row 24: Watcher install command
+        if (row == 5'd24) begin
+            fg = 4'd15; // bright white
+            case (col)
+                7'd12: ch = "/"; 7'd13: ch = "m"; 7'd14: ch = "e"; 7'd15: ch = "d";
+                7'd16: ch = "i"; 7'd17: ch = "a"; 7'd18: ch = "/"; 7'd19: ch = "f";
+                7'd20: ch = "a"; 7'd21: ch = "t"; 7'd22: ch = "/"; 7'd23: ch = "S";
+                7'd24: ch = "c"; 7'd25: ch = "r"; 7'd26: ch = "i"; 7'd27: ch = "p";
+                7'd28: ch = "t"; 7'd29: ch = "s"; 7'd30: ch = "/"; 7'd31: ch = ".";
+                7'd32: ch = "c"; 7'd33: ch = "h"; 7'd34: ch = "d"; 7'd35: ch = "_";
+                7'd36: ch = "a"; 7'd37: ch = "c"; 7'd38: ch = "c"; 7'd39: ch = "e";
+                7'd40: ch = "l"; 7'd41: ch = "/"; 7'd42: ch = "c"; 7'd43: ch = "h";
+                7'd44: ch = "d"; 7'd45: ch = "_"; 7'd46: ch = "w"; 7'd47: ch = "a";
+                7'd48: ch = "t"; 7'd49: ch = "c"; 7'd50: ch = "h"; 7'd51: ch = "e";
+                7'd52: ch = "r"; 7'd53: ch = "."; 7'd54: ch = "s"; 7'd55: ch = "h";
+                7'd56: ch = " "; 7'd57: ch = "-"; 7'd58: ch = "-"; 7'd59: ch = "i";
+                7'd60: ch = "n"; 7'd61: ch = "s"; 7'd62: ch = "t"; 7'd63: ch = "a";
+                7'd64: ch = "l"; 7'd65: ch = "l";
                 default: ;
             endcase
         end

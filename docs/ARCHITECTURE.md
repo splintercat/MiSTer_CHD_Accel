@@ -24,7 +24,7 @@ Standard MiSTer `.rbf` cores cannot directly traverse directories, create new `.
 
 Conversely, the DE10-Nano's HDMI transmitter (ADV7513) is physically wired to the **FPGA**, not the ARM HPS. When you open MiSTer's **Scripts** menu, `Main_MiSTer` suspends its OSD and displays the Linux framebuffer (`/dev/fb0` / `/dev/tty1`) through the currently loaded `menu.rbf` core's `sys/` video pipeline.
 
-Therefore, our system uses a **hybrid co-design**:
+Therefore, the system uses a **hybrid co-design**:
 
 ```mermaid
 flowchart LR
