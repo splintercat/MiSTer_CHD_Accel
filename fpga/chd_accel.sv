@@ -202,9 +202,9 @@ assign DDRAM_CLK = clk_accel;
 chd_accel_dma #(
 	.MAILBOX_WORD_BASE(29'h0600_0000), // Physical DDR3 0x3000_0000
 	.VER_MAJ          (8'd1),
-	.VER_MIN          (8'd5),
+	.VER_MIN          (8'd6),
 	.NUM_LANES        (4),
-	.CAPS_FLAGS       (8'h1F),
+	.CAPS_FLAGS       (8'h3F),
 	.POLL_INTERVAL    (16'd128)
 ) accel_dma (
 	.clk             (clk_accel),

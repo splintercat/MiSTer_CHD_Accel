@@ -9,4 +9,7 @@ This directory will hold the DE10-Nano ARMv7 (`arm-linux-gnueabihf`) companion s
   - Controller + keyboard HDMI TUI (`/dev/fb0` + `/dev/input/event*`)
   - Atomic `.chd.tmp` → `libchdr` read-back verify → `rename()` → safe source deletion
 
-Cross-compile inside the container via `./scripts/build.sh arm`.
+Build and deploy workflow:
+- `./scripts/build.sh arm` — Cross-compile ARM binaries inside Docker and automatically stage `dist/`
+- `./scripts/build.sh package` — Re-stage `dist/` after script-only edits (no recompile needed)
+- `./scripts/build.sh deploy <mister-host>` — Push `dist/` to MiSTer over SSH

@@ -31,8 +31,9 @@ static constexpr uint32_t WORD_VID_BASE     = 35328U;
 
 static constexpr uint32_t CMD_PING_XOR      = 0x00000001U;
 static constexpr uint32_t CMD_ADD_ONE       = 0x00000002U;
-static constexpr uint32_t CMD_ZSTD_BATCH    = 0x00000010U;
-static constexpr uint32_t CMD_SHA1_INIT     = 0x00000020U;
+static constexpr uint32_t CMD_ZSTD_BATCH     = 0x00000010U;
+static constexpr uint32_t CMD_ZSTD_SHA_BATCH = 0x00000011U;
+static constexpr uint32_t CMD_SHA1_INIT      = 0x00000020U;
 static constexpr uint32_t CMD_SHA1_UPDATE   = 0x00000021U;
 static constexpr uint32_t CMD_SHA1_FINAL    = 0x00000022U;
 static constexpr uint32_t CMD_VIDEO_WRITE   = 0x00000030U;
@@ -207,7 +208,7 @@ int main(int argc, char **argv) {
     uint8_t  lanes = (uint8_t)((ident >> 40) & 0xFF);
     uint8_t  vmin  = (uint8_t)((ident >> 48) & 0xFF);
     uint8_t  vmaj  = (uint8_t)((ident >> 56) & 0xFF);
-    if (magic != 0x4348445AU || vmaj != 1 || vmin != 5 || lanes != 4 || caps != 0x1F) {
+    if (magic != 0x4348445AU || vmaj != 1 || vmin != 6 || lanes != 4 || caps != 0x3F) {
         std::fprintf(stderr, "[FAIL] Bad ident: 0x%016llX\n", (unsigned long long)ident);
         return 1;
     }
@@ -518,6 +519,114 @@ int main(int argc, char **argv) {
         double mbps = ((double)tot_in / (double)cyc) * 100.0;
         std::printf("[PASS] CMD_FLAC_ENCODE end-to-end DMA: %zu B -> %zu B in %llu cyc (%.1f MB/s @ 100 MHz!)\n",
                     tot_in, tot_out, (unsigned long long)cyc, mbps);
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Fused CMD_ZSTD_SHA_BATCH (v1.6): 4 x 8-frame (18,816 B) hunks with
+    //    mixed ECC masks + partial zstd_lane_mask (slot 2 = self-dedup SHA-only!)
+    //    Verify bit-exact SHA-1 (including 96B zero subcodes), all 4 CRC-16s
+    //    in Word 10, AND libzstd decompression of ECC-scrubbed outputs!
+    // -------------------------------------------------------------------------
+    {
+        if (!send_cmd(dut, ddr, seq, CMD_SHA1_INIT, 0, 0, st, resp, &cyc) || st != 0) {
+            std::fprintf(stderr, "[FAIL] Fused SHA1_INIT failed\n");
+            return 1;
+        }
+
+        const int FPH = 8;
+        const size_t BASE_LEN = FPH * 2352;
+        const size_t RAW_LEN  = FPH * 2448;
+        const uint8_t ecc_masks[4] = { 0xFF, 0x55, 0xAA, 0x00 };
+        const uint8_t zmask = 0x0B; // slots 0, 1, 3 compressed; slot 2 SHA+CRC only (self-dedup)
+
+        std::vector<uint8_t> raw_base[4], scrubbed[4], raw_full[4];
+        sha1_ctx_t sw_sha;
+        sha1_init(&sw_sha);
+        uint16_t exp_crc[4] = {0};
+
+        uint32_t rng = 0x13579BDFU;
+        for (int k = 0; k < 4; k++) {
+            raw_base[k].resize(BASE_LEN);
+            scrubbed[k].resize(BASE_LEN);
+            raw_full[k].resize(RAW_LEN, 0);
+            for (int f = 0; f < FPH; f++) {
+                for (int b = 0; b < 2352; b++) {
+                    rng = rng * 1664525U + 1013904223U;
+                    // Mix compressible runs and pseudo-random data
+                    uint8_t v = ((b & 0x3F) < 20) ? (uint8_t)((f + k + (b & 3)) & 0xFF)
+                                                  : (uint8_t)(rng >> 24);
+                    raw_base[k][f * 2352 + b] = v;
+                    raw_full[k][f * 2448 + b] = v;
+                    bool zero_ecc = ((ecc_masks[k] >> f) & 1) && (b < 12 || b >= 2076);
+                    scrubbed[k][f * 2352 + b] = zero_ecc ? 0x00 : v;
+                }
+            }
+            exp_crc[k] = ref_crc16(raw_full[k].data(), RAW_LEN);
+            sha1_update(&sw_sha, raw_full[k].data(), RAW_LEN);
+            ddr.write_bytes(WORD_IN_BASE + k * WORD_SLOT_STEP, raw_base[k].data(), BASE_LEN);
+        }
+        uint8_t exp_digest[20];
+        sha1_final(&sw_sha, exp_digest);
+
+        uint64_t arg0 = (uint64_t)BASE_LEN | (4ULL << 16) | ((uint64_t)zmask << 20) | ((uint64_t)FPH << 24);
+        uint64_t arg1 = (uint64_t)ecc_masks[0] | ((uint64_t)ecc_masks[1] << 8) |
+                        ((uint64_t)ecc_masks[2] << 16) | ((uint64_t)ecc_masks[3] << 24);
+
+        if (!send_cmd(dut, ddr, seq, CMD_ZSTD_SHA_BATCH, arg0, arg1, st, resp, &cyc) || st != 0) {
+            std::fprintf(stderr, "[FAIL] CMD_ZSTD_SHA_BATCH failed: st=0x%X\n", st);
+            return 1;
+        }
+
+        uint64_t resp1 = ddr.mem[10]; // Word 10 = {crc3, crc2, crc1, crc0}
+        for (int k = 0; k < 4; k++) {
+            uint16_t got_crc = (uint16_t)((resp1 >> (k * 16)) & 0xFFFFU);
+            if (got_crc != exp_crc[k]) {
+                std::fprintf(stderr, "[FAIL] Fused CRC-16 mismatch slot %d: got 0x%04X exp 0x%04X\n",
+                             k, got_crc, exp_crc[k]);
+                return 1;
+            }
+            uint16_t olen = (uint16_t)((resp >> (k * 16)) & 0xFFFFU);
+            if ((zmask >> k) & 1) {
+                std::vector<uint8_t> comp(olen), decomp(BASE_LEN);
+                ddr.read_bytes(WORD_OUT_BASE + k * WORD_SLOT_STEP, comp.data(), olen);
+                size_t dsz = ZSTD_decompress(decomp.data(), decomp.size(), comp.data(), comp.size());
+                if (ZSTD_isError(dsz) || dsz != BASE_LEN || decomp != scrubbed[k]) {
+                    std::fprintf(stderr, "[FAIL] Fused Zstd/ECC mismatch slot %d (olen=%u dsz=%zu)\n",
+                                 k, olen, dsz);
+                    return 1;
+                }
+            } else if (olen != 0) {
+                std::fprintf(stderr, "[FAIL] Fused non-Zstd slot %d expected olen=0 got %u\n", k, olen);
+                return 1;
+            }
+        }
+
+        // Finalize SHA-1 and verify exact 160-bit digest (including 96B zero subcodes!)
+        uint64_t cyc_fin = 0;
+        if (!send_cmd(dut, ddr, seq, CMD_SHA1_FINAL, 0, 0, st, resp, &cyc_fin) || st != 0) {
+            std::fprintf(stderr, "[FAIL] Fused SHA1_FINAL failed\n");
+            return 1;
+        }
+        uint64_t d0 = ddr.mem[6], d1 = ddr.mem[7], d2 = ddr.mem[8];
+        uint32_t hw_h[5] = {
+            (uint32_t)(d0 >> 32), (uint32_t)(d0 & 0xFFFFFFFFU),
+            (uint32_t)(d1 >> 32), (uint32_t)(d1 & 0xFFFFFFFFU),
+            (uint32_t)(d2 >> 32)
+        };
+        uint8_t hw_digest[20];
+        for (int i = 0; i < 5; i++) {
+            hw_digest[i * 4 + 0] = (uint8_t)(hw_h[i] >> 24);
+            hw_digest[i * 4 + 1] = (uint8_t)(hw_h[i] >> 16);
+            hw_digest[i * 4 + 2] = (uint8_t)(hw_h[i] >> 8);
+            hw_digest[i * 4 + 3] = (uint8_t)(hw_h[i]);
+        }
+        if (std::memcmp(hw_digest, exp_digest, 20) != 0) {
+            std::fprintf(stderr, "[FAIL] Fused SHA-1 digest mismatch!\n");
+            return 1;
+        }
+        double mbps = ((double)(4 * RAW_LEN) / (double)cyc) * 100.0;
+        std::printf("[PASS] CMD_ZSTD_SHA_BATCH (v1.6 fused): 4 hunks SHA1+CRC16+ECC+Zstd in %llu cyc (%.1f MB/s @ 100 MHz!)\n",
+                    (unsigned long long)cyc, mbps);
     }
 
     delete dut;

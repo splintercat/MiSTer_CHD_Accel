@@ -140,10 +140,11 @@ static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
 		       cfg->opts.verify_after ? "ON" : "OFF",
 		       cfg->rip_eject ? "ON" : "OFF");
 		if (accel && (accel->fpga_has_zstd || accel->fpga_has_sha1 || accel->fpga_has_flac)) {
-			printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s%s)\n",
+			printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s%s%s)\n",
 			       accel->fpga_ver_maj, accel->fpga_ver_min, accel->fpga_lanes,
 			       accel->fpga_has_flac ? " + HW FLAC" : "",
-			       accel->fpga_has_sha1 ? " + HW SHA-1/CRC16" : "");
+			       accel->fpga_has_sha1 ? " + HW SHA-1/CRC16" : "",
+			       accel->fpga_has_fused ? " + Fused" : "");
 		} else if (accel && accel->fpga_detected) {
 			printf("  Hardware  : FPGA CHDZ v%u.%u (%s -> ARM SW engine)\n",
 			       accel->fpga_ver_maj, accel->fpga_ver_min,
@@ -393,10 +394,11 @@ int main(int argc, char **argv) {
 	       cfg.opts.delete_originals ? "ON" : "OFF",
 	       cfg.opts.delete_if_chd_exists ? "ON" : "OFF");
 	if (accel.fpga_has_zstd || accel.fpga_has_sha1 || accel.fpga_has_flac) {
-		printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s%s)\n",
+		printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s%s%s)\n",
 		       accel.fpga_ver_maj, accel.fpga_ver_min, accel.fpga_lanes,
 		       accel.fpga_has_flac ? " + HW FLAC" : "",
-		       accel.fpga_has_sha1 ? " + HW SHA-1/CRC16" : "");
+		       accel.fpga_has_sha1 ? " + HW SHA-1/CRC16" : "",
+		       accel.fpga_has_fused ? " + Fused" : "");
 	} else if (accel.fpga_detected) {
 		printf("  Hardware  : FPGA CHDZ v%u.%u (%s -> ARM SW engine)\n",
 		       accel.fpga_ver_maj, accel.fpga_ver_min,

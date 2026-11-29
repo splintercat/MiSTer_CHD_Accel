@@ -41,8 +41,9 @@ Commands:
   image                 Build the self-contained Docker image (Quartus 17.0.2 + ARM GCC + Verilator)
   check                 Verify all tools inside the Docker image (quartus_sh, arm-gcc, verilator, iverilog)
   sim                   Run RTL simulations (Verilator / Icarus Verilog) inside Docker
-  arm                   Cross-compile the ARM Linux TUI & host engine inside Docker
-  fpga                  Compile the Cyclone V .rbf bitstream with Quartus 17.0.2 inside Docker
+  arm                   Cross-compile the ARM Linux TUI & host engine inside Docker and stage dist/
+  fpga                  Compile the Cyclone V .rbf bitstream with Quartus 17.0.2 inside Docker and stage dist/
+  package               Stage compiled binaries, bitstream, and scripts into dist/ (no recompile)
   all                   Run sim, arm, fpga, and stage dist/ bundle for MiSTer
   release               Package dist/ into a MiSTer SD-root release zip (dist/mister-chd-accel-v*.zip)
   clean                 Clean build artifacts (fpga/output_files, sim/obj_dir, sw/build, dist)
@@ -360,12 +361,16 @@ main() {
             ;;
         arm)
             require_submodules
-            info "Cross-compiling ARM Linux host software in container..."
-            docker_exec make arm
+            info "Cross-compiling ARM Linux host software in container and staging dist/..."
+            docker_exec make arm package
             ;;
         fpga)
-            info "Compiling Cyclone V FPGA bitstream (.rbf) in container..."
-            docker_exec make fpga
+            info "Compiling Cyclone V FPGA bitstream (.rbf) in container and staging dist/..."
+            docker_exec make fpga package
+            ;;
+        package)
+            info "Staging MiSTer deployment bundle into dist/..."
+            make -C "${REPO_ROOT}" package
             ;;
         all)
             require_submodules

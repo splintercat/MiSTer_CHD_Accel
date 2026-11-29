@@ -19,11 +19,13 @@
 #define CAPS_SHA1_CRC16   0x04U
 #define CAPS_HDMI_TEXT    0x08U
 #define CAPS_FLAC         0x10U
+#define CAPS_FUSED_ZSTD_SHA 0x20U
 
 #define CMD_NOP           0x00000000U
 #define CMD_PING_XOR      0x00000001U
 #define CMD_ADD_ONE       0x00000002U
 #define CMD_ZSTD_BATCH    0x00000010U
+#define CMD_ZSTD_SHA_BATCH 0x00000011U
 #define CMD_SHA1_INIT     0x00000020U
 #define CMD_SHA1_UPDATE   0x00000021U
 #define CMD_SHA1_FINAL    0x00000022U
@@ -331,13 +333,16 @@ void accel_set_force_sw(accel_backend_t *b, int force_sw) {
 	if (!b) return;
 	b->force_sw = force_sw ? 1 : 0;
 	if (!b->fpga_detected || b->force_sw) {
-		b->fpga_has_zstd = 0;
-		b->fpga_has_sha1 = 0;
-		b->fpga_has_flac = 0;
+		b->fpga_has_zstd  = 0;
+		b->fpga_has_sha1  = 0;
+		b->fpga_has_flac  = 0;
+		b->fpga_has_fused = 0;
 	} else {
-		b->fpga_has_zstd = (b->fpga_lanes > 0 && (b->fpga_flags & CAPS_ZSTD_BATCH)) ? 1 : 0;
-		b->fpga_has_sha1 = (b->fpga_flags & CAPS_SHA1_CRC16) ? 1 : 0;
-		b->fpga_has_flac = (b->fpga_flags & CAPS_FLAC) ? 1 : 0;
+		b->fpga_has_zstd  = (b->fpga_lanes > 0 && (b->fpga_flags & CAPS_ZSTD_BATCH)) ? 1 : 0;
+		b->fpga_has_sha1  = (b->fpga_flags & CAPS_SHA1_CRC16) ? 1 : 0;
+		b->fpga_has_flac  = (b->fpga_flags & CAPS_FLAC) ? 1 : 0;
+		b->fpga_has_fused = (b->fpga_has_zstd && b->fpga_has_sha1 &&
+		                     (b->fpga_flags & CAPS_FUSED_ZSTD_SHA)) ? 1 : 0;
 	}
 }
 
@@ -386,12 +391,13 @@ int accel_zstd_batch_submit(accel_backend_t *b,
 	}
 	uint64_t t1 = accel_now_ns();
 
-	b->inflight_seq     = fpga_ring_doorbell(b, CMD_ZSTD_BATCH, arg0, mask);
+	b->inflight_seq       = fpga_ring_doorbell(b, CMD_ZSTD_BATCH, arg0, mask);
 	uint64_t t2 = accel_now_ns();
-	b->last_ddr_wr_ns   = t1 - t0;
-	b->last_hw_wait_ns  = t2 - t1;
-	b->inflight_z_count = count;
-	b->inflight_active  = 1;
+	b->last_ddr_wr_ns     = t1 - t0;
+	b->last_hw_wait_ns    = t2 - t1;
+	b->inflight_z_count   = count;
+	b->inflight_is_fused  = 0;
+	b->inflight_active    = 1;
 	return 1;
 #else
 	(void)b; (void)srcs; (void)src_lens;
@@ -410,7 +416,8 @@ int accel_zstd_batch_collect(accel_backend_t *b,
 	}
 #if defined(__arm__) || defined(__aarch64__)
 	if (!b->inflight_active) return -1;
-	b->inflight_active = 0;
+	b->inflight_active   = 0;
+	b->inflight_is_fused = 0;
 
 	uint64_t t0 = accel_now_ns();
 	uint64_t resp = 0;
@@ -436,6 +443,109 @@ int accel_zstd_batch_collect(accel_backend_t *b,
 	return 0;
 #else
 	(void)b; (void)dsts; (void)dst_caps; (void)out_lens;
+	return -1;
+#endif
+}
+
+int accel_zstd_sha_batch_submit(accel_backend_t *b,
+                                int sha_count,
+                                uint32_t fph,
+                                uint8_t zstd_mask,
+                                const uint8_t *const raw_base_srcs[],
+                                const uint8_t ecc_masks[4]) {
+	if (b) {
+		b->last_ddr_wr_ns  = 0;
+		b->last_ddr_rd_ns  = 0;
+		b->last_hw_wait_ns = 0;
+	}
+	if (sha_count <= 0 || sha_count > ACCEL_MAX_LANES) return -1;
+	if (fph != 4U && fph != 8U) return -1;
+#if defined(__arm__) || defined(__aarch64__)
+	if (!b || !b->fpga_has_fused || !b->ddr_map || sha_count > (int)b->fpga_lanes) return 0;
+
+	size_t base_len = (size_t)fph * 2352U;
+	uint64_t t0 = accel_now_ns();
+	for (int k = 0; k < sha_count; k++) {
+		ddr_copy_to(b->ddr_map + OFF_IN_BASE + (size_t)k * OFF_SLOT_STEP,
+		            raw_base_srcs[k], base_len);
+	}
+	uint64_t t1 = accel_now_ns();
+
+	uint64_t arg0 = (uint64_t)(base_len & 0xFFFFU) |
+	                ((uint64_t)(sha_count & 0xFU) << 16) |
+	                ((uint64_t)(zstd_mask & 0xFU) << 20) |
+	                ((uint64_t)(fph & 0xFU) << 24);
+	uint64_t arg1 = (uint64_t)ecc_masks[0] |
+	                ((uint64_t)ecc_masks[1] << 8) |
+	                ((uint64_t)ecc_masks[2] << 16) |
+	                ((uint64_t)ecc_masks[3] << 24);
+
+	b->inflight_seq       = fpga_ring_doorbell(b, CMD_ZSTD_SHA_BATCH, arg0, arg1);
+	uint64_t t2 = accel_now_ns();
+	b->last_ddr_wr_ns     = t1 - t0;
+	b->last_hw_wait_ns    = t2 - t1;
+	b->inflight_sha_count = sha_count;
+	b->inflight_zmask     = (uint8_t)(zstd_mask & 0x0FU);
+	b->inflight_is_fused  = 1;
+	b->inflight_active    = 1;
+	return 1;
+#else
+	(void)b; (void)zstd_mask; (void)raw_base_srcs; (void)ecc_masks;
+	return 0;
+#endif
+}
+
+int accel_zstd_sha_batch_collect(accel_backend_t *b,
+                                 uint8_t *const dsts[],
+                                 const size_t dst_caps[],
+                                 size_t out_lens[],
+                                 uint16_t crcs_out[4]) {
+	if (b) {
+		b->last_ddr_wr_ns  = 0;
+		b->last_ddr_rd_ns  = 0;
+		b->last_hw_wait_ns = 0;
+	}
+#if defined(__arm__) || defined(__aarch64__)
+	if (!b || !b->inflight_active || !b->inflight_is_fused) return -1;
+	b->inflight_active   = 0;
+	b->inflight_is_fused = 0;
+
+	uint64_t t0 = accel_now_ns();
+	uint64_t resp = 0;
+	if (fpga_wait_seq(b, b->inflight_seq, &resp) != 0) {
+		b->last_hw_wait_ns = accel_now_ns() - t0;
+		return -1;
+	}
+	const volatile uint64_t *w = (const volatile uint64_t *)(const void *)b->ddr_map;
+	uint64_t resp1 = w[10]; // Word 10 = {crc3, crc2, crc1, crc0}
+	uint64_t t1 = accel_now_ns();
+	b->last_hw_wait_ns = t1 - t0;
+
+	if (crcs_out) {
+		for (int k = 0; k < b->inflight_sha_count; k++) {
+			crcs_out[k] = (uint16_t)((resp1 >> (k * 16)) & 0xFFFFU);
+		}
+	}
+
+	for (int k = 0; k < b->inflight_sha_count; k++) {
+		if (!((b->inflight_zmask >> k) & 1U)) {
+			if (out_lens) out_lens[k] = 0;
+			continue;
+		}
+		size_t olen = (size_t)((resp >> (k * 16)) & 0xFFFFU);
+		if (olen == 0 || !dsts || !dst_caps || !out_lens || olen > dst_caps[k]) {
+			b->last_ddr_rd_ns = accel_now_ns() - t1;
+			return -1;
+		}
+		ddr_copy_from(dsts[k],
+		              b->ddr_map + OFF_OUT_BASE + (size_t)k * OFF_SLOT_STEP,
+		              olen);
+		out_lens[k] = olen;
+	}
+	b->last_ddr_rd_ns = accel_now_ns() - t1;
+	return 0;
+#else
+	(void)b; (void)dsts; (void)dst_caps; (void)out_lens; (void)crcs_out;
 	return -1;
 #endif
 }

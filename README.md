@@ -93,11 +93,13 @@ mister-chd-accel/
 6. **Run builds inside the container**:
    ```bash
    ./scripts/build.sh sim      # Run RTL simulations (Verilator / Icarus Verilog)
-   ./scripts/build.sh arm      # Cross-compile the ARM Linux TUI & host engine
-   ./scripts/build.sh fpga     # Compile the Cyclone V .rbf bitstream via Quartus 17.0.2
-   ./scripts/build.sh all      # Build everything and stage dist/ for MiSTer
+   ./scripts/build.sh arm      # Cross-compile the ARM Linux TUI & host engine and stage dist/
+   ./scripts/build.sh fpga     # Compile the Cyclone V .rbf bitstream via Quartus 17.0.2 and stage dist/
+   ./scripts/build.sh package  # Re-stage binaries, .rbf, and scripts into dist/ without recompiling
+   ./scripts/build.sh all      # Build everything (sim + arm + fpga) and stage dist/ for MiSTer
    ./scripts/build.sh release  # Package dist/ into a MiSTer SD-root release zip
    ```
+   > **Note:** `./scripts/build.sh deploy` pushes directly from `dist/`. Both `arm` and `fpga` automatically refresh `dist/` after compiling; if you only edit shell scripts (`sw/scripts/*.sh` or `chd_lookup.py`), run `./scripts/build.sh package` (or `make package`) before deploying.
 7. **Deploy to SuperStationᵒⁿᵉ over SSH**:
    ```bash
    ./scripts/build.sh deploy mister
@@ -141,6 +143,9 @@ Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches 
 
 # Batch convert .cue/.bin and .iso files recursively (writes each .chd next to its source, restores menu.rbf on exit)
 /media/fat/Scripts/chd_converter.sh --cli /media/usb0/games/PSX
+
+# Batch convert and delete originals after verified CHD creation, plus verify & clean up originals for already-existing CHDs
+/media/fat/Scripts/chd_converter.sh --cli /media/usb0/games/PSX --delete --delete-existing
 
 # Identify an inserted SuperDock optical disc (console, serial, Redump title, destination folder)
 /media/fat/Scripts/chd_ripper.sh --rip-info

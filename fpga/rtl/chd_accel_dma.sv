@@ -18,6 +18,7 @@
 //   +0x00038 (Word 7)  FPGA->ARM : sha1_digest_w1 = {h2[31:0], h3[31:0]}
 //   +0x00040 (Word 8)  FPGA->ARM : sha1_digest_w2 = {h4[31:0], 32'd0}
 //   +0x00048 (Word 9)  ARM->FPGA : cmd_arg1[63:0]
+//   +0x00050 (Word 10) FPGA->ARM : resp_val1[63:0] (fused CRC-16s for CMD_ZSTD_SHA_BATCH)
 //
 //   +0x01000 + k*0x6000 (Word 512   + k*3072): Zstd Lane k Input  (24 KiB each, k=0..3)
 //   +0x19000 + k*0x6000 (Word 12800 + k*3072): Zstd Lane k Output (24 KiB each, k=0..3)
@@ -30,6 +31,13 @@
 //   0x0000_0002 : CMD_ADD_ONE    -> resp_val0 = arg0 + 1
 //   0x0000_0010 : CMD_ZSTD_BATCH -> arg0={len3,len2,len1,len0}, arg1[3:0]=lane_mask
 //                                   resp_val0={out_len3,out_len2,out_len1,out_len0}
+//   0x0000_0011 : CMD_ZSTD_SHA_BATCH -> Fused single-buffer SHA-1 + CRC-16 + ECC-zero + Zstd!
+//                                   arg0[15:0]=hunk_base_len (9408 or 18816),
+//                                   arg0[19:16]=sha_slot_count (1..4),
+//                                   arg0[23:20]=zstd_lane_mask (4b),
+//                                   arg0[27:24]=fph (4 or 8)
+//                                   arg1[31:0]={ecc_mask3,ecc_mask2,ecc_mask1,ecc_mask0}
+//                                   resp_val0={out_len3..0}, resp_val1(Word10)={crc3..0}
 //   0x0000_0020 : CMD_SHA1_INIT  -> resets streaming SHA-1 core to NIST IV
 //   0x0000_0021 : CMD_SHA1_UPDATE-> arg0[31:0]=byte_len (<=81920),
 //                                   arg0[32]=do_finish, arg0[33]=do_crc16,
@@ -52,9 +60,9 @@
 module chd_accel_dma #(
     parameter [28:0] MAILBOX_WORD_BASE = 29'h0600_0000, // 0x3000_0000 >> 3
     parameter  [7:0] VER_MAJ           = 8'd1,
-    parameter  [7:0] VER_MIN           = 8'd5,
+    parameter  [7:0] VER_MIN           = 8'd6,
     parameter int    NUM_LANES         = 4,             // 1..4 parallel Zstd lanes
-    parameter  [7:0] CAPS_FLAGS        = 8'h1F,         // b0=mailbox, b1=zstd, b2=sha1+crc16, b3=hdmi_text, b4=flac
+    parameter  [7:0] CAPS_FLAGS        = 8'h3F,         // b0=mbx,b1=zstd,b2=sha1,b3=hdmi,b4=flac,b5=fused_zstd_sha
     parameter [15:0] POLL_INTERVAL     = 16'd128        // ~1.28 us @ 100 MHz
 ) (
     input  logic        clk,
@@ -90,8 +98,9 @@ module chd_accel_dma #(
     localparam [31:0] CMD_NOP        = 32'h0000_0000;
     localparam [31:0] CMD_PING_XOR   = 32'h0000_0001;
     localparam [31:0] CMD_ADD_ONE    = 32'h0000_0002;
-    localparam [31:0] CMD_ZSTD_BATCH = 32'h0000_0010;
-    localparam [31:0] CMD_SHA1_INIT  = 32'h0000_0020;
+    localparam [31:0] CMD_ZSTD_BATCH     = 32'h0000_0010;
+    localparam [31:0] CMD_ZSTD_SHA_BATCH = 32'h0000_0011;
+    localparam [31:0] CMD_SHA1_INIT      = 32'h0000_0020;
     localparam [31:0] CMD_SHA1_UPDATE= 32'h0000_0021;
     localparam [31:0] CMD_SHA1_FINAL = 32'h0000_0022;
     localparam [31:0] CMD_VIDEO_WRITE= 32'h0000_0030;
@@ -301,8 +310,18 @@ module chd_accel_dma #(
         S_FL_PACK        = 6'd41,
         S_FL_BURST_WR    = 6'd42,
 
+        // Fused ZSTD + SHA-1 + CRC-16 + ECC-Zero Single-Pass DMA (v1.6)
+        S_ZF_NEXT        = 6'd43,
+        S_ZF_BURST_REQ   = 6'd44,
+        S_ZF_BURST_CAP   = 6'd45,
+        S_ZF_UNPACK      = 6'd46,
+        S_ZF_SUBZERO     = 6'd47,
+        S_ZF_CRC_WAIT    = 6'd48,
+        S_ZF_CRC_CAP     = 6'd49,
+
         // Command completion
         S_WR_RESP        = 6'd29,
+        S_WR_RESP1       = 6'd50,
         S_WR_ACK         = 6'd30
     } state_t;
 
@@ -318,6 +337,8 @@ module chd_accel_dma #(
     logic [63:0] cur_arg1;
     /* verilator lint_on UNUSED */
     logic [63:0] resp_val0;
+    logic [63:0] resp_val1;
+    logic        has_resp_val1;
     logic [31:0] resp_status;
 
     // 8 x 64-bit (64-byte) burst staging buffer
@@ -362,6 +383,17 @@ module chd_accel_dma #(
     logic        osd_trig_rip, osd_trig_conv;
     logic [11:0] joy_sync1, joy_sync2, joy_prev, joy_edge;
     assign vid_bcnt = (vid_words_rem >= 10'd8) ? 4'd8 : vid_words_rem[3:0];
+
+    // Fused Zstd+SHA-1+CRC-16+ECC-zero state (v1.6)
+    logic [2:0]  zf_slot_count;      // 1..4 sequential slots to SHA-1/CRC-16
+    logic [7:0]  zf_ecc_masks [0:3]; // 8-bit per-frame ECC-zero mask for slots 0..3
+    logic [11:0] zf_sec_byte;        // 0..2351 byte offset inside current CD sector
+    logic [2:0]  zf_frame_idx;       // 0..7 frame index inside current hunk
+    logic [6:0]  zf_sub_rem;         // 96..1 remaining zero subcode bytes to feed SHA-1/CRC-16
+    logic [5:0]  zf_sha_blk_cnt;     // 0..63 byte offset within current 64-byte SHA-1 block
+    logic        zf_sha_pause;       // 1-cycle bubble after byte 63 so registered sha_in_valid sees sha_in_ready
+    wire         zf_ecc_en   = zf_ecc_masks[z_cur_lane][zf_frame_idx];
+    wire         zf_ecc_zero = zf_ecc_en && ((zf_sec_byte < 12'd12) || (zf_sec_byte >= 12'd2076));
 
     // Hardware FLAC batch control
     logic [1:0]  fl_num_frames;     // 1 (4-frame hunk) or 2 (8-frame hunk)
@@ -490,6 +522,19 @@ module chd_accel_dma #(
             (disp_mask[3] && (cur_arg0[63:48] > 16'd20480 || NUM_LANES < 4));
     end
 
+    // Combinational lane validation for CMD_ZSTD_SHA_BATCH (v1.6)
+    logic        zf_args_bad;
+    always_comb begin
+        zf_args_bad =
+            !((cur_arg0[27:24] == 4'd4 && cur_arg0[15:0] == 16'd9408) ||
+              (cur_arg0[27:24] == 4'd8 && cur_arg0[15:0] == 16'd18816)) ||
+            (cur_arg0[19:16] == 4'd0 || cur_arg0[19:16] > 4'd4) ||
+            (cur_arg0[20] && (NUM_LANES < 1 || cur_arg0[19:16] < 4'd1)) ||
+            (cur_arg0[21] && (NUM_LANES < 2 || cur_arg0[19:16] < 4'd2)) ||
+            (cur_arg0[22] && (NUM_LANES < 3 || cur_arg0[19:16] < 4'd3)) ||
+            (cur_arg0[23] && (NUM_LANES < 4 || cur_arg0[19:16] < 4'd4));
+    end
+
     // Suppress unused next_burst_bytes (we use next_burst_bytes_7)
     /* verilator lint_off UNUSED */
     wire [5:0] unused_nbb = next_burst_bytes;
@@ -514,6 +559,8 @@ module chd_accel_dma #(
             cur_arg0          <= 64'd0;
             cur_arg1          <= 64'd0;
             resp_val0         <= 64'd0;
+            resp_val1         <= 64'd0;
+            has_resp_val1     <= 1'b0;
             resp_status       <= STATUS_OK;
             act_timer         <= 24'd0;
             cmd_activity      <= 1'b0;
@@ -547,7 +594,14 @@ module chd_accel_dma #(
                 z_out_len_latched[k] <= 16'd0;
                 fl_out_len_latched[k]<= 16'd0;
                 sh_crc_res[k]        <= 16'd0;
+                zf_ecc_masks[k]      <= 8'd0;
             end
+            zf_slot_count     <= 3'd0;
+            zf_sec_byte       <= 12'd0;
+            zf_frame_idx      <= 3'd0;
+            zf_sub_rem        <= 7'd0;
+            zf_sha_blk_cnt    <= 6'd0;
+            zf_sha_pause      <= 1'b0;
             for (k = 0; k < 8; k = k + 1) begin
                 burst_buf[k] <= 64'd0;
             end
@@ -634,6 +688,7 @@ module chd_accel_dma #(
             sha_finish   <= 1'b0;
             crc_init     <= 1'b0;
             crc_in_valid <= 1'b0;
+            zf_sha_pause <= 1'b0;
 
             if (act_timer != 24'd0) begin
                 act_timer    <= act_timer - 24'd1;
@@ -656,12 +711,13 @@ module chd_accel_dma #(
                             4'd2: ddram_addr <= MAILBOX_WORD_BASE + 29'd5;
                             4'd3: ddram_addr <= MAILBOX_WORD_BASE + 29'd6;
                             4'd4: ddram_addr <= MAILBOX_WORD_BASE + 29'd7;
-                            default: ddram_addr <= MAILBOX_WORD_BASE + 29'd8;
+                            4'd5: ddram_addr <= MAILBOX_WORD_BASE + 29'd8;
+                            default: ddram_addr <= MAILBOX_WORD_BASE + 29'd10;
                         endcase
                         ddram_we <= 1'b1;
                     end else if (!ddram_busy) begin
                         ddram_we <= 1'b0;
-                        if (init_step == 4'd5) begin
+                        if (init_step == 4'd6) begin
                             state <= S_INIT_WR_MAGIC;
                         end else begin
                             init_step <= init_step + 4'd1;
@@ -788,9 +844,11 @@ module chd_accel_dma #(
                 // Opcode Dispatch
                 // -------------------------------------------------------------
                 S_EXEC_DISPATCH: begin
-                    act_timer   <= 24'h40_0000;
-                    resp_status <= STATUS_OK;
-                    resp_val0   <= 64'd0;
+                    act_timer     <= 24'h40_0000;
+                    resp_status   <= STATUS_OK;
+                    resp_val0     <= 64'd0;
+                    resp_val1     <= 64'd0;
+                    has_resp_val1 <= 1'b0;
 
                     case (cur_opcode)
                         CMD_NOP: begin
@@ -832,9 +890,43 @@ module chd_accel_dma #(
                             end
                         end
 
+                        CMD_ZSTD_SHA_BATCH: begin
+                            if (zf_args_bad) begin
+                                resp_status <= STATUS_BAD_ARG;
+                                state       <= S_WR_RESP;
+                            end else begin
+                                zf_slot_count        <= cur_arg0[18:16];
+                                z_lane_mask          <= cur_arg0[23:20];
+                                lane_in_len[0]       <= cur_arg0[14:0];
+                                lane_in_len[1]       <= cur_arg0[14:0];
+                                lane_in_len[2]       <= cur_arg0[14:0];
+                                lane_in_len[3]       <= cur_arg0[14:0];
+                                zf_ecc_masks[0]      <= cur_arg1[7:0];
+                                zf_ecc_masks[1]      <= cur_arg1[15:8];
+                                zf_ecc_masks[2]      <= cur_arg1[23:16];
+                                zf_ecc_masks[3]      <= cur_arg1[31:24];
+                                z_lane_armed         <= 4'd0;
+                                z_lane_launched      <= 4'd0;
+                                z_done_latched       <= 4'd0;
+                                z_out_len_latched[0] <= 16'd0;
+                                z_out_len_latched[1] <= 16'd0;
+                                z_out_len_latched[2] <= 16'd0;
+                                z_out_len_latched[3] <= 16'd0;
+                                sh_crc_res[0]        <= 16'd0;
+                                sh_crc_res[1]        <= 16'd0;
+                                sh_crc_res[2]        <= 16'd0;
+                                sh_crc_res[3]        <= 16'd0;
+                                has_resp_val1        <= 1'b1;
+                                z_lane_iter          <= 3'd0;
+                                crc_init             <= 1'b1;
+                                state                <= S_ZF_NEXT;
+                            end
+                        end
+
                         CMD_SHA1_INIT: begin
-                            sha_start <= 1'b1;
-                            state     <= S_WR_RESP;
+                            sha_start      <= 1'b1;
+                            zf_sha_blk_cnt <= 6'd0;
+                            state          <= S_WR_RESP;
                         end
 
                         CMD_SHA1_UPDATE: begin
@@ -1136,11 +1228,13 @@ module chd_accel_dma #(
                 end
 
                 S_SH_FEED: begin
-                    if (sha_in_ready) begin
-                        sha_in_valid <= 1'b1;
-                        sha_in_data  <= cur_burst_byte;
-                        crc_in_valid <= 1'b1;
-                        crc_in_data  <= cur_burst_byte;
+                    if (sha_in_ready && !zf_sha_pause) begin
+                        sha_in_valid   <= 1'b1;
+                        sha_in_data    <= cur_burst_byte;
+                        crc_in_valid   <= 1'b1;
+                        crc_in_data    <= cur_burst_byte;
+                        zf_sha_blk_cnt <= zf_sha_blk_cnt + 6'd1;
+                        if (zf_sha_blk_cnt == 6'd63) zf_sha_pause <= 1'b1;
 
                         xfer_rem_bytes <= xfer_rem_bytes - 17'd1;
 
@@ -1487,13 +1581,152 @@ module chd_accel_dma #(
                 end
 
                 // =============================================================
-                // Completion: write Word 5 (resp_val0) BEFORE Word 4 (ack_seq)
+                // CMD_ZSTD_SHA_BATCH (v1.6): Single-Pass SHA-1 + CRC-16 +
+                // On-the-Fly ECC-Zero + Parallel Zstd Launch
+                // =============================================================
+                S_ZF_NEXT: begin
+                    if (z_lane_iter >= zf_slot_count) begin
+                        resp_val1   <= {sh_crc_res[3], sh_crc_res[2], sh_crc_res[1], sh_crc_res[0]};
+                        z_lane_iter <= 3'd0;
+                        state       <= S_ZS_NEXT;
+                    end else begin
+                        z_cur_lane     <= z_lane_iter[1:0];
+                        ddr_word_ptr   <= in_slot_base(z_lane_iter[1:0]);
+                        xfer_rem_bytes <= {2'd0, lane_in_len[z_lane_iter[1:0]]};
+                        lane_byte_ptr  <= 15'd0;
+                        zf_sec_byte    <= 12'd0;
+                        zf_frame_idx   <= 3'd0;
+                        crc_init       <= 1'b1;
+                        state          <= S_ZF_BURST_REQ;
+                    end
+                end
+
+                S_ZF_BURST_REQ: begin
+                    if (!ddram_rd) begin
+                        ddram_addr        <= ddr_word_ptr;
+                        ddram_burstcnt    <= {4'd0, next_burst_words};
+                        burst_n           <= next_burst_words;
+                        cur_burst_bytes_7 <= next_burst_bytes_7;
+                        ddram_rd          <= 1'b1;
+                    end else if (!ddram_busy) begin
+                        ddram_rd  <= 1'b0;
+                        burst_idx <= 4'd0;
+                        state     <= S_ZF_BURST_CAP;
+                    end
+                end
+
+                S_ZF_BURST_CAP: begin
+                    if (ddram_dout_ready) begin
+                        burst_buf[burst_idx[2:0]] <= ddram_dout;
+                        if (burst_idx + 4'd1 == burst_n) begin
+                            ddr_word_ptr  <= ddr_word_ptr + {25'd0, burst_n};
+                            byte_in_burst <= 6'd0;
+                            state         <= S_ZF_UNPACK;
+                        end else begin
+                            burst_idx <= burst_idx + 4'd1;
+                        end
+                    end
+                end
+
+                S_ZF_UNPACK: begin
+                    if (sha_in_ready && !zf_sha_pause) begin
+                        sha_in_valid   <= 1'b1;
+                        sha_in_data    <= cur_burst_byte;
+                        crc_in_valid   <= 1'b1;
+                        crc_in_data    <= cur_burst_byte;
+                        zf_sha_blk_cnt <= zf_sha_blk_cnt + 6'd1;
+                        if (zf_sha_blk_cnt == 6'd63) zf_sha_pause <= 1'b1;
+
+                        if (z_lane_mask[z_cur_lane]) begin
+                            lane_in_wr_en[z_cur_lane] <= 1'b1;
+                            lane_in_wr_addr           <= lane_byte_ptr;
+                            lane_in_wr_data           <= zf_ecc_zero ? 8'h00 : cur_burst_byte;
+                        end
+
+                        lane_byte_ptr  <= lane_byte_ptr + 15'd1;
+                        xfer_rem_bytes <= xfer_rem_bytes - 17'd1;
+
+                        if (zf_sec_byte == 12'd2351) begin
+                            if ({1'b0, byte_in_burst} + 7'd1 < cur_burst_bytes_7) begin
+                                byte_in_burst <= byte_in_burst + 6'd1;
+                                burst_bytes   <= 6'd1;
+                            end else begin
+                                burst_bytes   <= 6'd0;
+                            end
+                            zf_sec_byte <= 12'd0;
+                            zf_sub_rem  <= 7'd96;
+                            state       <= S_ZF_SUBZERO;
+                        end else begin
+                            zf_sec_byte <= zf_sec_byte + 12'd1;
+                            if ({1'b0, byte_in_burst} + 7'd1 >= cur_burst_bytes_7) begin
+                                state <= S_ZF_BURST_REQ;
+                            end else begin
+                                byte_in_burst <= byte_in_burst + 6'd1;
+                            end
+                        end
+                    end
+                end
+
+                S_ZF_SUBZERO: begin
+                    if (sha_in_ready && !zf_sha_pause) begin
+                        sha_in_valid   <= 1'b1;
+                        sha_in_data    <= 8'h00;
+                        crc_in_valid   <= 1'b1;
+                        crc_in_data    <= 8'h00;
+                        zf_sha_blk_cnt <= zf_sha_blk_cnt + 6'd1;
+                        if (zf_sha_blk_cnt == 6'd63) zf_sha_pause <= 1'b1;
+                        if (zf_sub_rem == 7'd1) begin
+                            zf_sub_rem   <= 7'd0;
+                            zf_frame_idx <= zf_frame_idx + 3'd1;
+                            if (xfer_rem_bytes == 17'd0) begin
+                                state <= S_ZF_CRC_WAIT;
+                            end else if (burst_bytes != 6'd0) begin
+                                state <= S_ZF_UNPACK;
+                            end else begin
+                                state <= S_ZF_BURST_REQ;
+                            end
+                        end else begin
+                            zf_sub_rem <= zf_sub_rem - 7'd1;
+                        end
+                    end
+                end
+
+                S_ZF_CRC_WAIT: begin
+                    state <= S_ZF_CRC_CAP;
+                end
+
+                S_ZF_CRC_CAP: begin
+                    sh_crc_res[z_cur_lane] <= crc_val;
+                    crc_init               <= 1'b1;
+                    if (z_lane_mask[z_cur_lane]) begin
+                        lane_start[z_cur_lane]   <= 1'b1;
+                        z_lane_armed[z_cur_lane] <= 1'b1;
+                    end
+                    z_lane_iter <= z_lane_iter + 3'd1;
+                    state       <= S_ZF_NEXT;
+                end
+
+                // =============================================================
+                // Completion: write Word 5 (resp_val0) & optional Word 10
+                // (resp_val1) BEFORE Word 4 (ack_seq)
                 // =============================================================
                 S_WR_RESP: begin
                     if (!ddram_we) begin
                         ddram_burstcnt <= 8'd1;
                         ddram_addr     <= MAILBOX_WORD_BASE + 29'd5;
                         ddram_din      <= resp_val0;
+                        ddram_we       <= 1'b1;
+                    end else if (!ddram_busy) begin
+                        ddram_we <= 1'b0;
+                        state    <= has_resp_val1 ? S_WR_RESP1 : S_WR_ACK;
+                    end
+                end
+
+                S_WR_RESP1: begin
+                    if (!ddram_we) begin
+                        ddram_burstcnt <= 8'd1;
+                        ddram_addr     <= MAILBOX_WORD_BASE + 29'd10;
+                        ddram_din      <= resp_val1;
                         ddram_we       <= 1'b1;
                     end else if (!ddram_busy) begin
                         ddram_we <= 1'b0;

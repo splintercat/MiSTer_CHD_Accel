@@ -13,6 +13,7 @@ typedef struct {
 	int      fpga_has_zstd;
 	int      fpga_has_sha1;
 	int      fpga_has_flac;
+	int      fpga_has_fused;
 	int      fpga_has_video;
 	int      force_sw;
 	uint8_t  fpga_ver_maj;
@@ -30,8 +31,11 @@ typedef struct {
 
 	// Non-blocking in-flight command state (1 command in flight at a time)
 	int               inflight_active;
+	int               inflight_is_fused;
 	uint32_t          inflight_seq;
 	int               inflight_z_count;
+	int               inflight_sha_count;
+	uint8_t           inflight_zmask;
 
 	// Last-call micro-telemetry (nanoseconds, updated by each FPGA command)
 	uint64_t          last_ddr_wr_ns;
@@ -64,6 +68,22 @@ int accel_zstd_batch_collect(accel_backend_t *b,
                              uint8_t *const dsts[],
                              const size_t dst_caps[],
                              size_t out_lens[]);
+
+// Non-blocking Fused v1.6 Zstd + SHA-1 + CRC-16 + on-the-fly ECC-zero batch
+// Copies each raw 2352B*fph hunk to DDR3 ONCE; FPGA hashes raw+96B zero subcode,
+// computes per-hunk CRC-16 (returned in crcs_out), zeros ECC/sync per ecc_masks,
+// and compresses lanes enabled in zstd_mask in parallel!
+int accel_zstd_sha_batch_submit(accel_backend_t *b,
+                                int sha_count,
+                                uint32_t fph,
+                                uint8_t zstd_mask,
+                                const uint8_t *const raw_base_srcs[],
+                                const uint8_t ecc_masks[4]);
+int accel_zstd_sha_batch_collect(accel_backend_t *b,
+                                 uint8_t *const dsts[],
+                                 const size_t dst_caps[],
+                                 size_t out_lens[],
+                                 uint16_t crcs_out[4]);
 
 // Single-block convenience wrapper
 size_t accel_zstd_compress(accel_backend_t *b,

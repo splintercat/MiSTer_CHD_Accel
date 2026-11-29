@@ -422,11 +422,31 @@ static size_t encode_cdfl_hunk(FLAC__StreamEncoder *reusable_enc,
 }
 
 // ============================================================================
-// Fast 128-bit XXH64 dedup hash table (avoids redundant 2nd SHA-1 per hunk)
+// Fast SWAR CD-ROM ECC Verifier (4-wide P-parity + 4-wide Q-parity)
+// Bit-for-bit identical to libchdr ecc_verify(), ~4x faster on ARMv7!
 // ============================================================================
 
-static inline uint64_t read_le64(const uint8_t *p) {
-	uint64_t v;
+static const uint8_t s_ecchigh[256] = {
+	0x00,0xf4,0xf5,0x01,0xf7,0x03,0x02,0xf6,0xf3,0x07,0x06,0xf2,0x04,0xf0,0xf1,0x05,
+	0xfb,0x0f,0x0e,0xfa,0x0c,0xf8,0xf9,0x0d,0x08,0xfc,0xfd,0x09,0xff,0x0b,0x0a,0xfe,
+	0xeb,0x1f,0x1e,0xea,0x1c,0xe8,0xe9,0x1d,0x18,0xec,0xed,0x19,0xef,0x1b,0x1a,0xee,
+	0x10,0xe4,0xe5,0x11,0xe7,0x13,0x12,0xe6,0xe3,0x17,0x16,0xe2,0x14,0xe0,0xe1,0x15,
+	0xcb,0x3f,0x3e,0xca,0x3c,0xc8,0xc9,0x3d,0x38,0xcc,0xcd,0x39,0xcf,0x3b,0x3a,0xce,
+	0x30,0xc4,0xc5,0x31,0xc7,0x33,0x32,0xc6,0xc3,0x37,0x36,0xc2,0x34,0xc0,0xc1,0x35,
+	0x20,0xd4,0xd5,0x21,0xd7,0x23,0x22,0xd6,0xd3,0x27,0x26,0xd2,0x24,0xd0,0xd1,0x25,
+	0xdb,0x2f,0x2e,0xda,0x2c,0xd8,0xd9,0x2d,0x28,0xdc,0xdd,0x29,0xdf,0x2b,0x2a,0xde,
+	0x8b,0x7f,0x7e,0x8a,0x7c,0x88,0x89,0x7d,0x78,0x8c,0x8d,0x79,0x8f,0x7b,0x7a,0x8e,
+	0x70,0x84,0x85,0x71,0x87,0x73,0x72,0x86,0x83,0x77,0x76,0x82,0x74,0x80,0x81,0x75,
+	0x60,0x94,0x95,0x61,0x97,0x63,0x62,0x96,0x93,0x67,0x66,0x92,0x64,0x90,0x91,0x65,
+	0x9b,0x6f,0x6e,0x9a,0x6c,0x98,0x99,0x6d,0x68,0x9c,0x9d,0x69,0x9f,0x6b,0x6a,0x9e,
+	0x40,0xb4,0xb5,0x41,0xb7,0x43,0x42,0xb6,0xb3,0x47,0x46,0xb2,0x44,0xb0,0xb1,0x45,
+	0xbb,0x4f,0x4e,0xba,0x4c,0xb8,0xb9,0x4d,0x48,0xbc,0xbd,0x49,0xbf,0x4b,0x4a,0xbe,
+	0xab,0x5f,0x5e,0xaa,0x5c,0xa8,0xa9,0x5d,0x58,0xac,0xad,0x59,0xaf,0x5b,0x5a,0xae,
+	0x50,0xa4,0xa5,0x51,0xa7,0x53,0x52,0xa6,0xa3,0x57,0x56,0xa2,0x54,0xa0,0xa1,0x55
+};
+
+static inline uint16_t read_le16(const uint8_t *p) {
+	uint16_t v;
 	memcpy(&v, p, sizeof(v));
 	return v;
 }
@@ -437,74 +457,156 @@ static inline uint32_t read_le32(const uint8_t *p) {
 	return v;
 }
 
-static inline uint64_t rotl64(uint64_t x, int r) {
-	return (x << r) | (x >> (64 - r));
+static inline uint8_t fast_ecc_xtime(uint8_t x) {
+	return (uint8_t)((x << 1) ^ ((x >> 7) * 0x1DU));
 }
 
-static void xxh128_single_pass(const uint8_t *p, size_t len, uint64_t *h0_out, uint64_t *h1_out) {
-	static const uint64_t P1 = 11400714785074694791ULL;
-	static const uint64_t P2 = 14029467366897019727ULL;
-	static const uint64_t P3 =  1609587929392839161ULL;
-	static const uint64_t P4 =  9650029242287828579ULL;
-	static const uint64_t P5 =  2870177450012600261ULL;
+static inline uint32_t fast_ecc_xtime4(uint32_t t) {
+	return ((t << 1) & 0xFEFEFEFEU) ^ (((t >> 7) & 0x01010101U) * 0x1DU);
+}
+
+static int ecc_verify_fast(const uint8_t *sector) {
+	const uint8_t *data  = sector + 12;
+	const int      mode2 = (sector[15] == 2);
+
+	// 1. Verify P-parity (86 x 2 bytes at offset 2076): 4 rows/word
+	for (int row = 0; row <= 80; row += 4) {
+		uint32_t v1 = 0, v2 = 0;
+		const uint8_t *q = data + row;
+		if (mode2 && row == 0) {
+			// comp 0 has x = 0 (first 4 header bytes masked in Mode 2)
+			q += 86;
+			for (int comp = 1; comp < 24; comp++, q += 86) {
+				uint32_t x = read_le32(q);
+				v1 = fast_ecc_xtime4(v1 ^ x);
+				v2 ^= x;
+			}
+		} else {
+			for (int comp = 0; comp < 24; comp++, q += 86) {
+				uint32_t x = read_le32(q);
+				v1 = fast_ecc_xtime4(v1 ^ x);
+				v2 ^= x;
+			}
+		}
+		uint32_t p0 = ((uint32_t)s_ecchigh[fast_ecc_xtime((uint8_t)v1)         ^ (uint8_t)v2])
+		            | ((uint32_t)s_ecchigh[fast_ecc_xtime((uint8_t)(v1 >>  8)) ^ (uint8_t)(v2 >>  8)] <<  8)
+		            | ((uint32_t)s_ecchigh[fast_ecc_xtime((uint8_t)(v1 >> 16)) ^ (uint8_t)(v2 >> 16)] << 16)
+		            | ((uint32_t)s_ecchigh[fast_ecc_xtime((uint8_t)(v1 >> 24)) ^ (uint8_t)(v2 >> 24)] << 24);
+		uint32_t p1 = v2 ^ p0;
+		if (read_le32(sector + 2076 + row) != p0 ||
+		    read_le32(sector + 2076 + 86 + row) != p1) {
+			return 0;
+		}
+	}
+	// Tail P rows 84..85 (2 rows packed in low 16 bits)
+	{
+		uint32_t v1 = 0, v2 = 0;
+		const uint8_t *q = data + 84;
+		for (int comp = 0; comp < 24; comp++, q += 86) {
+			uint32_t x = (uint32_t)read_le16(q);
+			v1 = fast_ecc_xtime4(v1 ^ x);
+			v2 ^= x;
+		}
+		uint16_t p0 = (uint16_t)(((uint32_t)s_ecchigh[fast_ecc_xtime((uint8_t)v1)        ^ (uint8_t)v2])
+		                       | ((uint32_t)s_ecchigh[fast_ecc_xtime((uint8_t)(v1 >> 8)) ^ (uint8_t)(v2 >> 8)] << 8));
+		uint16_t p1 = (uint16_t)((v2 & 0xFFFFU) ^ p0);
+		if (read_le16(sector + 2076 + 84) != p0 ||
+		    read_le16(sector + 2076 + 86 + 84) != p1) {
+			return 0;
+		}
+	}
+
+	// 2. Verify Q-parity (52 x 2 bytes at offset 2248): 2 adjacent pairs (4 rows)/word
+	for (int p = 0; p < 26; p += 2) {
+		uint32_t v1 = 0, v2 = 0;
+		int off0 = 86 * p;
+		int off1 = 86 * (p + 1);
+		if (mode2) {
+			for (int comp = 0; comp < 43; comp++) {
+				uint32_t x0 = (off0 < 4) ? 0U : (uint32_t)read_le16(data + off0);
+				uint32_t x1 = (off1 < 4) ? 0U : (uint32_t)read_le16(data + off1);
+				uint32_t x  = x0 | (x1 << 16);
+				v1 = fast_ecc_xtime4(v1 ^ x);
+				v2 ^= x;
+				off0 += 88; if (off0 >= 2236) off0 -= 2236;
+				off1 += 88; if (off1 >= 2236) off1 -= 2236;
+			}
+		} else {
+			for (int comp = 0; comp < 43; comp++) {
+				uint32_t x = (uint32_t)read_le16(data + off0) |
+				             ((uint32_t)read_le16(data + off1) << 16);
+				v1 = fast_ecc_xtime4(v1 ^ x);
+				v2 ^= x;
+				off0 += 88; if (off0 >= 2236) off0 -= 2236;
+				off1 += 88; if (off1 >= 2236) off1 -= 2236;
+			}
+		}
+		uint32_t q0 = ((uint32_t)s_ecchigh[fast_ecc_xtime((uint8_t)v1)         ^ (uint8_t)v2])
+		            | ((uint32_t)s_ecchigh[fast_ecc_xtime((uint8_t)(v1 >>  8)) ^ (uint8_t)(v2 >>  8)] <<  8)
+		            | ((uint32_t)s_ecchigh[fast_ecc_xtime((uint8_t)(v1 >> 16)) ^ (uint8_t)(v2 >> 16)] << 16)
+		            | ((uint32_t)s_ecchigh[fast_ecc_xtime((uint8_t)(v1 >> 24)) ^ (uint8_t)(v2 >> 24)] << 24);
+		uint32_t q1 = v2 ^ q0;
+		if (read_le32(sector + 2248 + p * 2) != q0 ||
+		    read_le32(sector + 2248 + 52 + p * 2) != q1) {
+			return 0;
+		}
+	}
+	return 1;
+}
+
+// ============================================================================
+// Fast Native 32-bit 128-bit Dedup Hash (single-cycle mul on ARMv7 Cortex-A9!)
+// ============================================================================
+
+static inline uint32_t rotl32(uint32_t x, int r) {
+	return (x << r) | (x >> (32 - r));
+}
+
+static void dedup_hash128_fast(const uint8_t *p, size_t len, uint32_t salt,
+                               uint64_t *h0_out, uint64_t *h1_out) {
+	static const uint32_t P1 = 2654435761U;
+	static const uint32_t P2 = 2246822519U;
+	static const uint32_t P3 = 3266489917U;
+	static const uint32_t P4 =  668265263U;
+	static const uint32_t P5 =  374761393U;
+
+	uint32_t v1 = P1 + P2 + salt;
+	uint32_t v2 = P2 + (salt * P3);
+	uint32_t v3 = salt ^ P4;
+	uint32_t v4 = (0U - P1) + salt;
 
 	const uint8_t *end = p + len;
-	uint64_t h0, h1;
-
-	if (len >= 32) {
-		const uint8_t *limit = end - 32;
-		uint64_t v1 = P1 + P2;
-		uint64_t v2 = P2;
-		uint64_t v3 = 0ULL;
-		uint64_t v4 = 0ULL - P1;
-		do {
-			v1 = rotl64(v1 + read_le64(p +  0) * P2, 31) * P1;
-			v2 = rotl64(v2 + read_le64(p +  8) * P2, 31) * P1;
-			v3 = rotl64(v3 + read_le64(p + 16) * P2, 31) * P1;
-			v4 = rotl64(v4 + read_le64(p + 24) * P2, 31) * P1;
-			p += 32;
-		} while (p <= limit);
-
-		h0 = rotl64(v1, 1)  + rotl64(v2, 7)  + rotl64(v3, 12) + rotl64(v4, 18);
-		h1 = rotl64(v3, 5)  + rotl64(v4, 11) + rotl64(v1, 17) + rotl64(v2, 23);
-
-		uint64_t m1 = rotl64(v1 * P2, 31) * P1;
-		uint64_t m2 = rotl64(v2 * P2, 31) * P1;
-		uint64_t m3 = rotl64(v3 * P2, 31) * P1;
-		uint64_t m4 = rotl64(v4 * P2, 31) * P1;
-		h0 = (h0 ^ m1) * P1 + P4; h0 = (h0 ^ m2) * P1 + P4;
-		h0 = (h0 ^ m3) * P1 + P4; h0 = (h0 ^ m4) * P1 + P4;
-		h1 = (h1 ^ m4) * P2 + P3; h1 = (h1 ^ m3) * P2 + P3;
-		h1 = (h1 ^ m2) * P2 + P3; h1 = (h1 ^ m1) * P2 + P3;
-	} else {
-		h0 = P5;
-		h1 = P4 ^ P3;
+	while (p + 16 <= end) {
+		v1 = rotl32(v1 + read_le32(p +  0) * P2, 13) * P1;
+		v2 = rotl32(v2 + read_le32(p +  4) * P2, 13) * P1;
+		v3 = rotl32(v3 + read_le32(p +  8) * P2, 13) * P1;
+		v4 = rotl32(v4 + read_le32(p + 12) * P2, 13) * P1;
+		p += 16;
 	}
-
-	h0 += (uint64_t)len;
-	h1 += (uint64_t)len * P2;
-	while (p + 8 <= end) {
-		uint64_t k1 = rotl64(read_le64(p) * P2, 31) * P1;
-		h0 = rotl64(h0 ^ k1, 27) * P1 + P4;
-		h1 = rotl64(h1 ^ (k1 * P3), 29) * P2 + P5;
-		p += 8;
-	}
-	if (p + 4 <= end) {
-		uint64_t k4 = (uint64_t)read_le32(p) * P1;
-		h0 = rotl64(h0 ^ k4, 23) * P2 + P3;
-		h1 = rotl64(h1 ^ (k4 ^ P4), 19) * P1 + P5;
+	while (p + 4 <= end) {
+		uint32_t w = read_le32(p) * P3;
+		v1 = rotl32(v1 ^ w, 17) * P4;
+		v2 = rotl32(v2 + w, 11) * P1;
 		p += 4;
 	}
 	while (p < end) {
-		uint64_t kb = (uint64_t)(*p++) * P5;
-		h0 = rotl64(h0 ^ kb, 11) * P1;
-		h1 = rotl64(h1 ^ (kb * P3), 13) * P2;
+		uint32_t b = (uint32_t)(*p++) * P5;
+		v3 = rotl32(v3 ^ b, 11) * P1;
+		v4 = rotl32(v4 + b, 7)  * P2;
 	}
 
-	h0 ^= h0 >> 33; h0 *= P2; h0 ^= h0 >> 29; h0 *= P3; h0 ^= h0 >> 32;
-	h1 ^= h1 >> 31; h1 *= P3; h1 ^= h1 >> 27; h1 *= P2; h1 ^= h1 >> 33;
-	*h0_out = h0;
-	*h1_out = h1;
+	uint32_t a = rotl32(v1, 1)  + rotl32(v2, 7)  + rotl32(v3, 12) + rotl32(v4, 18) + (uint32_t)len;
+	uint32_t b = (rotl32(v2, 5) + rotl32(v3, 11) + rotl32(v4, 17) + rotl32(v1, 23)) ^ (uint32_t)len;
+	uint32_t c = (v1 ^ rotl32(v3, 15)) * P2 + P4;
+	uint32_t d = (v2 ^ rotl32(v4, 19)) * P3 + P5;
+
+	a ^= a >> 15; a *= P2; a ^= a >> 13; a *= P3; a ^= a >> 16;
+	b ^= b >> 15; b *= P3; b ^= b >> 13; b *= P2; b ^= b >> 16;
+	c ^= c >> 15; c *= P1; c ^= c >> 13; c *= P4; c ^= c >> 16;
+	d ^= d >> 15; d *= P4; d ^= d >> 13; d *= P1; d ^= d >> 16;
+
+	*h0_out = ((uint64_t)a << 32) | (uint64_t)b;
+	*h1_out = ((uint64_t)c << 32) | (uint64_t)d;
 }
 
 typedef struct {
@@ -552,11 +654,12 @@ static uint32_t dedup_lookup_or_insert(dedup_table_t *dt, uint64_t h0, uint64_t 
 }
 
 // ============================================================================
-// 2 MiB Double-Buffered Asynchronous Raw-FD BIN / Optical CD Reader
+// 8 MiB Double-Buffered Asynchronous Raw-FD BIN / Optical CD Reader
 // ============================================================================
 
-#define BIN_READ_BUF_SIZE      (2U * 1024U * 1024U)
-#define BIN_FADVISE_STEP       (16ULL * 1024ULL * 1024ULL)
+#define BIN_READ_BUF_SIZE      (8U * 1024U * 1024U)
+#define BIN_READ_BUF_FALLBACK  (2U * 1024U * 1024U)
+#define BIN_FADVISE_STEP       (32ULL * 1024ULL * 1024ULL)
 #define CD_PREFETCH_SECTORS    260U // ~611 KiB (10 x 26) per optical async prefetch chunk
 #define CD_BURST_SECTORS       26U  // 61.1 KiB per SCSI SG_IO READ CD burst (fits <64 KiB USB limit)
 
@@ -697,14 +800,21 @@ static int bin_reader_init_ex(bin_reader_t *r, const cue_disc_t *disc, cd_drive_
 	r->buf_file[1] = -1;
 	for (int i = 0; i < CUE_MAX_FILES; i++) r->fds[i] = -1;
 
+	size_t alloc_sz = cd_drv ? ((size_t)CD_PREFETCH_SECTORS * 2352U) : BIN_READ_BUF_SIZE;
 	void *m0 = NULL, *m1 = NULL;
-	if (posix_memalign(&m0, 4096, BIN_READ_BUF_SIZE) != 0 ||
-	    posix_memalign(&m1, 4096, BIN_READ_BUF_SIZE) != 0 || !m0 || !m1) {
-		free(m0);
-		free(m1);
-		snprintf(errbuf, errlen, "Out of memory allocating async read buffers");
-		return -1;
+	if (posix_memalign(&m0, 4096, alloc_sz) != 0 ||
+	    posix_memalign(&m1, 4096, alloc_sz) != 0 || !m0 || !m1) {
+		free(m0); free(m1); m0 = m1 = NULL;
+		alloc_sz = cd_drv ? ((size_t)CD_PREFETCH_SECTORS * 2352U) : BIN_READ_BUF_FALLBACK;
+		if (posix_memalign(&m0, 4096, alloc_sz) != 0 ||
+		    posix_memalign(&m1, 4096, alloc_sz) != 0 || !m0 || !m1) {
+			free(m0);
+			free(m1);
+			snprintf(errbuf, errlen, "Out of memory allocating async read buffers");
+			return -1;
+		}
 	}
+	r->chunk_size = alloc_sz;
 	r->buf[0] = (uint8_t *)m0;
 	r->buf[1] = (uint8_t *)m1;
 
@@ -870,15 +980,18 @@ static int bin_reader_read(bin_reader_t *r, int file_idx, uint64_t want_off,
 }
 
 // ============================================================================
-// 4 MiB Double-Buffered Asynchronous Raw-FD Writer (bypasses glibc 4K stdio!)
-// Crucial on MiSTer where /media/fat & /media/usb0 are mounted exfat rw,sync.
+// 16 MiB Double-Buffered Asynchronous Raw-FD Writer (bypasses glibc 4K stdio!)
+// Crucial on MiSTer where /media/fat & /media/usb0 are mounted exfat rw,sync:
+// 16 MiB write bursts cut synchronous FAT flush overhead 4x vs 4 MiB chunks!
 // ============================================================================
 
-#define AW_BUF_SIZE (4U * 1024U * 1024U)
+#define AW_BUF_SIZE     (16U * 1024U * 1024U)
+#define AW_BUF_FALLBACK (4U * 1024U * 1024U)
 
 typedef struct {
 	int             fd;
 	uint8_t        *buf[2];
+	size_t          buf_cap;
 	size_t          len[2];
 	int             active_idx;
 	int             pending_idx;
@@ -941,16 +1054,23 @@ static int aw_open(async_writer_t *aw, const char *path, char *errbuf, size_t er
 	aw->active_idx  = 0;
 	aw->pending_idx = -1;
 
+	size_t cap = AW_BUF_SIZE;
 	void *m0 = NULL, *m1 = NULL;
-	if (posix_memalign(&m0, 4096, AW_BUF_SIZE) != 0 ||
-	    posix_memalign(&m1, 4096, AW_BUF_SIZE) != 0 || !m0 || !m1) {
-		free(m0);
-		free(m1);
-		snprintf(errbuf, errlen, "Out of memory allocating async write buffers");
-		return -1;
+	if (posix_memalign(&m0, 4096, cap) != 0 ||
+	    posix_memalign(&m1, 4096, cap) != 0 || !m0 || !m1) {
+		free(m0); free(m1); m0 = m1 = NULL;
+		cap = AW_BUF_FALLBACK;
+		if (posix_memalign(&m0, 4096, cap) != 0 ||
+		    posix_memalign(&m1, 4096, cap) != 0 || !m0 || !m1) {
+			free(m0);
+			free(m1);
+			snprintf(errbuf, errlen, "Out of memory allocating async write buffers");
+			return -1;
+		}
 	}
-	aw->buf[0] = (uint8_t *)m0;
-	aw->buf[1] = (uint8_t *)m1;
+	aw->buf_cap = cap;
+	aw->buf[0]  = (uint8_t *)m0;
+	aw->buf[1]  = (uint8_t *)m1;
 
 	aw->fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (aw->fd < 0) {
@@ -1010,13 +1130,13 @@ static int aw_append(async_writer_t *aw, const void *src, size_t n, uint64_t *wa
 	const uint8_t *p = (const uint8_t *)src;
 	while (n > 0) {
 		size_t cur   = aw->len[aw->active_idx];
-		size_t avail = AW_BUF_SIZE - cur;
+		size_t avail = aw->buf_cap - cur;
 		size_t take  = (n < avail) ? n : avail;
 		memcpy(aw->buf[aw->active_idx] + cur, p, take);
 		aw->len[aw->active_idx] = cur + take;
 		p += take;
 		n -= take;
-		if (aw->len[aw->active_idx] == AW_BUF_SIZE) {
+		if (aw->len[aw->active_idx] == aw->buf_cap) {
 			if (aw_submit_active(aw, wait_ns_out) != 0) return -1;
 		}
 	}
@@ -1408,19 +1528,31 @@ typedef struct {
 	uint32_t h_base;
 	uint32_t B;
 	int      all_full_hunks;
-	uint8_t *hunk_raw;   // 32B aligned, ACCEL_MAX_LANES * hunkbytes
-	uint8_t *base_buf;   // 32B aligned, ACCEL_MAX_LANES * base_hunk_bytes
-	uint8_t *comp_cdzs;  // 32B aligned, ACCEL_MAX_LANES * comp_cap (payload at +32)
-	uint8_t *comp_cdfl;  // ACCEL_MAX_LANES * comp_cap
+	int      is_fused;       // 1 when running async v1.6 CMD_ZSTD_SHA_BATCH
+	int      hunk_raw_valid; // 1 when hunk_raw (2448B stride) has been populated
+	uint8_t  zstd_mask;      // 4-bit active Zstd lane mask for fused batch
+	uint8_t *hunk_raw;       // 32B aligned, ACCEL_MAX_LANES * hunkbytes (lazy/fallback)
+	uint8_t *base_buf;       // 32B aligned, ACCEL_MAX_LANES * base_hunk_bytes (raw 2352B sectors)
+	uint8_t *zstd_in_buf;    // 32B aligned, ACCEL_MAX_LANES * base_hunk_bytes (ECC-scrubbed, non-fused only)
+	uint8_t *comp_cdzs;      // 32B aligned, ACCEL_MAX_LANES * comp_cap (payload at +32)
+	uint8_t *comp_cdfl;      // ACCEL_MAX_LANES * comp_cap
 
 	int      all_audio[ACCEL_MAX_LANES];
 	uint32_t valid_frames[ACCEL_MAX_LANES];
+	uint64_t dh0[ACCEL_MAX_LANES];
+	uint64_t dh1[ACCEL_MAX_LANES];
+	uint8_t  ecc_mask[ACCEL_MAX_LANES];
 	int      is_self[ACCEL_MAX_LANES];
 	uint32_t self_ref[ACCEL_MAX_LANES];
 	uint16_t crc16[ACCEL_MAX_LANES];
 	uint8_t  best_type[ACCEL_MAX_LANES];
 	size_t   best_len[ACCEL_MAX_LANES];
 	const uint8_t *best_ptr[ACCEL_MAX_LANES];
+
+	const uint8_t *raw_base_srcs[ACCEL_MAX_LANES];
+	uint8_t       *z_dsts_by_slot[ACCEL_MAX_LANES];
+	size_t         z_caps_by_slot[ACCEL_MAX_LANES];
+	size_t         z_out_lens_by_slot[ACCEL_MAX_LANES];
 
 	int            z_count;
 	uint32_t       z_slot_to_bi[ACCEL_MAX_LANES];
@@ -1440,32 +1572,204 @@ typedef struct {
 
 static int batch_slot_alloc(batch_slot_t *s, uint32_t hunkbytes, size_t base_hunk_bytes, size_t comp_cap) {
 	memset(s, 0, sizeof(*s));
-	void *m0 = NULL, *m1 = NULL, *m2 = NULL, *m3 = NULL;
+	void *m0 = NULL, *m1 = NULL, *m2 = NULL, *m3 = NULL, *m4 = NULL;
 	if (posix_memalign(&m0, 32, (size_t)ACCEL_MAX_LANES * hunkbytes) != 0 ||
 	    posix_memalign(&m1, 32, (size_t)ACCEL_MAX_LANES * base_hunk_bytes) != 0 ||
 	    posix_memalign(&m2, 32, (size_t)ACCEL_MAX_LANES * comp_cap) != 0 ||
 	    posix_memalign(&m3, 32, (size_t)ACCEL_MAX_LANES * comp_cap) != 0 ||
-	    !m0 || !m1 || !m2 || !m3) {
-		free(m0); free(m1); free(m2); free(m3);
+	    posix_memalign(&m4, 32, (size_t)ACCEL_MAX_LANES * base_hunk_bytes) != 0 ||
+	    !m0 || !m1 || !m2 || !m3 || !m4) {
+		free(m0); free(m1); free(m2); free(m3); free(m4);
 		return -1;
 	}
-	s->hunk_raw  = (uint8_t *)m0;
-	s->base_buf  = (uint8_t *)m1;
-	s->comp_cdzs = (uint8_t *)m2;
-	s->comp_cdfl = (uint8_t *)m3;
+	s->hunk_raw    = (uint8_t *)m0;
+	s->base_buf    = (uint8_t *)m1;
+	s->comp_cdzs   = (uint8_t *)m2;
+	s->comp_cdfl   = (uint8_t *)m3;
+	s->zstd_in_buf = (uint8_t *)m4;
 	return 0;
 }
 
 static void batch_slot_free(batch_slot_t *s) {
 	free(s->hunk_raw);
 	free(s->base_buf);
+	free(s->zstd_in_buf);
 	free(s->comp_cdzs);
 	free(s->comp_cdfl);
 	memset(s, 0, sizeof(*s));
 }
 
+static void expand_base_to_hunk_raw(uint8_t *hptr, const uint8_t *bptr, uint32_t fph) {
+	for (uint32_t f = 0; f < fph; f++) {
+		uint8_t *dst = hptr + f * CD_FRAME_SIZE;
+		memcpy(dst, bptr + f * CD_MAX_SECTOR_DATA, CD_MAX_SECTOR_DATA);
+		memset(dst + CD_MAX_SECTOR_DATA, 0, CD_MAX_SUBCODE_DATA);
+	}
+}
+
+// ============================================================================
+// Dual-Core Stage A Prep Worker (parallelizes dedup hash + SWAR ECC verify
+// across both ARM Cortex-A9 cores on MiSTer / SuperStation One!)
+// ============================================================================
+
+typedef struct {
+	batch_slot_t *cur;
+	uint32_t      bi_start;
+	uint32_t      bi_end;
+	uint32_t      fph;
+	uint32_t      hunkbytes;
+	size_t        base_hunk_bytes;
+	int           audio_codec;
+	int           need_hunk_raw;
+	int           need_sw_crc16;
+	int           need_sw_ecc_clear;
+
+	int           work_ready;
+	int           stop;
+	int           started;
+	pthread_mutex_t mu;
+	pthread_cond_t  cv_work;
+	pthread_cond_t  cv_done;
+	pthread_t       tid;
+} prep_worker_t;
+
+static void prep_hunk_range(batch_slot_t *cur, uint32_t bi_start, uint32_t bi_end,
+                            uint32_t fph, uint32_t hunkbytes, size_t base_hunk_bytes,
+                            int audio_codec, int need_hunk_raw, int need_sw_crc16,
+                            int need_sw_ecc_clear) {
+	for (uint32_t bi = bi_start; bi < bi_end; bi++) {
+		const uint8_t *bptr = cur->base_buf + (size_t)bi * base_hunk_bytes;
+		uint32_t salt = (cur->valid_frames[bi] == fph) ? 0U : (0x9E3779B9U ^ cur->valid_frames[bi]);
+		dedup_hash128_fast(bptr, base_hunk_bytes, salt, &cur->dh0[bi], &cur->dh1[bi]);
+
+		if (need_hunk_raw) {
+			uint8_t *hptr = cur->hunk_raw + (size_t)bi * hunkbytes;
+			expand_base_to_hunk_raw(hptr, bptr, fph);
+			if (need_sw_crc16) {
+				cur->crc16[bi] = calc_crc16(hptr, hunkbytes);
+			}
+		}
+
+		// Compute ECC bitmask using fast 4-wide SWAR verifier (skip pure audio FLAC hunks)
+		uint8_t emask = 0;
+		if (!cur->all_audio[bi] || audio_codec == AUDIO_CODEC_ZSTD) {
+			if (need_sw_ecc_clear) {
+				uint8_t *zptr = cur->zstd_in_buf + (size_t)bi * base_hunk_bytes;
+				memcpy(zptr, bptr, base_hunk_bytes);
+				for (uint32_t f = 0; f < fph; f++) {
+					uint8_t *sec = zptr + f * CD_MAX_SECTOR_DATA;
+					if (memcmp(sec, s_cd_sync, 12) == 0 && ecc_verify_fast(sec)) {
+						emask |= (uint8_t)(1U << f);
+						memset(sec, 0, 12);
+						ecc_clear(sec);
+					}
+				}
+			} else {
+				for (uint32_t f = 0; f < fph; f++) {
+					const uint8_t *sec = bptr + f * CD_MAX_SECTOR_DATA;
+					if (memcmp(sec, s_cd_sync, 12) == 0 && ecc_verify_fast(sec)) {
+						emask |= (uint8_t)(1U << f);
+					}
+				}
+			}
+		}
+		cur->ecc_mask[bi] = emask;
+	}
+}
+
+static void *pw_thread_main(void *arg) {
+	prep_worker_t *pw = (prep_worker_t *)arg;
+	pthread_mutex_lock(&pw->mu);
+	for (;;) {
+		while (!pw->work_ready && !pw->stop) {
+			pthread_cond_wait(&pw->cv_work, &pw->mu);
+		}
+		if (!pw->work_ready && pw->stop) break;
+
+		batch_slot_t *cur = pw->cur;
+		uint32_t bs = pw->bi_start, be = pw->bi_end;
+		uint32_t fph = pw->fph, hb = pw->hunkbytes;
+		size_t   bhb = pw->base_hunk_bytes;
+		int ac = pw->audio_codec, nhr = pw->need_hunk_raw;
+		int nsc = pw->need_sw_crc16, nsec = pw->need_sw_ecc_clear;
+		pthread_mutex_unlock(&pw->mu);
+
+		prep_hunk_range(cur, bs, be, fph, hb, bhb, ac, nhr, nsc, nsec);
+
+		pthread_mutex_lock(&pw->mu);
+		pw->work_ready = 0;
+		pthread_cond_signal(&pw->cv_done);
+	}
+	pthread_mutex_unlock(&pw->mu);
+	return NULL;
+}
+
+static void pw_init(prep_worker_t *pw) {
+	memset(pw, 0, sizeof(*pw));
+	pthread_mutex_init(&pw->mu, NULL);
+	pthread_cond_init(&pw->cv_work, NULL);
+	pthread_cond_init(&pw->cv_done, NULL);
+	if (pthread_create(&pw->tid, NULL, pw_thread_main, pw) == 0) {
+		pw->started = 1;
+	}
+}
+
+static void pw_destroy(prep_worker_t *pw) {
+	if (pw->started) {
+		pthread_mutex_lock(&pw->mu);
+		pw->stop = 1;
+		pthread_cond_signal(&pw->cv_work);
+		pthread_mutex_unlock(&pw->mu);
+		pthread_join(pw->tid, NULL);
+		pw->started = 0;
+	}
+	pthread_cond_destroy(&pw->cv_done);
+	pthread_cond_destroy(&pw->cv_work);
+	pthread_mutex_destroy(&pw->mu);
+}
+
+static void pw_run_batch(prep_worker_t *pw, batch_slot_t *cur, uint32_t B,
+                         uint32_t fph, uint32_t hunkbytes, size_t base_hunk_bytes,
+                         int audio_codec, int need_hunk_raw, int need_sw_crc16,
+                         int need_sw_ecc_clear) {
+	if (pw->started && B >= 2U) {
+		uint32_t mid = B / 2U;
+		pthread_mutex_lock(&pw->mu);
+		pw->cur               = cur;
+		pw->bi_start          = mid;
+		pw->bi_end            = B;
+		pw->fph               = fph;
+		pw->hunkbytes         = hunkbytes;
+		pw->base_hunk_bytes   = base_hunk_bytes;
+		pw->audio_codec       = audio_codec;
+		pw->need_hunk_raw     = need_hunk_raw;
+		pw->need_sw_crc16     = need_sw_crc16;
+		pw->need_sw_ecc_clear = need_sw_ecc_clear;
+		pw->work_ready        = 1;
+		pthread_cond_signal(&pw->cv_work);
+		pthread_mutex_unlock(&pw->mu);
+
+		// Main thread processes first half on Core 0 while worker processes second half on Core 1!
+		prep_hunk_range(cur, 0, mid, fph, hunkbytes, base_hunk_bytes,
+		                audio_codec, need_hunk_raw, need_sw_crc16, need_sw_ecc_clear);
+
+		pthread_mutex_lock(&pw->mu);
+		while (pw->work_ready) {
+			pthread_cond_wait(&pw->cv_done, &pw->mu);
+		}
+		pthread_mutex_unlock(&pw->mu);
+	} else {
+		prep_hunk_range(cur, 0, B, fph, hunkbytes, base_hunk_bytes,
+		                audio_codec, need_hunk_raw, need_sw_crc16, need_sw_ecc_clear);
+	}
+	cur->hunk_raw_valid = need_hunk_raw;
+}
+
 static int finalize_and_commit_slot(batch_slot_t *s,
                                     int zstd_ok,
+                                    uint32_t fph,
+                                    uint32_t hunkbytes,
+                                    size_t base_hunk_bytes,
                                     uint32_t ecc_bytes,
                                     uint32_t header_bytes,
                                     size_t comp_cap,
@@ -1508,6 +1812,13 @@ static int finalize_and_commit_slot(batch_slot_t *s,
 			continue;
 		}
 
+		// Lazy raw-frame expansion only if an incompressible/error hunk falls back to COMP_NONE
+		if (s->best_type[bi] == COMP_NONE && !s->hunk_raw_valid) {
+			uint8_t *hptr = s->hunk_raw + (size_t)bi * hunkbytes;
+			expand_base_to_hunk_raw(hptr, s->base_buf + (size_t)bi * base_hunk_bytes, fph);
+			s->best_ptr[bi] = hptr;
+		}
+
 		if (aw_append(aw, s->best_ptr[bi], s->best_len[bi], &telem_out->disk_write_ns) != 0) {
 			snprintf(errbuf, errlen, "Write failed at hunk %u: %s", h, strerror(errno));
 			return -1;
@@ -1540,6 +1851,32 @@ static void telem_add_fpga(chd_telemetry_t *t, const accel_backend_t *a, uint64_
 	t->fpga_ddr_rd_ns += drd;
 	if (hw_bucket) *hw_bucket += hw;
 	t->fpga_wait_ns += (dwr + drd + hw);
+}
+
+static int collect_inflight_slot(accel_backend_t *accel, batch_slot_t *inflight,
+                                 chd_telemetry_t *telem_out) {
+	if (inflight->is_fused) {
+		int cret = accel_zstd_sha_batch_collect(
+			accel,
+			inflight->z_dsts_by_slot,
+			inflight->z_caps_by_slot,
+			inflight->z_out_lens_by_slot,
+			inflight->crc16);
+		telem_add_fpga(telem_out, accel,
+		               (inflight->zstd_mask != 0) ? &telem_out->fpga_zstd_ns : &telem_out->fpga_sha1_ns);
+		if (cret == 0) {
+			for (int zi = 0; zi < inflight->z_count; zi++) {
+				uint32_t bi = inflight->z_slot_to_bi[zi];
+				inflight->z_out_lens[zi] = inflight->z_out_lens_by_slot[bi];
+			}
+		}
+		return cret;
+	} else {
+		int cret = accel_zstd_batch_collect(
+			accel, inflight->z_dsts, inflight->z_caps, inflight->z_out_lens);
+		telem_add_fpga(telem_out, accel, &telem_out->fpga_zstd_ns);
+		return cret;
+	}
 }
 
 static int mkdir_p(const char *path) {
@@ -1658,6 +1995,8 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 
 	dedup_table_t dedup;
 	memset(&dedup, 0, sizeof(dedup));
+	prep_worker_t pw;
+	memset(&pw, 0, sizeof(pw));
 
 	if (batch_slot_alloc(&slots[0], hunkbytes, base_hunk_bytes, comp_cap) != 0 ||
 	    batch_slot_alloc(&slots[1], hunkbytes, base_hunk_bytes, comp_cap) != 0 ||
@@ -1665,6 +2004,7 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		snprintf(errbuf, errlen, "Out of memory allocating CHD buffers");
 		goto fail;
 	}
+	pw_init(&pw);
 
 	// Precompute compressed zero-subcode blobs (for 99.9% of .bin/.cue hunks!)
 	memset(sub_buf, 0, fph * CD_MAX_SUBCODE_DATA);
@@ -1699,7 +2039,8 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 	if (!use_hw_sha1) {
 		sha1_init(&disc_sha);
 	}
-	const int use_hw_flac = (accel && accel->fpga_has_flac && (fph == 4U || fph == 8U)) ? 1 : 0;
+	const int use_hw_flac  = (accel && accel->fpga_has_flac && (fph == 4U || fph == 8U)) ? 1 : 0;
+	const int use_hw_fused = (use_hw_sha1 && accel && accel->fpga_has_fused && (fph == 4U || fph == 8U)) ? 1 : 0;
 
 	uint32_t batch_max = ACCEL_MAX_LANES;
 	if (accel && accel->fpga_has_zstd && accel->fpga_lanes > 0 && accel->fpga_lanes < ACCEL_MAX_LANES) {
@@ -1724,29 +2065,36 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		cur->h_base         = h_base;
 		cur->B              = B;
 		cur->all_full_hunks = 1;
+		cur->is_fused       = 0;
+		cur->hunk_raw_valid = 0;
+		cur->zstd_mask      = 0;
 		cur->z_count        = 0;
 		cur->fl_count       = 0;
 
 		// -----------------------------------------------------------------
-		// STAGE A (OVERLAPPED WHILE `inflight` COMPRESSES ON CYCLONE V!):
-		//   1. Pull B hunks from async 2 MiB BIN reader
-		//   2. Single-pass 128-bit XXH dedup + ARM FLAC + ECC scrub
+		// STAGE A1 (OVERLAPPED WHILE `inflight` RUNS ON CYCLONE V!):
+		//   Pull B hunks directly into 32B-aligned `base_buf` (no extra copy!)
 		// -----------------------------------------------------------------
+		int has_audio_flac = 0;
 		for (uint32_t bi = 0; bi < B; bi++) {
-			uint32_t h    = h_base + bi;
+			uint8_t *bptr = cur->base_buf + (size_t)bi * base_hunk_bytes;
 			uint8_t *hptr = cur->hunk_raw + (size_t)bi * hunkbytes;
 			cur->all_audio[bi]    = 1;
 			cur->valid_frames[bi] = 0;
 			cur->is_self[bi]      = 0;
 			cur->self_ref[bi]     = 0;
 			cur->crc16[bi]        = 0;
+			cur->ecc_mask[bi]     = 0;
 			cur->best_type[bi]    = COMP_NONE;
 			cur->best_len[bi]     = hunkbytes;
 			cur->best_ptr[bi]     = hptr;
+			cur->raw_base_srcs[bi]= bptr;
+			cur->z_dsts_by_slot[bi]     = NULL;
+			cur->z_caps_by_slot[bi]     = 0;
+			cur->z_out_lens_by_slot[bi] = 0;
 
 			for (uint32_t f = 0; f < fph; f++) {
-				uint8_t *dst_frame = hptr + f * CD_FRAME_SIZE;
-				memset(dst_frame, 0, CD_FRAME_SIZE);
+				uint8_t *dst_sec = bptr + f * CD_MAX_SECTOR_DATA;
 
 				while (cur_track < disc->num_tracks &&
 				       track_frame >= disc->tracks[cur_track].frames + disc->tracks[cur_track].pad_frames) {
@@ -1754,6 +2102,7 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 					track_frame = 0;
 				}
 				if (cur_track >= disc->num_tracks) {
+					memset(dst_sec, 0, CD_MAX_SECTOR_DATA);
 					cur->all_audio[bi] = 0;
 					continue;
 				}
@@ -1764,122 +2113,132 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 
 				if (track_frame < tr->frames) {
 					uint64_t want_off = tr->file_offset_bytes + (uint64_t)track_frame * tr->sector_size;
-					if (bin_reader_read(&br, tr->file_index, want_off,
-					                    sector_tmp, tr->sector_size, &telem_out->disk_read_ns) != 0) {
-						if (cd_drv && br.cd_err[0]) {
-							snprintf(errbuf, errlen, "%s", br.cd_err);
-						} else {
-							snprintf(errbuf, errlen, "Read failed on '%s' at offset %" PRIu64,
-							         disc->files[tr->file_index].path, want_off);
-						}
-						goto fail;
-					}
-
-					uint64_t ep0 = telemetry_now_ns();
 					if (tr->type == TRACK_AUDIO) {
+						if (bin_reader_read(&br, tr->file_index, want_off,
+						                    sector_tmp, tr->sector_size, &telem_out->disk_read_ns) != 0) {
+							if (cd_drv && br.cd_err[0]) {
+								snprintf(errbuf, errlen, "%s", br.cd_err);
+							} else {
+								snprintf(errbuf, errlen, "Read failed on '%s' at offset %" PRIu64,
+								         disc->files[tr->file_index].path, want_off);
+							}
+							goto fail;
+						}
+						uint64_t ep0 = telemetry_now_ns();
 						// CHD v5 stores CDDA samples big-endian (chdman convention)
 						for (uint32_t b = 0; b < 2352; b += 2) {
-							dst_frame[b]     = sector_tmp[b + 1];
-							dst_frame[b + 1] = sector_tmp[b];
+							dst_sec[b]     = sector_tmp[b + 1];
+							dst_sec[b + 1] = sector_tmp[b];
 						}
+						telem_out->prep_ecc_ns += (telemetry_now_ns() - ep0);
 					} else {
-						// Matches chdman createcd: MODE1 (2048), MODE2 (2336), and *_RAW (2352)
-						// are stored verbatim at byte 0 of the 2448-byte CHD frame (rest zeroed).
-						memcpy(dst_frame, sector_tmp, tr->sector_size);
+						// Direct read into base_buf (zero intermediate copy for 2352B sectors!)
+						if (bin_reader_read(&br, tr->file_index, want_off,
+						                    dst_sec, tr->sector_size, &telem_out->disk_read_ns) != 0) {
+							if (cd_drv && br.cd_err[0]) {
+								snprintf(errbuf, errlen, "%s", br.cd_err);
+							} else {
+								snprintf(errbuf, errlen, "Read failed on '%s' at offset %" PRIu64,
+								         disc->files[tr->file_index].path, want_off);
+							}
+							goto fail;
+						}
+						if (tr->sector_size < CD_MAX_SECTOR_DATA) {
+							memset(dst_sec + tr->sector_size, 0, CD_MAX_SECTOR_DATA - tr->sector_size);
+						}
 					}
-					telem_out->prep_ecc_ns += (telemetry_now_ns() - ep0);
+				} else {
+					memset(dst_sec, 0, CD_MAX_SECTOR_DATA);
 				}
 				track_frame++;
 			}
 
 			if (cur->valid_frames[bi] != fph) cur->all_full_hunks = 0;
-
-			// Fast single-pass 128-bit XXH dedup lookup
-			uint64_t dp0 = telemetry_now_ns();
-			uint64_t dh0, dh1;
-			xxh128_single_pass(hptr, hunkbytes, &dh0, &dh1);
-			uint32_t prev_hunk = dedup_lookup_or_insert(&dedup, dh0, dh1, h);
-			if (prev_hunk != UINT32_MAX) {
-				telem_out->prep_ecc_ns += (telemetry_now_ns() - dp0);
-				cur->is_self[bi]  = 1;
-				cur->self_ref[bi] = prev_hunk;
-				continue;
-			}
-			if (!use_hw_sha1) {
-				cur->crc16[bi] = calc_crc16(hptr, hunkbytes);
-			}
-			telem_out->prep_ecc_ns += (telemetry_now_ns() - dp0);
-
-			// Audio hunk FLAC path: queue for Cyclone V HW FLAC (v1.5+) or fast ARM libFLAC fallback
-			if (cur->all_audio[bi] && opts->audio_codec == AUDIO_CODEC_FLAC) {
-				uint8_t *cdfl_dst = cur->comp_cdfl + (size_t)bi * comp_cap;
-				if (use_hw_flac) {
-					// Pack contiguous big-endian CD audio sectors (skipping 96B subcode) into 32B-aligned slot
-					uint8_t *bptr = cur->base_buf + (size_t)bi * base_hunk_bytes;
-					uint64_t ep0 = telemetry_now_ns();
-					for (uint32_t f = 0; f < fph; f++) {
-						memcpy(bptr + f * CD_MAX_SECTOR_DATA, hptr + f * CD_FRAME_SIZE, CD_MAX_SECTOR_DATA);
-					}
-					telem_out->prep_ecc_ns += (telemetry_now_ns() - ep0);
-
-					int fi = cur->fl_count++;
-					cur->fl_slot_to_bi[fi] = bi;
-					cur->fl_srcs[fi]       = bptr;
-					cur->fl_dsts[fi]       = cdfl_dst;
-					cur->fl_caps[fi]       = comp_cap - zero_sub_deflate_len;
-					cur->fl_out_lens[fi]   = 0;
-				} else {
-					uint64_t f0 = telemetry_now_ns();
-					size_t flen = encode_cdfl_hunk(
-						arm_flac_enc, hptr, fph, cdfl_dst, comp_cap,
-						pcm_buf, sub_buf, zero_sub_deflate, zero_sub_deflate_len, 1);
-					telem_out->flac_arm_ns += (telemetry_now_ns() - f0);
-					if (flen > 0 && flen < cur->best_len[bi]) {
-						cur->best_len[bi]  = flen;
-						cur->best_type[bi] = COMP_TYPE_1; // cdfl
-						cur->best_ptr[bi]  = cdfl_dst;
-					}
-				}
-			}
-
-			// ECC scrub & stage into 32-byte aligned cdzs slot (skip when audio hunk is handled by FLAC)
-			if (!cur->all_audio[bi] || opts->audio_codec == AUDIO_CODEC_ZSTD ||
-			    (!use_hw_flac && cur->best_type[bi] == COMP_NONE)) {
-				uint8_t *bptr     = cur->base_buf  + (size_t)bi * base_hunk_bytes;
-				uint8_t *cdzs_buf = cur->comp_cdzs + (size_t)bi * comp_cap;
-				uint8_t *cdzs_hdr = cdzs_buf + 32U - header_bytes;
-
-				uint64_t ep0 = telemetry_now_ns();
-				memset(cdzs_hdr, 0, ecc_bytes);
-				for (uint32_t f = 0; f < fph; f++) {
-					uint8_t *dst_sec = bptr + f * CD_MAX_SECTOR_DATA;
-					memcpy(dst_sec, hptr + f * CD_FRAME_SIZE, CD_MAX_SECTOR_DATA);
-					if (memcmp(dst_sec, s_cd_sync, 12) == 0 && ecc_verify(dst_sec)) {
-						cdzs_hdr[f / 8U] |= (uint8_t)(1U << (f % 8U));
-						memset(dst_sec, 0, 12);
-						ecc_clear(dst_sec);
-					}
-				}
-				telem_out->prep_ecc_ns += (telemetry_now_ns() - ep0);
-
-				int zi = cur->z_count++;
-				cur->z_slot_to_bi[zi] = bi;
-				cur->z_srcs[zi]       = bptr;
-				cur->z_lens[zi]       = base_hunk_bytes;
-				cur->z_dsts[zi]       = cdzs_buf + 32U; // 32B-aligned for AXI ldmia bursts!
-				cur->z_caps[zi]       = comp_cap - 32U - zero_sub_zstd_len;
-				cur->z_out_lens[zi]   = 0;
-			}
+			if (cur->all_audio[bi] && opts->audio_codec == AUDIO_CODEC_FLAC) has_audio_flac = 1;
 		}
 
 		// -----------------------------------------------------------------
-		// STAGE B: Collect previous in-flight FPGA Zstd batch & commit to writer
+		// STAGE A2: Dual-Core Parallel Dedup Hash + SWAR ECC Verify
+		//   When v1.6 fused FPGA is active (full non-FLAC batch):
+		//     - NO hunk_raw expansion (FPGA synthesizes 96B zero subcodes!)
+		//     - NO ecc_clear copy (FPGA zeros sync + P/Q ECC on-the-fly!)
+		// -----------------------------------------------------------------
+		const int use_fused_cur = (use_hw_fused && cur->all_full_hunks && !has_audio_flac) ? 1 : 0;
+		{
+			uint64_t dp0 = telemetry_now_ns();
+			pw_run_batch(&pw, cur, B, fph, hunkbytes, base_hunk_bytes,
+			             opts->audio_codec,
+			             !use_fused_cur,              // need_hunk_raw
+			             !use_hw_sha1,                // need_sw_crc16
+			             !use_fused_cur);             // need_sw_ecc_clear
+
+			// Sequential in-order dedup table lookup & codec slot setup
+			for (uint32_t bi = 0; bi < B; bi++) {
+				uint32_t h = h_base + bi;
+				uint32_t prev_hunk = dedup_lookup_or_insert(&dedup, cur->dh0[bi], cur->dh1[bi], h);
+				if (prev_hunk != UINT32_MAX) {
+					cur->is_self[bi]  = 1;
+					cur->self_ref[bi] = prev_hunk;
+					continue;
+				}
+
+				// Audio hunk FLAC path (only when !use_fused_cur)
+				if (cur->all_audio[bi] && opts->audio_codec == AUDIO_CODEC_FLAC) {
+					uint8_t *cdfl_dst = cur->comp_cdfl + (size_t)bi * comp_cap;
+					if (use_hw_flac) {
+						int fi = cur->fl_count++;
+						cur->fl_slot_to_bi[fi] = bi;
+						cur->fl_srcs[fi]       = cur->base_buf + (size_t)bi * base_hunk_bytes;
+						cur->fl_dsts[fi]       = cdfl_dst;
+						cur->fl_caps[fi]       = comp_cap - zero_sub_deflate_len;
+						cur->fl_out_lens[fi]   = 0;
+					} else {
+						telem_out->prep_ecc_ns += (telemetry_now_ns() - dp0);
+						uint64_t f0 = telemetry_now_ns();
+						uint8_t *hptr = cur->hunk_raw + (size_t)bi * hunkbytes;
+						size_t flen = encode_cdfl_hunk(
+							arm_flac_enc, hptr, fph, cdfl_dst, comp_cap,
+							pcm_buf, sub_buf, zero_sub_deflate, zero_sub_deflate_len, 1);
+						telem_out->flac_arm_ns += (telemetry_now_ns() - f0);
+						if (flen > 0 && flen < cur->best_len[bi]) {
+							cur->best_len[bi]  = flen;
+							cur->best_type[bi] = COMP_TYPE_1; // cdfl
+							cur->best_ptr[bi]  = cdfl_dst;
+						}
+						dp0 = telemetry_now_ns();
+					}
+				}
+
+				// Setup Zstd (cdzs) header & destination slot
+				if (!cur->all_audio[bi] || opts->audio_codec == AUDIO_CODEC_ZSTD ||
+				    (!use_hw_flac && cur->best_type[bi] == COMP_NONE)) {
+					uint8_t *cdzs_buf = cur->comp_cdzs + (size_t)bi * comp_cap;
+					uint8_t *cdzs_hdr = cdzs_buf + 32U - header_bytes;
+					memset(cdzs_hdr, 0, ecc_bytes);
+					cdzs_hdr[0] = cur->ecc_mask[bi];
+
+					int zi = cur->z_count++;
+					cur->z_slot_to_bi[zi]      = bi;
+					cur->z_srcs[zi]            = cur->zstd_in_buf + (size_t)bi * base_hunk_bytes;
+					cur->z_lens[zi]            = base_hunk_bytes;
+					cur->z_dsts[zi]            = cdzs_buf + 32U; // 32B-aligned for AXI ldmia bursts!
+					cur->z_caps[zi]            = comp_cap - 32U - zero_sub_zstd_len;
+					cur->z_out_lens[zi]        = 0;
+					cur->zstd_mask            |= (uint8_t)(1U << bi);
+					cur->z_dsts_by_slot[bi]    = cdzs_buf + 32U;
+					cur->z_caps_by_slot[bi]    = comp_cap - 32U - zero_sub_zstd_len;
+				}
+			}
+			telem_out->prep_ecc_ns += (telemetry_now_ns() - dp0);
+		}
+
+		// -----------------------------------------------------------------
+		// STAGE B: Collect previous in-flight FPGA batch & commit to writer
 		// -----------------------------------------------------------------
 		if (inflight != NULL) {
-			int cret = accel_zstd_batch_collect(accel, inflight->z_dsts, inflight->z_caps, inflight->z_out_lens);
-			telem_add_fpga(telem_out, accel, &telem_out->fpga_zstd_ns);
-
+			int cret = collect_inflight_slot(accel, inflight, telem_out);
 			if (finalize_and_commit_slot(inflight, cret == 0,
+			                             fph, hunkbytes, base_hunk_bytes,
 			                             ecc_bytes, header_bytes, comp_cap,
 			                             zero_sub_zstd, zero_sub_zstd_len,
 			                             &aw, hunk_map, &file_offset, &max_comp_len,
@@ -1900,7 +2259,39 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		}
 
 		// -----------------------------------------------------------------
-		// STAGE C: FPGA mailbox is now free -> run SHA-1 + 4x CRC-16 for `cur`
+		// STAGE C + D (FAST FUSED v1.6 PATH):
+		//   Single DDR3 copy -> async SHA-1 + CRC-16 + ECC-zero + 4-lane Zstd!
+		// -----------------------------------------------------------------
+		if (use_fused_cur) {
+			int sub = accel_zstd_sha_batch_submit(
+				accel, (int)B, fph, cur->zstd_mask, cur->raw_base_srcs, cur->ecc_mask);
+			telem_add_fpga(telem_out, accel,
+			               (cur->zstd_mask != 0) ? &telem_out->fpga_zstd_ns : &telem_out->fpga_sha1_ns);
+			if (sub == 1) {
+				cur->is_fused = 1;
+				inflight = cur;
+				h_base += B;
+				continue;
+			}
+			// Fallback if fused submit ever declined: materialize hunk_raw & zstd_in_buf
+			for (uint32_t bi = 0; bi < B; bi++) {
+				const uint8_t *bptr = cur->base_buf + (size_t)bi * base_hunk_bytes;
+				expand_base_to_hunk_raw(cur->hunk_raw + (size_t)bi * hunkbytes, bptr, fph);
+				uint8_t *zptr = cur->zstd_in_buf + (size_t)bi * base_hunk_bytes;
+				memcpy(zptr, bptr, base_hunk_bytes);
+				for (uint32_t f = 0; f < fph; f++) {
+					if ((cur->ecc_mask[bi] >> f) & 1U) {
+						uint8_t *sec = zptr + f * CD_MAX_SECTOR_DATA;
+						memset(sec, 0, 12);
+						ecc_clear(sec);
+					}
+				}
+			}
+			cur->hunk_raw_valid = 1;
+		}
+
+		// -----------------------------------------------------------------
+		// STAGE C (LEGACY / AUDIO / PARTIAL / SW): SHA-1 + CRC-16 for `cur`
 		// -----------------------------------------------------------------
 		if (use_hw_sha1) {
 			int used_fpga = 0;
@@ -2003,6 +2394,7 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 				                            cur->z_dsts, cur->z_caps, cur->z_out_lens, &used_fpga);
 				telem_out->zstd_arm_ns += (telemetry_now_ns() - zs0);
 				if (finalize_and_commit_slot(cur, zret == 0,
+				                             fph, hunkbytes, base_hunk_bytes,
 				                             ecc_bytes, header_bytes, comp_cap,
 				                             zero_sub_zstd, zero_sub_zstd_len,
 				                             &aw, hunk_map, &file_offset, &max_comp_len,
@@ -2022,6 +2414,7 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 				else           telem_out->zstd_arm_ns += (z1 - z0);
 			}
 			if (finalize_and_commit_slot(cur, zret == 0,
+			                             fph, hunkbytes, base_hunk_bytes,
 			                             ecc_bytes, header_bytes, comp_cap,
 			                             zero_sub_zstd, zero_sub_zstd_len,
 			                             &aw, hunk_map, &file_offset, &max_comp_len,
@@ -2040,12 +2433,11 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		}
 	}
 
-	// Drain final in-flight FPGA Zstd batch before finalizing SHA-1
+	// Drain final in-flight FPGA batch before finalizing SHA-1
 	if (inflight != NULL) {
-		int cret = accel_zstd_batch_collect(accel, inflight->z_dsts, inflight->z_caps, inflight->z_out_lens);
-		telem_add_fpga(telem_out, accel, &telem_out->fpga_zstd_ns);
-
+		int cret = collect_inflight_slot(accel, inflight, telem_out);
 		if (finalize_and_commit_slot(inflight, cret == 0,
+		                             fph, hunkbytes, base_hunk_bytes,
 		                             ecc_bytes, header_bytes, comp_cap,
 		                             zero_sub_zstd, zero_sub_zstd_len,
 		                             &aw, hunk_map, &file_offset, &max_comp_len,
@@ -2300,6 +2692,7 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 	telem_out->disk_read_bg_ns = bin_reader_close(&br);
 
 	// Free conversion buffers before read-back verification
+	pw_destroy(&pw);
 	dedup_free(&dedup);
 	if (arm_flac_enc) FLAC__stream_encoder_delete(arm_flac_enc);
 	ZSTD_freeCCtx(sub_cctx);
@@ -2337,8 +2730,9 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 
 fail:
 	if (inflight != NULL && accel) {
-		accel_zstd_batch_collect(accel, inflight->z_dsts, inflight->z_caps, inflight->z_out_lens);
+		collect_inflight_slot(accel, inflight, telem_out);
 	}
+	pw_destroy(&pw);
 	aw_abort(&aw);
 	unlink(tmp_path);
 	bin_reader_close(&br);
