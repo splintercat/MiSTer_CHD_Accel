@@ -46,6 +46,12 @@ static uint64_t monotonic_us(void) {
 	return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
 }
 
+static uint64_t accel_now_ns(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
 // High-throughput 32-byte aligned AXI burst copy: ARM RAM -> O_SYNC DDR3
 // Uses 8-register ARMv7 `stmia` bursts (4-beat 64-bit AXI bursts) on 4K-aligned
 // DDR3 destinations while staying safe for arbitrary ARM source alignment!
@@ -355,6 +361,11 @@ int accel_zstd_batch_submit(accel_backend_t *b,
                             int count,
                             const uint8_t *const srcs[],
                             const size_t src_lens[]) {
+	if (b) {
+		b->last_ddr_wr_ns  = 0;
+		b->last_ddr_rd_ns  = 0;
+		b->last_hw_wait_ns = 0;
+	}
 	if (count <= 0 || count > ACCEL_MAX_LANES) return -1;
 #if defined(__arm__) || defined(__aarch64__)
 	if (!b->fpga_has_zstd || !b->ddr_map || count > (int)b->fpga_lanes) return 0;
@@ -362,6 +373,7 @@ int accel_zstd_batch_submit(accel_backend_t *b,
 		if (src_lens[k] > ACCEL_MAX_ZSTD_IN) return 0;
 	}
 
+	uint64_t t0 = accel_now_ns();
 	uint64_t arg0 = 0;
 	uint64_t mask = 0;
 	for (int k = 0; k < count; k++) {
@@ -372,8 +384,12 @@ int accel_zstd_batch_submit(accel_backend_t *b,
 		arg0 |= ((uint64_t)(src_lens[k] & 0xFFFFU)) << (k * 16);
 		mask |= (1ULL << k);
 	}
+	uint64_t t1 = accel_now_ns();
 
 	b->inflight_seq     = fpga_ring_doorbell(b, CMD_ZSTD_BATCH, arg0, mask);
+	uint64_t t2 = accel_now_ns();
+	b->last_ddr_wr_ns   = t1 - t0;
+	b->last_hw_wait_ns  = t2 - t1;
 	b->inflight_z_count = count;
 	b->inflight_active  = 1;
 	return 1;
@@ -387,21 +403,36 @@ int accel_zstd_batch_collect(accel_backend_t *b,
                              uint8_t *const dsts[],
                              const size_t dst_caps[],
                              size_t out_lens[]) {
+	if (b) {
+		b->last_ddr_wr_ns  = 0;
+		b->last_ddr_rd_ns  = 0;
+		b->last_hw_wait_ns = 0;
+	}
 #if defined(__arm__) || defined(__aarch64__)
 	if (!b->inflight_active) return -1;
 	b->inflight_active = 0;
 
+	uint64_t t0 = accel_now_ns();
 	uint64_t resp = 0;
-	if (fpga_wait_seq(b, b->inflight_seq, &resp) != 0) return -1;
+	if (fpga_wait_seq(b, b->inflight_seq, &resp) != 0) {
+		b->last_hw_wait_ns = accel_now_ns() - t0;
+		return -1;
+	}
+	uint64_t t1 = accel_now_ns();
+	b->last_hw_wait_ns = t1 - t0;
 
 	for (int k = 0; k < b->inflight_z_count; k++) {
 		size_t olen = (size_t)((resp >> (k * 16)) & 0xFFFFU);
-		if (olen == 0 || olen > dst_caps[k]) return -1;
+		if (olen == 0 || olen > dst_caps[k]) {
+			b->last_ddr_rd_ns = accel_now_ns() - t1;
+			return -1;
+		}
 		ddr_copy_from(dsts[k],
 		              b->ddr_map + OFF_OUT_BASE + (size_t)k * OFF_SLOT_STEP,
 		              olen);
 		out_lens[k] = olen;
 	}
+	b->last_ddr_rd_ns = accel_now_ns() - t1;
 	return 0;
 #else
 	(void)b; (void)dsts; (void)dst_caps; (void)out_lens;
@@ -421,13 +452,22 @@ int accel_zstd_batch(accel_backend_t *b,
 
 	int sub = accel_zstd_batch_submit(b, count, srcs, src_lens);
 	if (sub == 1) {
+		uint64_t sub_wr   = b->last_ddr_wr_ns;
+		uint64_t sub_wait = b->last_hw_wait_ns;
 		if (accel_zstd_batch_collect(b, dsts, dst_caps, out_lens) == 0) {
+			b->last_ddr_wr_ns  += sub_wr;
+			b->last_hw_wait_ns += sub_wait;
 			if (used_fpga_out) *used_fpga_out = 1;
 			return 0;
 		}
 	}
 
 	// Software fallback (ARM / host x86_64)
+	if (b) {
+		b->last_ddr_wr_ns  = 0;
+		b->last_ddr_rd_ns  = 0;
+		b->last_hw_wait_ns = 0;
+	}
 	if (used_fpga_out) *used_fpga_out = 0;
 	for (int k = 0; k < count; k++) {
 		size_t ret = ZSTD_compressCCtx((ZSTD_CCtx *)b->zstd_cctx,
@@ -463,11 +503,17 @@ int accel_flac_batch(accel_backend_t *b,
                      size_t out_lens[],
                      int *used_fpga_out) {
 	if (used_fpga_out) *used_fpga_out = 0;
+	if (b) {
+		b->last_ddr_wr_ns  = 0;
+		b->last_ddr_rd_ns  = 0;
+		b->last_hw_wait_ns = 0;
+	}
 	if (!b || count <= 0 || count > ACCEL_MAX_LANES) return -1;
 	if (num_frames_per_hunk != 1 && num_frames_per_hunk != 2) return -1;
 #if defined(__arm__) || defined(__aarch64__)
 	if (!b->fpga_has_flac || !b->ddr_map || b->inflight_active) return -1;
 
+	uint64_t t0 = accel_now_ns();
 	size_t in_bytes = (size_t)num_frames_per_hunk * 9408U;
 	uint64_t mask = 0;
 	for (int k = 0; k < count; k++) {
@@ -475,20 +521,29 @@ int accel_flac_batch(accel_backend_t *b,
 		            srcs[k], in_bytes);
 		mask |= (1ULL << k);
 	}
+	uint64_t t1 = accel_now_ns();
+	b->last_ddr_wr_ns = t1 - t0;
 
 	uint64_t resp = 0;
 	if (fpga_exec_cmd(b, CMD_FLAC_ENCODE, (uint64_t)num_frames_per_hunk, mask, &resp) != 0) {
+		b->last_hw_wait_ns = accel_now_ns() - t1;
 		return -1;
 	}
+	uint64_t t2 = accel_now_ns();
+	b->last_hw_wait_ns = t2 - t1;
 
 	for (int k = 0; k < count; k++) {
 		size_t olen = (size_t)((resp >> (k * 16)) & 0xFFFFU);
-		if (olen == 0 || olen > dst_caps[k]) return -1;
+		if (olen == 0 || olen > dst_caps[k]) {
+			b->last_ddr_rd_ns = accel_now_ns() - t2;
+			return -1;
+		}
 		ddr_copy_from(dsts[k],
 		              b->ddr_map + OFF_OUT_BASE + (size_t)k * OFF_SLOT_STEP,
 		              olen);
 		out_lens[k] = olen;
 	}
+	b->last_ddr_rd_ns = accel_now_ns() - t2;
 	if (used_fpga_out) *used_fpga_out = 1;
 	return 0;
 #else
@@ -499,9 +554,17 @@ int accel_flac_batch(accel_backend_t *b,
 
 int accel_sha1_init(accel_backend_t *b, int *used_fpga_out) {
 	if (used_fpga_out) *used_fpga_out = 0;
+	if (b) {
+		b->last_ddr_wr_ns  = 0;
+		b->last_ddr_rd_ns  = 0;
+		b->last_hw_wait_ns = 0;
+	}
 #if defined(__arm__) || defined(__aarch64__)
 	if (b->fpga_has_sha1 && b->ddr_map) {
-		if (fpga_exec_cmd(b, CMD_SHA1_INIT, 0, 0, NULL) == 0) {
+		uint64_t t0 = accel_now_ns();
+		int rc = fpga_exec_cmd(b, CMD_SHA1_INIT, 0, 0, NULL);
+		b->last_hw_wait_ns = accel_now_ns() - t0;
+		if (rc == 0) {
 			if (used_fpga_out) *used_fpga_out = 1;
 			return 0;
 		}
@@ -520,18 +583,28 @@ int accel_sha1_update_crc(accel_backend_t *b,
                           uint8_t digest_out[20],
                           int *used_fpga_out) {
 	if (used_fpga_out) *used_fpga_out = 0;
+	if (b) {
+		b->last_ddr_wr_ns  = 0;
+		b->last_ddr_rd_ns  = 0;
+		b->last_hw_wait_ns = 0;
+	}
 #if defined(__arm__) || defined(__aarch64__)
 	if (b->fpga_has_sha1 && b->ddr_map && len <= ACCEL_MAX_SHA_CHUNK) {
+		uint64_t t0 = accel_now_ns();
 		if (len > 0) {
 			ddr_copy_to(b->ddr_map + OFF_SHA_BASE, data, len);
 		}
+		uint64_t t1 = accel_now_ns();
+		b->last_ddr_wr_ns = t1 - t0;
+
 		uint64_t arg0 = (uint64_t)len;
 		if (do_finish) arg0 |= (1ULL << 32);
 		if (do_crc16)  arg0 |= (1ULL << 33);
 		uint64_t arg1 = (uint64_t)crc_hunkbytes;
 
 		uint64_t resp = 0;
-		if (fpga_exec_cmd(b, CMD_SHA1_UPDATE, arg0, arg1, &resp) == 0) {
+		int rc = fpga_exec_cmd(b, CMD_SHA1_UPDATE, arg0, arg1, &resp);
+		if (rc == 0) {
 			if (do_crc16 && crcs_out) {
 				crcs_out[0] = (uint16_t)((resp >>  0) & 0xFFFFU);
 				crcs_out[1] = (uint16_t)((resp >> 16) & 0xFFFFU);
@@ -541,9 +614,11 @@ int accel_sha1_update_crc(accel_backend_t *b,
 			if (do_finish && digest_out) {
 				fpga_read_digest(b, digest_out);
 			}
+			b->last_hw_wait_ns = accel_now_ns() - t1;
 			if (used_fpga_out) *used_fpga_out = 1;
 			return 0;
 		}
+		b->last_hw_wait_ns = accel_now_ns() - t1;
 	}
 #else
 	(void)b; (void)data; (void)len; (void)do_finish;
@@ -586,13 +661,22 @@ int accel_sha1_update_collect(accel_backend_t *b, int do_finish, uint8_t digest_
 
 int accel_sha1_final(accel_backend_t *b, uint8_t digest_out[20], int *used_fpga_out) {
 	if (used_fpga_out) *used_fpga_out = 0;
+	if (b) {
+		b->last_ddr_wr_ns  = 0;
+		b->last_ddr_rd_ns  = 0;
+		b->last_hw_wait_ns = 0;
+	}
 #if defined(__arm__) || defined(__aarch64__)
 	if (b->fpga_has_sha1 && b->ddr_map) {
-		if (fpga_exec_cmd(b, CMD_SHA1_FINAL, 0, 0, NULL) == 0) {
+		uint64_t t0 = accel_now_ns();
+		int rc = fpga_exec_cmd(b, CMD_SHA1_FINAL, 0, 0, NULL);
+		if (rc == 0) {
 			fpga_read_digest(b, digest_out);
+			b->last_hw_wait_ns = accel_now_ns() - t0;
 			if (used_fpga_out) *used_fpga_out = 1;
 			return 0;
 		}
+		b->last_hw_wait_ns = accel_now_ns() - t0;
 	}
 #else
 	(void)b; (void)digest_out;

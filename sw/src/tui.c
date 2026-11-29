@@ -80,7 +80,7 @@ static void tui_draw_bar(double pct, int width) {
 }
 
 static void tui_print_report(const char *label, const chd_telemetry_t *t) {
-	char tmp[2048];
+	char tmp[4096];
 	memset(tmp, 0, sizeof(tmp));
 	FILE *mf = fmemopen(tmp, sizeof(tmp) - 1, "w");
 	if (mf) {
@@ -811,6 +811,11 @@ static void tui_progress_cb(const char *phase, uint32_t done, uint32_t total,
 	double sh_p   = 100.0 * (double)t->sha1_arm_ns   / (double)conv_ns;
 	double ec_p   = 100.0 * (double)t->prep_ecc_ns   / (double)conv_ns;
 	double fp_p   = 100.0 * (double)t->fpga_wait_ns  / (double)conv_ns;
+	uint64_t ddr_ns = t->fpga_ddr_wr_ns + t->fpga_ddr_rd_ns;
+	double fd_p   = 100.0 * (double)ddr_ns           / (double)conv_ns;
+	double fz_p   = 100.0 * (double)t->fpga_zstd_ns  / (double)conv_ns;
+	double fs_p   = 100.0 * (double)t->fpga_sha1_ns  / (double)conv_ns;
+	double ff_p   = 100.0 * (double)t->fpga_flac_ns  / (double)conv_ns;
 
 	int is_verify = (phase && strcmp(phase, "VERIFYING") == 0);
 	uint64_t elapsed_ns = is_verify ? t->verify_ns : conv_ns;
@@ -836,6 +841,12 @@ static void tui_progress_cb(const char *phase, uint32_t done, uint32_t total,
 	tui_printf("  ARM SHA-1   : "); tui_draw_bar(sh_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", sh_p, (double)t->sha1_arm_ns / 1e9);
 	tui_printf("  ARM ECC     : "); tui_draw_bar(ec_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", ec_p, (double)t->prep_ecc_ns / 1e9);
 	tui_printf("  FPGA Wait   : "); tui_draw_bar(fp_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", fp_p, (double)t->fpga_wait_ns / 1e9);
+	if (t->fpga_wait_ns > 0) {
+		tui_printf("   - DDR Copy : "); tui_draw_bar(fd_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", fd_p, (double)ddr_ns / 1e9);
+		tui_printf("   - HW Zstd  : "); tui_draw_bar(fz_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", fz_p, (double)t->fpga_zstd_ns / 1e9);
+		tui_printf("   - HW SHA-1 : "); tui_draw_bar(fs_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", fs_p, (double)t->fpga_sha1_ns / 1e9);
+		tui_printf("   - HW FLAC  : "); tui_draw_bar(ff_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", ff_p, (double)t->fpga_flac_ns / 1e9);
+	}
 	tui_printf("====================================================================\n");
 	tui_flush();
 }
@@ -1117,7 +1128,7 @@ static int run_convert_batch_now(input_ctx_t *in, chd_app_config_t *cfg,
 
 	chd_telemetry_t batch_t;
 	telemetry_reset(&batch_t);
-	size_t ok_cnt = 0, skip_cnt = 0, fail_cnt = 0;
+	size_t ok_cnt = 0, clean_cnt = 0, skip_cnt = 0, fail_cnt = 0;
 	char last_err[256] = {0};
 
 	for (size_t i = 0; i < scan.count; i++) {
@@ -1142,6 +1153,8 @@ static int run_convert_batch_now(input_ctx_t *in, chd_app_config_t *cfg,
 		if (r == CONVERT_OK) {
 			ok_cnt++;
 			telemetry_add(&batch_t, &dt);
+		} else if (r == CONVERT_SKIPPED_DELETED) {
+			clean_cnt++;
 		} else if (r == CONVERT_SKIPPED_EXISTS) {
 			skip_cnt++;
 		} else {
@@ -1154,8 +1167,13 @@ static int run_convert_batch_now(input_ctx_t *in, chd_app_config_t *cfg,
 
 	tui_clear();
 	tui_printf("\033[1;36m====================================================================\033[0m\n");
-	tui_printf("\033[1;32m  Batch Complete!  Converted: %zu  Skipped: %zu  Failed: %zu\033[0m\n",
-	           ok_cnt, skip_cnt, fail_cnt);
+	if (clean_cnt > 0) {
+		tui_printf("\033[1;32m  Batch Complete!  Conv: %zu  Clean: %zu  Skip: %zu  Fail: %zu\033[0m\n",
+		           ok_cnt, clean_cnt, skip_cnt, fail_cnt);
+	} else {
+		tui_printf("\033[1;32m  Batch Complete!  Converted: %zu  Skipped: %zu  Failed: %zu\033[0m\n",
+		           ok_cnt, skip_cnt, fail_cnt);
+	}
 	tui_printf("\033[1;36m====================================================================\033[0m\n");
 	if (ok_cnt > 0) {
 		tui_print_report("Batch Total", &batch_t);
@@ -1216,8 +1234,10 @@ static int run_page_home(input_ctx_t *in, chd_app_config_t *cfg,
 		tui_printf("  Codecs/Hunk : %-20.20s | %u frm   Delete Orig: %s%s\033[0m\n",
 		           tui_audio_codec_str(cfg, accel),
 		           cfg->opts.frames_per_hunk,
-		           cfg->opts.delete_originals ? "\033[1;31m" : "",
-		           cfg->opts.delete_originals ? "ON" : "OFF");
+		           (cfg->opts.delete_originals || cfg->opts.delete_if_chd_exists) ? "\033[1;31m" : "",
+		           (cfg->opts.delete_originals && cfg->opts.delete_if_chd_exists) ? "ON+EXIST" :
+		           cfg->opts.delete_originals ? "ON" :
+		           cfg->opts.delete_if_chd_exists ? "EXIST" : "OFF");
 		tui_printf("--------------------------------------------------------------------\n");
 		tui_printf("  Controls : D-Pad/Arrows = Move   A/Enter = Open Mode%s\n",
 		           cfg->core_daemon ? "" : "   Q = Quit");
@@ -1455,7 +1475,7 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 static int run_page_convert(input_ctx_t *in, chd_app_config_t *cfg,
                             accel_backend_t *accel, tui_page_t *page_io) {
 	int sel = 0;
-	const int num_items = 10;
+	const int num_items = 11;
 	cue_list_t scan;
 	memset(&scan, 0, sizeof(scan));
 	int need_rescan = 1;
@@ -1478,7 +1498,7 @@ static int run_page_convert(input_ctx_t *in, chd_app_config_t *cfg,
 		           (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) ? "Home" : "Quit");
 		tui_printf("--------------------------------------------------------------------\n");
 
-		char labels[10][96];
+		char labels[11][96];
 		snprintf(labels[0], sizeof(labels[0]), "Target Folder       : %.40s", cfg->target_dir);
 		snprintf(labels[1], sizeof(labels[1]), "Recursive Subfolders: %s", cfg->recursive ? "ON" : "OFF");
 		snprintf(labels[2], sizeof(labels[2]), "Engine              : %s",
@@ -1491,23 +1511,27 @@ static int run_page_convert(input_ctx_t *in, chd_app_config_t *cfg,
 		snprintf(labels[5], sizeof(labels[5]), "Zstd Level (SW)     : %d", cfg->opts.zstd_level);
 		snprintf(labels[6], sizeof(labels[6]), "Delete Originals    : %s",
 		         cfg->opts.delete_originals ? "ON (ONLY after full libchdr verify!)" : "OFF (keep .bin/.cue/.iso)");
-		snprintf(labels[7], sizeof(labels[7]), ">>> START CONVERSION (%zu .cue/.iso disc%s found) <<<",
+		snprintf(labels[7], sizeof(labels[7]), "Delete If CHD Exists: %s",
+		         cfg->opts.delete_if_chd_exists ? "ON (verify existing .chd first!)" : "OFF (skip & keep originals)");
+		snprintf(labels[8], sizeof(labels[8]), ">>> START CONVERSION (%zu .cue/.iso disc%s found) <<<",
 		         scan.count, scan.count == 1 ? "" : "s");
-		snprintf(labels[8], sizeof(labels[8]), "Switch to SuperDock Optical Disc Ripper ->");
-		snprintf(labels[9], sizeof(labels[9]), "%s",
+		snprintf(labels[9], sizeof(labels[9]), "Switch to SuperDock Optical Disc Ripper ->");
+		snprintf(labels[10], sizeof(labels[10]), "%s",
 		         (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) ? "Back to Home" : "Quit");
 
 		for (int i = 0; i < num_items; i++) {
 			const char *color = "";
-			if (i == 2 && cfg->force_sw)              color = "\033[1;33m";
-			if (i == 6 && cfg->opts.delete_originals) color = "\033[1;31m";
-			if (i == 7 && scan.count > 0)             color = "\033[1;32m";
-			if (i == 8)                               color = "\033[1;36m";
+			if (i == 2 && cfg->force_sw)                  color = "\033[1;33m";
+			if (i == 6 && cfg->opts.delete_originals)     color = "\033[1;31m";
+			if (i == 7 && cfg->opts.delete_if_chd_exists) color = "\033[1;31m";
+			if (i == 8 && scan.count > 0)                 color = "\033[1;32m";
+			if (i == 9)                                   color = "\033[1;36m";
 			if (i == sel) tui_printf("  \033[7m > %-62.62s \033[0m\n", labels[i]);
 			else          tui_printf("   %s  %-62.62s\033[0m\n", color, labels[i]);
 		}
 		tui_printf("--------------------------------------------------------------------\n");
-		tui_printf("  CHDs are created next to each source .cue/.iso (existing skipped).\n");
+		tui_printf("  CHDs are created next to each source .cue/.iso (%s).\n",
+		           cfg->opts.delete_if_chd_exists ? "existing verified->clean" : "existing skipped");
 		tui_flush();
 
 		nav_key_t k = tui_wait_event(in, cfg, accel, &need_rescan, 1);
@@ -1568,17 +1592,19 @@ static int run_page_convert(input_ctx_t *in, chd_app_config_t *cfg,
 			} else if (sel == 6) {
 				cfg->opts.delete_originals = !cfg->opts.delete_originals;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 7 && k == NAV_SELECT) {
+			} else if (sel == 7) {
+				cfg->opts.delete_if_chd_exists = !cfg->opts.delete_if_chd_exists;
+			} else if (sel == 8 && k == NAV_SELECT) {
 				if (run_convert_batch_now(in, cfg, accel) != 0) {
 					cue_list_free(&scan);
 					return 1;
 				}
 				need_rescan = 1;
-			} else if (sel == 8 && k == NAV_SELECT) {
+			} else if (sel == 9 && k == NAV_SELECT) {
 				cue_list_free(&scan);
 				*page_io = TUI_PAGE_RIP;
 				return 0;
-			} else if (sel == 9 && k == NAV_SELECT) {
+			} else if (sel == 10 && k == NAV_SELECT) {
 				cue_list_free(&scan);
 				if (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) {
 					*page_io = TUI_PAGE_HOME;

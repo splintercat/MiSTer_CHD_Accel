@@ -51,6 +51,7 @@ static void usage(const char *prog) {
 		"  --hunk-frames 8|4      Frames per hunk: 8 (19584 B, default) or 4 (9792 B)\n"
 		"  --level <1..9>         Zstd compression level for SW backend (default: 3)\n"
 		"  --delete               Delete original .bin/.cue/.iso ONLY after verified CHD creation\n"
+		"  --delete-existing      If .chd already exists, verify it and delete original .bin/.cue/.iso\n"
 		"  --overwrite            Overwrite existing .chd files (default: skip existing)\n"
 		"  --no-verify            Skip libchdr read-back verification (ignored if --delete)\n"
 		"  --sw                   Force ARM/Host software engine (skip FPGA offload)\n"
@@ -255,9 +256,10 @@ int main(int argc, char **argv) {
 	cfg.opts.audio_codec       = AUDIO_CODEC_FLAC;
 	cfg.opts.frames_per_hunk   = 8;
 	cfg.opts.zstd_level        = 3;
-	cfg.opts.verify_after      = 1;
-	cfg.opts.delete_originals  = 0;
-	cfg.opts.overwrite         = 0;
+	cfg.opts.verify_after          = 1;
+	cfg.opts.delete_originals      = 0;
+	cfg.opts.delete_if_chd_exists  = 0;
+	cfg.opts.overwrite             = 0;
 	snprintf(cfg.rip_device, sizeof(cfg.rip_device), "/dev/sr0");
 	find_lookup_script(argv[0], cfg.lookup_script, sizeof(cfg.lookup_script));
 
@@ -336,6 +338,8 @@ int main(int argc, char **argv) {
 			cfg.opts.zstd_level = atoi(argv[++i]);
 		} else if (strcmp(argv[i], "--delete") == 0) {
 			cfg.opts.delete_originals = 1;
+		} else if (strcmp(argv[i], "--delete-existing") == 0) {
+			cfg.opts.delete_if_chd_exists = 1;
 		} else if (strcmp(argv[i], "--overwrite") == 0) {
 			cfg.opts.overwrite = 1;
 		} else if (strcmp(argv[i], "--no-verify") == 0) {
@@ -384,9 +388,10 @@ int main(int argc, char **argv) {
 	printf("  Codecs    : cdzs%s | hunk=%u frames | zstd_lvl=%d\n",
 	       cfg.opts.audio_codec == AUDIO_CODEC_FLAC ? ",cdfl" : " (all tracks)",
 	       cfg.opts.frames_per_hunk, cfg.opts.zstd_level);
-	printf("  Safety    : verify=%s | delete_originals=%s\n",
+	printf("  Safety    : verify=%s | delete_originals=%s | delete_existing=%s\n",
 	       (cfg.opts.verify_after || cfg.opts.delete_originals) ? "ON" : "OFF",
-	       cfg.opts.delete_originals ? "ON" : "OFF");
+	       cfg.opts.delete_originals ? "ON" : "OFF",
+	       cfg.opts.delete_if_chd_exists ? "ON" : "OFF");
 	if (accel.fpga_has_zstd || accel.fpga_has_sha1 || accel.fpga_has_flac) {
 		printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s%s)\n",
 		       accel.fpga_ver_maj, accel.fpga_ver_min, accel.fpga_lanes,
@@ -412,7 +417,7 @@ int main(int argc, char **argv) {
 	chd_telemetry_t batch_t;
 	telemetry_reset(&batch_t);
 
-	size_t ok_cnt = 0, skip_cnt = 0, fail_cnt = 0;
+	size_t ok_cnt = 0, skip_cnt = 0, clean_cnt = 0, fail_cnt = 0;
 	for (size_t i = 0; i < list.count; i++) {
 		printf("[%zu/%zu] %s\n", i + 1, list.count, list.paths[i]);
 		cue_disc_t disc;
@@ -442,6 +447,10 @@ int main(int argc, char **argv) {
 			printf("  [OK] Created: %s%s\n", out_chd,
 			       cfg.opts.delete_originals ? " (originals verified & deleted)" : "");
 			telemetry_print_report(stdout, disc.disc_name, &dt);
+		} else if (r == CONVERT_SKIPPED_DELETED) {
+			clean_cnt++;
+			printf("  [CLEAN] Existing CHD verified valid -> originals deleted: %s (verify %.1fs)\n\n",
+			       out_chd, (double)dt.verify_ns / 1e9);
 		} else if (r == CONVERT_SKIPPED_EXISTS) {
 			skip_cnt++;
 			printf("  [SKIP] Already exists: %s\n\n", out_chd);
@@ -454,7 +463,12 @@ int main(int argc, char **argv) {
 
 	batch_t.end_ns = telemetry_now_ns();
 	printf("============================================================\n");
-	printf("  Summary: converted=%zu  skipped=%zu  failed=%zu\n", ok_cnt, skip_cnt, fail_cnt);
+	if (clean_cnt > 0) {
+		printf("  Summary: converted=%zu  cleaned=%zu  skipped=%zu  failed=%zu\n",
+		       ok_cnt, clean_cnt, skip_cnt, fail_cnt);
+	} else {
+		printf("  Summary: converted=%zu  skipped=%zu  failed=%zu\n", ok_cnt, skip_cnt, fail_cnt);
+	}
 	if (ok_cnt > 1) {
 		telemetry_print_report(stdout, "Batch Overall", &batch_t);
 	}

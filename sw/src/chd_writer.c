@@ -1136,6 +1136,13 @@ static void compute_overall_sha1(const uint8_t rawsha1[20],
 // Full libchdr Read-Back Verification (overlapped with FPGA HW SHA-1!)
 // ============================================================================
 
+static int sha1_is_all_zero(const uint8_t h[20]) {
+	for (int i = 0; i < 20; i++) {
+		if (h[i] != 0) return 0;
+	}
+	return 1;
+}
+
 static int verify_chd_file(const char *chd_path,
                            const uint8_t expected_rawsha1[20],
                            const uint8_t expected_sha1[20],
@@ -1153,15 +1160,41 @@ static int verify_chd_file(const char *chd_path,
 	}
 
 	const chd_header *hdr = chd_get_header(chd);
-	if (memcmp(hdr->rawsha1, expected_rawsha1, 20) != 0 ||
-	    memcmp(hdr->sha1, expected_sha1, 20) != 0) {
-		snprintf(errbuf, errlen, "Verify failed: header SHA-1 mismatch");
+	if (hdr->hunkcount == 0 || hdr->hunkbytes == 0 || hdr->logicalbytes == 0) {
+		snprintf(errbuf, errlen, "Verify failed: invalid CHD geometry");
 		chd_close(chd);
 		return -1;
 	}
 
-	// Double-buffered 4-hunk batch buffers (32-byte aligned for ARM burst DDR3 copy)
-	const uint32_t batch_hunks = ACCEL_MAX_LANES;
+	const uint8_t *target_rawsha1 = expected_rawsha1;
+	if (expected_rawsha1 != NULL) {
+		if (memcmp(hdr->rawsha1, expected_rawsha1, 20) != 0 ||
+		    (expected_sha1 != NULL && memcmp(hdr->sha1, expected_sha1, 20) != 0)) {
+			snprintf(errbuf, errlen, "Verify failed: header SHA-1 mismatch");
+			chd_close(chd);
+			return -1;
+		}
+	} else {
+		// Self-verifying an existing CHD on disk: require v3+ and a non-zero header SHA-1
+		if (hdr->version < 3) {
+			snprintf(errbuf, errlen, "Verify failed: unsupported legacy CHD version %u", hdr->version);
+			chd_close(chd);
+			return -1;
+		}
+		target_rawsha1 = (hdr->version >= 4) ? hdr->rawsha1 : hdr->sha1;
+		if (sha1_is_all_zero(target_rawsha1)) {
+			snprintf(errbuf, errlen, "Verify failed: CHD header rawsha1 is empty/incomplete");
+			chd_close(chd);
+			return -1;
+		}
+		if (telem) {
+			telem->raw_bytes_in = hdr->logicalbytes;
+			telem->total_hunks  = hdr->hunkcount;
+		}
+	}
+
+	// Double-buffered batch buffers (32-byte aligned for ARM burst DDR3 copy)
+	const uint32_t batch_hunks = (hdr->hunkbytes <= 20480U) ? ACCEL_MAX_LANES : 1U;
 	size_t vbuf_sz = (size_t)batch_hunks * hdr->hunkbytes;
 	int use_hw_sha1 = 0;
 	if (accel && accel->fpga_has_sha1 && vbuf_sz <= ACCEL_MAX_SHA_CHUNK) {
@@ -1288,7 +1321,7 @@ static int verify_chd_file(const char *chd_path,
 
 	telem->verify_ns = telemetry_now_ns() - vt0;
 
-	if (memcmp(actual_rawsha1, expected_rawsha1, 20) != 0) {
+	if (memcmp(actual_rawsha1, target_rawsha1, 20) != 0) {
 		snprintf(errbuf, errlen, "Verify failed: decompressed rawsha1 mismatch!");
 		return -1;
 	}
@@ -1346,6 +1379,18 @@ static void fsync_parent_dir(const char *dir_path) {
 		fsync(dfd);
 		close(dfd);
 	}
+}
+
+static void delete_disc_originals(const cue_disc_t *disc) {
+	for (int i = 0; i < disc->num_files; i++) {
+		if (!bin_referenced_by_other_cue(disc, disc->files[i].path)) {
+			unlink(disc->files[i].path);
+		}
+	}
+	if (!disc->is_iso) {
+		unlink(disc->cue_path);
+	}
+	fsync_parent_dir(disc->base_dir);
 }
 
 // ============================================================================
@@ -1486,6 +1531,17 @@ static int finalize_and_commit_slot(batch_slot_t *s,
 	return 0;
 }
 
+static void telem_add_fpga(chd_telemetry_t *t, const accel_backend_t *a, uint64_t *hw_bucket) {
+	if (!t || !a) return;
+	uint64_t dwr = a->last_ddr_wr_ns;
+	uint64_t drd = a->last_ddr_rd_ns;
+	uint64_t hw  = a->last_hw_wait_ns;
+	t->fpga_ddr_wr_ns += dwr;
+	t->fpga_ddr_rd_ns += drd;
+	if (hw_bucket) *hw_bucket += hw;
+	t->fpga_wait_ns += (dwr + drd + hw);
+}
+
 static int mkdir_p(const char *path) {
 	char tmp[CUE_PATH_MAX];
 	snprintf(tmp, sizeof(tmp), "%s", path);
@@ -1535,6 +1591,22 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 	// Skip if output .chd already exists and overwrite == 0
 	struct stat st;
 	if (!opts->overwrite && stat(final_path, &st) == 0) {
+		if (opts->delete_if_chd_exists && cd_drv == NULL) {
+			if (!S_ISREG(st.st_mode)) {
+				snprintf(errbuf, errlen, "Existing path '%s' is not a regular file (originals preserved)", final_path);
+				return CONVERT_ERROR;
+			}
+			char verr[200] = {0};
+			if (verify_chd_file(final_path, NULL, NULL, accel, telem_out,
+			                    progress_cb, progress_userdata, verr, sizeof(verr)) != 0) {
+				snprintf(errbuf, errlen, "Existing CHD invalid (originals preserved): %s", verr);
+				return CONVERT_ERROR;
+			}
+			delete_disc_originals(disc);
+			telem_out->chd_bytes_out = (uint64_t)st.st_size;
+			telem_out->end_ns = telemetry_now_ns();
+			return CONVERT_SKIPPED_DELETED;
+		}
 		return CONVERT_SKIPPED_EXISTS;
 	}
 
@@ -1619,11 +1691,10 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 	int use_hw_sha1 = 0;
 	if (accel && accel->fpga_has_sha1) {
 		int used_fpga = 0;
-		uint64_t t0 = telemetry_now_ns();
 		if (accel_sha1_init(accel, &used_fpga) == 0 && used_fpga) {
 			use_hw_sha1 = 1;
 		}
-		telem_out->fpga_wait_ns += (telemetry_now_ns() - t0);
+		telem_add_fpga(telem_out, accel, &telem_out->fpga_sha1_ns);
 	}
 	if (!use_hw_sha1) {
 		sha1_init(&disc_sha);
@@ -1805,9 +1876,8 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		// STAGE B: Collect previous in-flight FPGA Zstd batch & commit to writer
 		// -----------------------------------------------------------------
 		if (inflight != NULL) {
-			uint64_t c0 = telemetry_now_ns();
 			int cret = accel_zstd_batch_collect(accel, inflight->z_dsts, inflight->z_caps, inflight->z_out_lens);
-			telem_out->fpga_wait_ns += (telemetry_now_ns() - c0);
+			telem_add_fpga(telem_out, accel, &telem_out->fpga_zstd_ns);
 
 			if (finalize_and_commit_slot(inflight, cret == 0,
 			                             ecc_bytes, header_bytes, comp_cap,
@@ -1833,7 +1903,6 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		// STAGE C: FPGA mailbox is now free -> run SHA-1 + 4x CRC-16 for `cur`
 		// -----------------------------------------------------------------
 		if (use_hw_sha1) {
-			uint64_t f0 = telemetry_now_ns();
 			int used_fpga = 0;
 			if (cur->all_full_hunks) {
 				if (accel_sha1_update_crc(accel, cur->hunk_raw, (size_t)B * hunkbytes,
@@ -1842,7 +1911,7 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 					snprintf(errbuf, errlen, "FPGA SHA-1/CRC-16 DMA error at hunk %u", h_base);
 					goto fail;
 				}
-				telem_out->fpga_wait_ns += (telemetry_now_ns() - f0);
+				telem_add_fpga(telem_out, accel, &telem_out->fpga_sha1_ns);
 			} else {
 				for (uint32_t bi = 0; bi < B; bi++) {
 					uint8_t *hptr = cur->hunk_raw + (size_t)bi * hunkbytes;
@@ -1852,9 +1921,9 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 							snprintf(errbuf, errlen, "FPGA SHA-1 DMA error at hunk %u", h_base + bi);
 							goto fail;
 						}
+						telem_add_fpga(telem_out, accel, &telem_out->fpga_sha1_ns);
 					}
 				}
-				telem_out->fpga_wait_ns += (telemetry_now_ns() - f0);
 				uint64_t c0 = telemetry_now_ns();
 				for (uint32_t bi = 0; bi < B; bi++) {
 					cur->crc16[bi] = calc_crc16(cur->hunk_raw + (size_t)bi * hunkbytes, hunkbytes);
@@ -1877,11 +1946,10 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		// -----------------------------------------------------------------
 		if (cur->fl_count > 0) {
 			int used_fpga = 0;
-			uint64_t f0 = telemetry_now_ns();
 			int fret = accel_flac_batch(accel, cur->fl_count, (fph == 8U) ? 2 : 1,
 			                            cur->fl_srcs, cur->fl_dsts, cur->fl_caps,
 			                            cur->fl_out_lens, &used_fpga);
-			telem_out->fpga_wait_ns += (telemetry_now_ns() - f0);
+			telem_add_fpga(telem_out, accel, &telem_out->fpga_flac_ns);
 
 			if (fret == 0 && used_fpga) {
 				for (int fi = 0; fi < cur->fl_count; fi++) {
@@ -1922,9 +1990,8 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		// STAGE D: Submit `cur` Zstd batch non-blocking to Cyclone V (or SW sync)
 		// -----------------------------------------------------------------
 		if (cur->z_count > 0 && accel && accel->fpga_has_zstd) {
-			uint64_t z0 = telemetry_now_ns();
 			int sub = accel_zstd_batch_submit(accel, cur->z_count, cur->z_srcs, cur->z_lens);
-			telem_out->fpga_wait_ns += (telemetry_now_ns() - z0);
+			telem_add_fpga(telem_out, accel, &telem_out->fpga_zstd_ns);
 			if (sub == 1) {
 				// Running asynchronously on FPGA! Loop immediately to prep next batch!
 				inflight = cur;
@@ -1951,8 +2018,8 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 				zret = accel_zstd_batch(accel, cur->z_count, cur->z_srcs, cur->z_lens,
 				                        cur->z_dsts, cur->z_caps, cur->z_out_lens, &used_fpga);
 				uint64_t z1 = telemetry_now_ns();
-				if (used_fpga) telem_out->fpga_wait_ns += (z1 - z0);
-				else           telem_out->zstd_arm_ns  += (z1 - z0);
+				if (used_fpga) telem_add_fpga(telem_out, accel, &telem_out->fpga_zstd_ns);
+				else           telem_out->zstd_arm_ns += (z1 - z0);
 			}
 			if (finalize_and_commit_slot(cur, zret == 0,
 			                             ecc_bytes, header_bytes, comp_cap,
@@ -1975,9 +2042,8 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 
 	// Drain final in-flight FPGA Zstd batch before finalizing SHA-1
 	if (inflight != NULL) {
-		uint64_t c0 = telemetry_now_ns();
 		int cret = accel_zstd_batch_collect(accel, inflight->z_dsts, inflight->z_caps, inflight->z_out_lens);
-		telem_out->fpga_wait_ns += (telemetry_now_ns() - c0);
+		telem_add_fpga(telem_out, accel, &telem_out->fpga_zstd_ns);
 
 		if (finalize_and_commit_slot(inflight, cret == 0,
 		                             ecc_bytes, header_bytes, comp_cap,
@@ -1996,12 +2062,11 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 	uint8_t rawsha1[20];
 	if (use_hw_sha1) {
 		int used_fpga = 0;
-		uint64_t f0 = telemetry_now_ns();
 		if (accel_sha1_final(accel, rawsha1, &used_fpga) != 0) {
 			snprintf(errbuf, errlen, "FPGA SHA-1 finalization failed");
 			goto fail;
 		}
-		telem_out->fpga_wait_ns += (telemetry_now_ns() - f0);
+		telem_add_fpga(telem_out, accel, &telem_out->fpga_sha1_ns);
 	} else {
 		sha1_final(&disc_sha, rawsha1);
 	}
@@ -2264,15 +2329,7 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 
 	// 12. Safe original deletion (ONLY after verified atomic commit, never for optical drive!)
 	if (opts->delete_originals && cd_drv == NULL) {
-		for (int i = 0; i < disc->num_files; i++) {
-			if (!bin_referenced_by_other_cue(disc, disc->files[i].path)) {
-				unlink(disc->files[i].path);
-			}
-		}
-		if (!disc->is_iso) {
-			unlink(disc->cue_path);
-		}
-		fsync_parent_dir(disc->base_dir);
+		delete_disc_originals(disc);
 	}
 
 	telem_out->end_ns = telemetry_now_ns();

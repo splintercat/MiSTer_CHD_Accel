@@ -32,6 +32,11 @@ typedef struct {
 	int               inflight_active;
 	uint32_t          inflight_seq;
 	int               inflight_z_count;
+
+	// Last-call micro-telemetry (nanoseconds, updated by each FPGA command)
+	uint64_t          last_ddr_wr_ns;
+	uint64_t          last_ddr_rd_ns;
+	uint64_t          last_hw_wait_ns;
 } accel_backend_t;
 
 int  accel_init(accel_backend_t *b, int zstd_level);

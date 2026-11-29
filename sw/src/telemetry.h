@@ -16,7 +16,12 @@ typedef struct {
 	uint64_t sha1_arm_ns;
 	uint64_t zstd_arm_ns;
 	uint64_t flac_arm_ns;
-	uint64_t fpga_wait_ns;
+	uint64_t fpga_wait_ns;     // Total FPGA path time (= ddr_wr + ddr_rd + zstd + sha1 + flac)
+	uint64_t fpga_ddr_wr_ns;   // ARM -> DDR3 O_SYNC burst copy time
+	uint64_t fpga_ddr_rd_ns;   // DDR3 -> ARM O_SYNC burst copy time
+	uint64_t fpga_zstd_ns;     // FPGA Zstd doorbell + polling wait time
+	uint64_t fpga_sha1_ns;     // FPGA SHA-1 / CRC-16 doorbell + polling wait time
+	uint64_t fpga_flac_ns;     // FPGA FLAC doorbell + polling wait time
 	uint64_t disk_write_ns;
 	uint64_t disk_write_bg_ns;
 	uint64_t disk_sync_ns;

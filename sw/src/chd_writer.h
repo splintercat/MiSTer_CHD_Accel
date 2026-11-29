@@ -18,9 +18,10 @@ typedef struct {
 	chd_audio_codec_t audio_codec;
 	uint32_t          frames_per_hunk; // 8 (standard 19584 B) or 4 (MiSTer fast-seek 9792 B)
 	int               zstd_level;      // 1..9 (default 3)
-	int               verify_after;    // 1 = full libchdr read-back + SHA-1 check (required for safe delete)
-	int               delete_originals;// 1 = delete .cue + exclusively-referenced .bin files on verified success
-	int               overwrite;       // 0 = skip if output .chd already exists
+	int               verify_after;        // 1 = full libchdr read-back + SHA-1 check (required for safe delete)
+	int               delete_originals;    // 1 = delete .cue + exclusively-referenced .bin files on verified success
+	int               delete_if_chd_exists;// 1 = when output .chd already exists, verify it and delete originals if valid
+	int               overwrite;           // 0 = skip if output .chd already exists
 } chd_convert_opts_t;
 
 typedef void (*chd_progress_cb)(const char *phase, uint32_t done_hunks, uint32_t total_hunks,
@@ -29,6 +30,7 @@ typedef void (*chd_progress_cb)(const char *phase, uint32_t done_hunks, uint32_t
 typedef enum {
 	CONVERT_OK = 0,
 	CONVERT_SKIPPED_EXISTS = 1,
+	CONVERT_SKIPPED_DELETED = 2, // Existing .chd verified valid; originals safely deleted
 	CONVERT_ERROR = -1
 } chd_convert_result_t;
 

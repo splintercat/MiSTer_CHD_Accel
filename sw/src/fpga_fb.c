@@ -211,15 +211,20 @@ void fpga_fb_show_cli_progress(accel_backend_t *accel,
 	double sh_p = 100.0 * (double)t->sha1_arm_ns   / (double)conv_ns;
 	double ec_p = 100.0 * (double)t->prep_ecc_ns   / (double)conv_ns;
 	double fp_p = 100.0 * (double)t->fpga_wait_ns  / (double)conv_ns;
+	uint64_t ddr_ns = t->fpga_ddr_wr_ns + t->fpga_ddr_rd_ns;
+	double fd_p = 100.0 * (double)ddr_ns           / (double)conv_ns;
+	double fz_p = 100.0 * (double)t->fpga_zstd_ns  / (double)conv_ns;
+	double fs_p = 100.0 * (double)t->fpga_sha1_ns  / (double)conv_ns;
+	double ff_p = 100.0 * (double)t->fpga_flac_ns  / (double)conv_ns;
 
 	int is_verify = (phase && strcmp(phase, "VERIFYING") == 0);
 	uint64_t elapsed_ns = is_verify ? t->verify_ns : conv_ns;
 	double done_mb = (double)done * ((double)t->raw_bytes_in / (double)(total ? total : 1)) / (1024.0 * 1024.0);
 	double speed   = (elapsed_ns > 1000000ULL) ? (done_mb / ((double)elapsed_ns / 1e9)) : 0.0;
 
-	fpga_fb_hline(&fb, 2, 4, 72, FB_COL_BCYAN, FB_COL_BG, FB_GLYPH_DHLINE);
+	fpga_fb_hline(&fb, 1, 4, 72, FB_COL_BCYAN, FB_COL_BG, FB_GLYPH_DHLINE);
 	if (accel->fpga_has_zstd || accel->fpga_has_sha1 || accel->fpga_has_flac) {
-		fpga_fb_printf(&fb, 3, 6, FB_COL_BCYAN, FB_COL_BG,
+		fpga_fb_printf(&fb, 2, 6, FB_COL_BCYAN, FB_COL_BG,
 		               "%s  |  FPGA v%u.%u (%s%s%s)",
 		               mode_title ? mode_title : "MiSTer CHD Accelerator",
 		               accel->fpga_ver_maj, accel->fpga_ver_min,
@@ -227,48 +232,57 @@ void fpga_fb_show_cli_progress(accel_backend_t *accel,
 		               accel->fpga_has_flac ? "+FLAC" : "",
 		               accel->fpga_has_sha1 ? "+SHA1" : "");
 	} else {
-		fpga_fb_printf(&fb, 3, 6, FB_COL_BYELLOW, FB_COL_BG,
+		fpga_fb_printf(&fb, 2, 6, FB_COL_BYELLOW, FB_COL_BG,
 		               "%s  |  ARM Software Mode (FPGA Idle)",
 		               mode_title ? mode_title : "MiSTer CHD Accelerator");
 	}
-	fpga_fb_hline(&fb, 4, 4, 72, FB_COL_BCYAN, FB_COL_BG, FB_GLYPH_DHLINE);
+	fpga_fb_hline(&fb, 3, 4, 72, FB_COL_BCYAN, FB_COL_BG, FB_GLYPH_DHLINE);
 
-	fpga_fb_printf(&fb, 6, 6, FB_COL_GRAY, FB_COL_BG, "Disc [%zu/%zu] :", disc_idx + 1, disc_total ? disc_total : 1);
-	fpga_fb_printf(&fb, 6, 20, FB_COL_WHITE, FB_COL_BG, "%.54s", disc_name ? disc_name : "");
+	fpga_fb_printf(&fb, 4, 6, FB_COL_GRAY, FB_COL_BG, "Disc [%zu/%zu] :", disc_idx + 1, disc_total ? disc_total : 1);
+	fpga_fb_printf(&fb, 4, 20, FB_COL_WHITE, FB_COL_BG, "%.54s", disc_name ? disc_name : "");
 
 	if (subtitle && subtitle[0]) {
-		fpga_fb_printf(&fb, 7, 6, FB_COL_GRAY, FB_COL_BG, "Details    :");
-		fpga_fb_printf(&fb, 7, 20, FB_COL_BCYAN, FB_COL_BG, "%.54s", subtitle);
+		fpga_fb_printf(&fb, 5, 6, FB_COL_GRAY, FB_COL_BG, "Details    :");
+		fpga_fb_printf(&fb, 5, 20, FB_COL_BCYAN, FB_COL_BG, "%.54s", subtitle);
 	}
 
-	fpga_fb_printf(&fb, 9, 6, FB_COL_GRAY, FB_COL_BG, "Phase      :");
-	fpga_fb_printf(&fb, 9, 20, FB_COL_BGREEN, FB_COL_BG, "%-12s", phase ? phase : "");
-	fpga_fb_printf(&fb, 9, 36, FB_COL_GRAY, FB_COL_BG, "Speed :");
-	fpga_fb_printf(&fb, 9, 44, FB_COL_BYELLOW, FB_COL_BG, "%6.2f MiB/s", speed);
+	fpga_fb_printf(&fb, 7, 6, FB_COL_GRAY, FB_COL_BG, "Phase      :");
+	fpga_fb_printf(&fb, 7, 20, FB_COL_BGREEN, FB_COL_BG, "%-12s", phase ? phase : "");
+	fpga_fb_printf(&fb, 7, 36, FB_COL_GRAY, FB_COL_BG, "Speed :");
+	fpga_fb_printf(&fb, 7, 44, FB_COL_BYELLOW, FB_COL_BG, "%6.2f MiB/s", speed);
 
-	fpga_fb_printf(&fb, 11, 6, FB_COL_GRAY, FB_COL_BG, "Progress   :");
-	fpga_fb_bar(&fb, 11, 20, 38, pct, FB_COL_BGREEN, FB_COL_DKGRAY);
-	fpga_fb_printf(&fb, 11, 60, FB_COL_WHITE, FB_COL_BG, "%5.1f%%", pct);
-	fpga_fb_printf(&fb, 12, 20, FB_COL_DKGRAY, FB_COL_BG, "Hunks: %u / %u", done, total);
+	fpga_fb_printf(&fb, 8, 6, FB_COL_GRAY, FB_COL_BG, "Progress   :");
+	fpga_fb_bar(&fb, 8, 20, 38, pct, FB_COL_BGREEN, FB_COL_DKGRAY);
+	fpga_fb_printf(&fb, 8, 60, FB_COL_WHITE, FB_COL_BG, "%5.1f%%", pct);
+	fpga_fb_printf(&fb, 9, 20, FB_COL_DKGRAY, FB_COL_BG, "Hunks: %u / %u", done, total);
 
-	fpga_fb_hline(&fb, 14, 4, 72, FB_COL_DKGRAY, FB_COL_BG, FB_GLYPH_HLINE);
-	fpga_fb_printf(&fb, 15, 6, FB_COL_BYELLOW, FB_COL_BG,
+	fpga_fb_hline(&fb, 11, 4, 72, FB_COL_DKGRAY, FB_COL_BG, FB_GLYPH_HLINE);
+	fpga_fb_printf(&fb, 12, 6, FB_COL_BYELLOW, FB_COL_BG,
 	               "LIVE BOTTLENECK : %-14s (%4.1f%% of conversion time)", dom, dom_pct);
-	fpga_fb_hline(&fb, 16, 4, 72, FB_COL_DKGRAY, FB_COL_BG, FB_GLYPH_HLINE);
+	fpga_fb_hline(&fb, 13, 4, 72, FB_COL_DKGRAY, FB_COL_BG, FB_GLYPH_HLINE);
 
-	const char *names[7] = { "Disk Read", "Disk Write", "ARM Zstd", "ARM FLAC", "ARM SHA-1", "ARM ECC", "FPGA Wait" };
-	double pcts[7] = { rd_p, wr_p, zs_p, fl_p, sh_p, ec_p, fp_p };
-	double secs[7] = {
-		(double)t->disk_read_ns / 1e9, (double)t->disk_write_ns / 1e9,
-		(double)t->zstd_arm_ns  / 1e9, (double)t->flac_arm_ns   / 1e9,
-		(double)t->sha1_arm_ns  / 1e9, (double)t->prep_ecc_ns   / 1e9,
-		(double)t->fpga_wait_ns / 1e9
+	const char *names[11] = {
+		"Disk Read", "Disk Write", "ARM Zstd", "ARM FLAC", "ARM SHA-1", "ARM ECC", "FPGA Wait",
+		" - DDR Copy", " - HW Zstd", " - HW SHA-1", " - HW FLAC"
 	};
-	uint8_t cols[7] = { FB_COL_BCYAN, FB_COL_BBLUE, FB_COL_BYELLOW, FB_COL_BMAGENTA, FB_COL_YELLOW, FB_COL_GRAY, FB_COL_BGREEN };
+	double pcts[11] = { rd_p, wr_p, zs_p, fl_p, sh_p, ec_p, fp_p, fd_p, fz_p, fs_p, ff_p };
+	double secs[11] = {
+		(double)t->disk_read_ns  / 1e9, (double)t->disk_write_ns / 1e9,
+		(double)t->zstd_arm_ns   / 1e9, (double)t->flac_arm_ns   / 1e9,
+		(double)t->sha1_arm_ns   / 1e9, (double)t->prep_ecc_ns   / 1e9,
+		(double)t->fpga_wait_ns  / 1e9,
+		(double)ddr_ns           / 1e9, (double)t->fpga_zstd_ns  / 1e9,
+		(double)t->fpga_sha1_ns  / 1e9, (double)t->fpga_flac_ns  / 1e9
+	};
+	uint8_t cols[11] = {
+		FB_COL_BCYAN, FB_COL_BBLUE, FB_COL_BYELLOW, FB_COL_BMAGENTA, FB_COL_YELLOW, FB_COL_GRAY, FB_COL_BGREEN,
+		FB_COL_CYAN, FB_COL_GREEN, FB_COL_YELLOW, FB_COL_MAGENTA
+	};
 
-	for (int i = 0; i < 7; i++) {
-		int row = 18 + i;
-		fpga_fb_printf(&fb, row, 6, FB_COL_GRAY, FB_COL_BG, "%-11s:", names[i]);
+	int nbars = (t->fpga_wait_ns > 0) ? 11 : 7;
+	for (int i = 0; i < nbars; i++) {
+		int row = 14 + i;
+		fpga_fb_printf(&fb, row, 6, (i >= 7) ? FB_COL_DKGRAY : FB_COL_GRAY, FB_COL_BG, "%-11s:", names[i]);
 		fpga_fb_bar(&fb, row, 20, 34, pcts[i], cols[i], FB_COL_DKGRAY);
 		fpga_fb_printf(&fb, row, 56, FB_COL_WHITE, FB_COL_BG, "%5.1f%% (%5.1fs)", pcts[i], secs[i]);
 	}

@@ -208,6 +208,7 @@ Conversion Options:
   --hunk-frames 8|4      Frames per hunk: 8 (19.6 KiB, default) or 4 (9.8 KiB, fast-seek)
   --level <1..9>         Zstd compression level when running in ARM SW mode (default: 3)
   --delete               Delete original .bin/.cue/.iso ONLY after full libchdr verify passes
+  --delete-existing      If .chd already exists, verify it and delete original .bin/.cue/.iso
   --overwrite            Overwrite existing .chd files (default: skip existing)
   --no-verify            Skip libchdr read-back verification (ignored if --delete is set)
   --sw                   Force ARM software engine (skip Cyclone V FPGA offload)
