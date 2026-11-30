@@ -294,10 +294,13 @@ EOF
         exit 1
     else
         info "SSH key auth unavailable; falling back to interactive password login for ${target_spec}."
-        # Reuse one SSH control connection so password users aren't prompted multiple times
-        local ctrl_path="/tmp/mister-chd-deploy-$$.sock"
+        # Reuse one SSH control connection inside a private temp dir so password users aren't prompted multiple times
+        local ctrl_dir
+        ctrl_dir="$(mktemp -d "${TMPDIR:-/tmp}/mister-chd-deploy.XXXXXX")"
+        chmod 700 "${ctrl_dir}"
+        local ctrl_path="${ctrl_dir}/ctl.sock"
         ssh_opts+=(-o ControlMaster=auto -o "ControlPath=${ctrl_path}" -o ControlPersist=30)
-        trap 'ssh -o ControlPath="'"${ctrl_path}"'" -O exit "'"${target_spec}"'" >/dev/null 2>&1 || true' RETURN
+        trap 'ssh -o ControlPath="'"${ctrl_path}"'" -O exit "'"${target_spec}"'" >/dev/null 2>&1 || true; rm -rf "'"${ctrl_dir}"'"' RETURN
     fi
 
     info "Deploying ${dist_dir}/ to ${target_spec}:/media/fat/Scripts/ ..."

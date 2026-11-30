@@ -4,9 +4,12 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+
+#define ACCEL_HW_LOCK_PATH "/var/run/chd_accel_hw.lock"
 
 #include "zstd.h"
 
@@ -227,8 +230,10 @@ static int fpga_wait_seq(accel_backend_t *b, uint32_t seq, uint64_t *resp_out) {
 		spins++;
 		if ((spins & 0x3FFFU) == 0) {
 			if (monotonic_us() - t0 > 2000000ULL) {
-				b->fpga_has_zstd = 0;
-				b->fpga_has_sha1 = 0;
+				b->fpga_has_zstd  = 0;
+				b->fpga_has_sha1  = 0;
+				b->fpga_has_fused = 0;
+				b->fpga_has_flac  = 0;
 				return -1;
 			}
 		}
@@ -264,12 +269,26 @@ static void fpga_read_digest(const accel_backend_t *b, uint8_t digest_out[20]) {
 }
 
 static void probe_and_map_fpga(accel_backend_t *b) {
-	int fd = open("/dev/mem", O_RDWR | O_SYNC);
-	if (fd < 0) return;
+	// Acquire kernel-level exclusive lock on the physical DDR3 mailbox so no two
+	// processes (e.g. watcher daemon vs SSH CLI vs chd_probe) can collide at 0x30000000.
+	int lfd = open(ACCEL_HW_LOCK_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+	if (lfd >= 0) {
+		if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+			close(lfd);
+			return;
+		}
+	}
+
+	int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
+	if (fd < 0) {
+		if (lfd >= 0) close(lfd);
+		return;
+	}
 
 	void *map = mmap(NULL, DDR_MAP_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)DDR_PHYS_BASE);
 	if (map == MAP_FAILED) {
 		close(fd);
+		if (lfd >= 0) close(lfd);
 		return;
 	}
 
@@ -288,6 +307,7 @@ static void probe_and_map_fpga(accel_backend_t *b) {
 			b->fpga_lanes    = (uint8_t)((ident >> 40) & 0xFFU);
 			b->fpga_ver_min  = (uint8_t)((ident >> 48) & 0xFFU);
 			b->fpga_ver_maj  = (uint8_t)((ident >> 56) & 0xFFU);
+			b->lock_fd       = lfd;
 			b->mem_fd        = fd;
 			b->ddr_map       = (volatile uint8_t *)map;
 			b->cmd_seq       = (uint32_t)(w[4] >> 32);
@@ -303,6 +323,7 @@ static void probe_and_map_fpga(accel_backend_t *b) {
 
 	munmap(map, DDR_MAP_SIZE);
 	close(fd);
+	if (lfd >= 0) close(lfd);
 }
 
 #else
@@ -315,9 +336,12 @@ static void probe_and_map_fpga(accel_backend_t *b) {
 
 int accel_init_ex(accel_backend_t *b, int zstd_level, int force_sw) {
 	memset(b, 0, sizeof(*b));
+	b->lock_fd    = -1;
 	b->mem_fd     = -1;
 	b->force_sw   = force_sw;
-	b->zstd_level = (zstd_level > 0) ? zstd_level : 3;
+	if (zstd_level < 1) zstd_level = 3;
+	if (zstd_level > 9) zstd_level = 9;
+	b->zstd_level = zstd_level;
 	b->zstd_cctx  = ZSTD_createCCtx();
 	if (!b->zstd_cctx) return -1;
 
@@ -355,6 +379,10 @@ void accel_free(accel_backend_t *b) {
 	if (b->mem_fd >= 0) {
 		close(b->mem_fd);
 		b->mem_fd = -1;
+	}
+	if (b->lock_fd >= 0) {
+		close(b->lock_fd);
+		b->lock_fd = -1;
 	}
 	if (b->zstd_cctx) {
 		ZSTD_freeCCtx((ZSTD_CCtx *)b->zstd_cctx);
@@ -430,7 +458,7 @@ int accel_zstd_batch_collect(accel_backend_t *b,
 
 	for (int k = 0; k < b->inflight_z_count; k++) {
 		size_t olen = (size_t)((resp >> (k * 16)) & 0xFFFFU);
-		if (olen == 0 || olen > dst_caps[k]) {
+		if (olen == 0 || olen > OFF_SLOT_STEP || olen > dst_caps[k]) {
 			b->last_ddr_rd_ns = accel_now_ns() - t1;
 			return -1;
 		}
@@ -533,7 +561,7 @@ int accel_zstd_sha_batch_collect(accel_backend_t *b,
 			continue;
 		}
 		size_t olen = (size_t)((resp >> (k * 16)) & 0xFFFFU);
-		if (olen == 0 || !dsts || !dst_caps || !out_lens || olen > dst_caps[k]) {
+		if (olen == 0 || olen > OFF_SLOT_STEP || !dsts || !dst_caps || !out_lens || olen > dst_caps[k]) {
 			b->last_ddr_rd_ns = accel_now_ns() - t1;
 			return -1;
 		}
@@ -644,7 +672,7 @@ int accel_flac_batch(accel_backend_t *b,
 
 	for (int k = 0; k < count; k++) {
 		size_t olen = (size_t)((resp >> (k * 16)) & 0xFFFFU);
-		if (olen == 0 || olen > dst_caps[k]) {
+		if (olen == 0 || olen > OFF_SLOT_STEP || olen > dst_caps[k]) {
 			b->last_ddr_rd_ns = accel_now_ns() - t2;
 			return -1;
 		}

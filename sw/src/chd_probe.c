@@ -15,9 +15,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
+
+#define ACCEL_HW_LOCK_PATH "/var/run/chd_accel_hw.lock"
 
 #include "accel_backend.h"
 #include "zstd.h"
@@ -267,17 +270,29 @@ int main(int argc, char **argv) {
 		}
 	}
 
-	int fd = open("/dev/mem", O_RDWR | O_SYNC);
+	int lfd = -1;
+	if (!quiet) {
+		lfd = open(ACCEL_HW_LOCK_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+		if (lfd >= 0 && flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+			fprintf(stderr, "ERROR: FPGA DDR3 mailbox is currently locked by another process\n");
+			close(lfd);
+			return 1;
+		}
+	}
+
+	int fd = open("/dev/mem", (quiet ? O_RDONLY : O_RDWR) | O_SYNC | O_CLOEXEC);
 	if (fd < 0) {
 		if (!quiet) perror("open(/dev/mem) failed (run as root on MiSTer)");
+		if (lfd >= 0) close(lfd);
 		return 1;
 	}
 
-	void *map = mmap(NULL, MAILBOX_MAP_SIZE, PROT_READ | PROT_WRITE,
+	void *map = mmap(NULL, MAILBOX_MAP_SIZE, quiet ? PROT_READ : (PROT_READ | PROT_WRITE),
 	                 MAP_SHARED, fd, (off_t)MAILBOX_PHYS_BASE);
 	if (map == MAP_FAILED) {
 		if (!quiet) perror("mmap(0x30000000) failed");
 		close(fd);
+		if (lfd >= 0) close(lfd);
 		return 1;
 	}
 
@@ -386,6 +401,7 @@ int main(int argc, char **argv) {
 
 	munmap(map, MAILBOX_MAP_SIZE);
 	close(fd);
+	if (lfd >= 0) close(lfd);
 
 	if (lanes > 0 || (flags & 0x06)) {
 		if (run_phase3_selftest() != 0) {

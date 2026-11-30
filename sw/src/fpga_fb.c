@@ -99,7 +99,10 @@ void fpga_fb_write_ansi(fpga_fb_t *fb, const char *ansi_text) {
 			while (*p && !((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z'))) {
 				if (*p >= '0' && *p <= '9') {
 					int val = 0;
-					while (*p >= '0' && *p <= '9') { val = val * 10 + (*p - '0'); p++; }
+					while (*p >= '0' && *p <= '9') {
+						if (val < 10000) val = val * 10 + (*p - '0');
+						p++;
+					}
 					if (ncnt < 4) nums[ncnt++] = val;
 				} else {
 					p++;

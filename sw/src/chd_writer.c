@@ -123,12 +123,14 @@ typedef struct {
 	int      bits;
 } bitwriter_t;
 
-static void bw_init(bitwriter_t *bw, size_t initial_cap) {
+static int bw_init(bitwriter_t *bw, size_t initial_cap) {
+	if (initial_cap == 0) initial_cap = 4096;
 	bw->buf  = (uint8_t *)malloc(initial_cap);
 	bw->cap  = bw->buf ? initial_cap : 0;
 	bw->len  = 0;
 	bw->acc  = 0;
 	bw->bits = 0;
+	return bw->buf ? 0 : -1;
 }
 
 static void bw_free(bitwriter_t *bw) {
@@ -137,9 +139,17 @@ static void bw_free(bitwriter_t *bw) {
 }
 
 static int bw_reserve(bitwriter_t *bw, size_t extra) {
-	if (bw->len + extra <= bw->cap) return 0;
-	size_t ncap = (bw->cap == 0) ? 4096 : bw->cap * 2;
-	while (ncap < bw->len + extra) ncap *= 2;
+	if (extra > SIZE_MAX - bw->len) return -1;
+	size_t need = bw->len + extra;
+	if (need <= bw->cap) return 0;
+	size_t ncap = (bw->cap == 0) ? 4096U : bw->cap;
+	while (ncap < need) {
+		if (ncap > SIZE_MAX / 2U) {
+			ncap = need;
+			break;
+		}
+		ncap *= 2U;
+	}
 	uint8_t *nb = (uint8_t *)realloc(bw->buf, ncap);
 	if (!nb) return -1;
 	bw->buf = nb;
@@ -621,9 +631,29 @@ typedef struct {
 	size_t        mask;
 } dedup_table_t;
 
+static uint32_t random_u32(void) {
+	uint32_t v = 0;
+	int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		ssize_t r = read(fd, &v, sizeof(v));
+		close(fd);
+		if (r == (ssize_t)sizeof(v)) return v;
+	}
+	uint64_t t = telemetry_now_ns();
+	return (uint32_t)(t ^ (t >> 32) ^ ((uint32_t)getpid() * 2654435761U));
+}
+
 static int dedup_init(dedup_table_t *dt, uint32_t total_hunks) {
-	size_t sz = 1024;
-	while (sz < (size_t)total_hunks * 2) sz *= 2;
+	if (total_hunks == 0) return -1;
+	// Guard against 32-bit size_t overflow in (total_hunks * 2) and doubling loop
+	size_t max_hunks = (SIZE_MAX / 4U) / sizeof(dedup_slot_t);
+	if ((size_t)total_hunks > max_hunks) return -1;
+	size_t need = (size_t)total_hunks * 2U;
+	size_t sz = 1024U;
+	while (sz < need) {
+		if (sz > SIZE_MAX / 2U) return -1;
+		sz *= 2U;
+	}
 	dt->slots = (dedup_slot_t *)calloc(sz, sizeof(dedup_slot_t));
 	if (!dt->slots) return -1;
 	dt->mask = sz - 1;
@@ -638,7 +668,7 @@ static void dedup_free(dedup_table_t *dt) {
 // Returns earlier hunk index if found, or UINT32_MAX if new (and inserts it).
 static uint32_t dedup_lookup_or_insert(dedup_table_t *dt, uint64_t h0, uint64_t h1, uint32_t cur_hunk) {
 	size_t idx = (size_t)h0 & dt->mask;
-	for (;;) {
+	for (size_t probes = 0; probes <= dt->mask; probes++) {
 		if (!dt->slots[idx].used) {
 			dt->slots[idx].used       = 1;
 			dt->slots[idx].hunk_index = cur_hunk;
@@ -651,6 +681,7 @@ static uint32_t dedup_lookup_or_insert(dedup_table_t *dt, uint64_t h0, uint64_t 
 		}
 		idx = (idx + 1) & dt->mask;
 	}
+	return UINT32_MAX;
 }
 
 // ============================================================================
@@ -820,9 +851,13 @@ static int bin_reader_init_ex(bin_reader_t *r, const cue_disc_t *disc, cd_drive_
 
 	if (!cd_drv) {
 		for (int i = 0; i < disc->num_files; i++) {
-			int fd = open(disc->files[i].path, O_RDONLY);
-			if (fd < 0) {
-				snprintf(errbuf, errlen, "Cannot open BIN '%s': %s", disc->files[i].path, strerror(errno));
+			int fd = open(disc->files[i].path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+			struct stat fst;
+			if (fd < 0 || fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+				int saved_err = (fd < 0) ? errno : EINVAL;
+				if (fd >= 0) close(fd);
+				snprintf(errbuf, errlen, "Cannot open regular BIN '%s': %s",
+				         disc->files[i].path, strerror(saved_err));
 				for (int j = 0; j < i; j++) {
 					close(r->fds[j]);
 					r->fds[j] = -1;
@@ -899,8 +934,9 @@ static int bin_reader_read(bin_reader_t *r, int file_idx, uint64_t want_off,
 
 	// Fast path: already in active 2 MiB buffer (0 locks, 0 syscalls!)
 	if (r->buf_file[cur] == file_idx &&
+	    nbytes <= r->buf_len[cur] &&
 	    want_off >= r->buf_off[cur] &&
-	    want_off + nbytes <= r->buf_off[cur] + r->buf_len[cur]) {
+	    (want_off - r->buf_off[cur]) <= (r->buf_len[cur] - nbytes)) {
 		memcpy(dst, r->buf[cur] + (size_t)(want_off - r->buf_off[cur]), nbytes);
 		return 0;
 	}
@@ -944,8 +980,9 @@ static int bin_reader_read(bin_reader_t *r, int file_idx, uint64_t want_off,
 
 	// Case 2: Prefetch buffer `pre` already covers [want_off, want_off + nbytes)
 	if (r->buf_file[pre] == file_idx &&
+	    nbytes <= r->buf_len[pre] &&
 	    want_off >= r->buf_off[pre] &&
-	    want_off + nbytes <= r->buf_off[pre] + r->buf_len[pre]) {
+	    (want_off - r->buf_off[pre]) <= (r->buf_len[pre] - nbytes)) {
 		r->cur_idx = pre;
 		uint64_t next_off = r->buf_off[pre] + r->buf_len[pre];
 		if (r->buf_len[pre] == r->chunk_size) {
@@ -1032,6 +1069,10 @@ static void *aw_thread_main(void *arg) {
 					err = errno;
 					break;
 				}
+				if (w == 0) {
+					err = ENOSPC;
+					break;
+				}
 				off += (size_t)w;
 			}
 			dt = telemetry_now_ns() - t0;
@@ -1048,7 +1089,9 @@ static void *aw_thread_main(void *arg) {
 	return NULL;
 }
 
-static int aw_open(async_writer_t *aw, const char *path, char *errbuf, size_t errlen) {
+static int aw_open_unique(async_writer_t *aw, const char *dir, const char *disc_name,
+                          char *tmp_path_out, size_t tmp_path_sz,
+                          char *errbuf, size_t errlen) {
 	memset(aw, 0, sizeof(*aw));
 	aw->fd          = -1;
 	aw->active_idx  = 0;
@@ -1072,9 +1115,26 @@ static int aw_open(async_writer_t *aw, const char *path, char *errbuf, size_t er
 	aw->buf[0]  = (uint8_t *)m0;
 	aw->buf[1]  = (uint8_t *)m1;
 
-	aw->fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	// Create unique temp file with O_EXCL | O_NOFOLLOW to prevent symlink overwrite & races
+	int open_err = EEXIST;
+	for (int attempt = 0; attempt < 32; attempt++) {
+		uint32_t rnd = random_u32();
+		int n = snprintf(tmp_path_out, tmp_path_sz, "%s/%s.chd.tmp.%08x",
+		                 dir, disc_name, rnd);
+		if (n < 0 || (size_t)n >= tmp_path_sz) {
+			snprintf(errbuf, errlen, "Temporary CHD path exceeds maximum length");
+			free(aw->buf[0]);
+			free(aw->buf[1]);
+			aw->buf[0] = aw->buf[1] = NULL;
+			return -1;
+		}
+		aw->fd = open(tmp_path_out, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
+		if (aw->fd >= 0) break;
+		open_err = errno;
+		if (open_err != EEXIST) break;
+	}
 	if (aw->fd < 0) {
-		snprintf(errbuf, errlen, "Cannot create temp CHD '%s': %s", path, strerror(errno));
+		snprintf(errbuf, errlen, "Cannot create temp CHD '%s': %s", tmp_path_out, strerror(open_err));
 		free(aw->buf[0]);
 		free(aw->buf[1]);
 		aw->buf[0] = aw->buf[1] = NULL;
@@ -1227,12 +1287,14 @@ static int cmp_meta_hash(const void *a, const void *b) {
 	return memcmp(a, b, sizeof(meta_hash_entry_t));
 }
 
-static void compute_overall_sha1(const uint8_t rawsha1[20],
-                                 const char (*meta_strings)[160],
-                                 const uint32_t *meta_lens,
-                                 int num_meta,
-                                 uint8_t overall_out[20]) {
+static int compute_overall_sha1(const uint8_t rawsha1[20],
+                                const char (*meta_strings)[160],
+                                const uint32_t *meta_lens,
+                                int num_meta,
+                                uint8_t overall_out[20]) {
+	if (num_meta <= 0 || num_meta > CUE_MAX_TRACKS) return -1;
 	meta_hash_entry_t *entries = (meta_hash_entry_t *)malloc((size_t)num_meta * sizeof(meta_hash_entry_t));
+	if (!entries) return -1;
 	for (int i = 0; i < num_meta; i++) {
 		put_be32(entries[i].tag, CDROM_TRACK_METADATA2_TAG);
 		sha1_oneshot((const uint8_t *)meta_strings[i], meta_lens[i], entries[i].sha1);
@@ -1250,6 +1312,7 @@ static void compute_overall_sha1(const uint8_t rawsha1[20],
 	}
 	sha1_final(&ctx, overall_out);
 	free(entries);
+	return 0;
 }
 
 // ============================================================================
@@ -1262,6 +1325,8 @@ static int sha1_is_all_zero(const uint8_t h[20]) {
 	}
 	return 1;
 }
+
+#define VERIFY_MAX_HUNKBYTES (1024U * 1024U) // 1 MiB cap to prevent OOM DoS on crafted CHDs
 
 static int verify_chd_file(const char *chd_path,
                            const uint8_t expected_rawsha1[20],
@@ -1280,8 +1345,16 @@ static int verify_chd_file(const char *chd_path,
 	}
 
 	const chd_header *hdr = chd_get_header(chd);
-	if (hdr->hunkcount == 0 || hdr->hunkbytes == 0 || hdr->logicalbytes == 0) {
-		snprintf(errbuf, errlen, "Verify failed: invalid CHD geometry");
+	if (hdr->hunkcount == 0 || hdr->hunkbytes == 0 || hdr->logicalbytes == 0 ||
+	    hdr->hunkbytes > VERIFY_MAX_HUNKBYTES) {
+		snprintf(errbuf, errlen, "Verify failed: invalid CHD geometry (hunkbytes=%u)", hdr->hunkbytes);
+		chd_close(chd);
+		return -1;
+	}
+	uint64_t max_logical = (uint64_t)hdr->hunkcount * (uint64_t)hdr->hunkbytes;
+	uint64_t min_logical = (uint64_t)(hdr->hunkcount - 1U) * (uint64_t)hdr->hunkbytes;
+	if (hdr->logicalbytes > max_logical || hdr->logicalbytes <= min_logical) {
+		snprintf(errbuf, errlen, "Verify failed: inconsistent CHD logicalbytes vs hunk geometry");
 		chd_close(chd);
 		return -1;
 	}
@@ -1384,7 +1457,7 @@ static int verify_chd_file(const char *chd_path,
 			{
 				uint64_t now = telemetry_now_ns();
 				if (progress_cb && (now - last_cb_ns > 200000000ULL)) {
-					telem->verify_ns = now - vt0;
+					if (telem) telem->verify_ns = now - vt0;
 					progress_cb("VERIFYING", h - B, hdr->hunkcount, telem, progress_userdata);
 					last_cb_ns = now;
 				}
@@ -1402,7 +1475,7 @@ static int verify_chd_file(const char *chd_path,
 			sha1_update(&sha, vbuf[cur], batch_bytes);
 			uint64_t now = telemetry_now_ns();
 			if (progress_cb && (is_last || now - last_cb_ns > 150000000ULL)) {
-				telem->verify_ns = now - vt0;
+				if (telem) telem->verify_ns = now - vt0;
 				progress_cb("VERIFYING", h, hdr->hunkcount, telem, progress_userdata);
 				last_cb_ns = now;
 			}
@@ -1428,7 +1501,7 @@ static int verify_chd_file(const char *chd_path,
 			return -1;
 		}
 		if (progress_cb) {
-			telem->verify_ns = telemetry_now_ns() - vt0;
+			if (telem) telem->verify_ns = telemetry_now_ns() - vt0;
 			progress_cb("VERIFYING", hdr->hunkcount, hdr->hunkcount, telem, progress_userdata);
 		}
 	} else {
@@ -1439,12 +1512,67 @@ static int verify_chd_file(const char *chd_path,
 	free(vbuf[1]);
 	chd_close(chd);
 
-	telem->verify_ns = telemetry_now_ns() - vt0;
+	if (telem) telem->verify_ns = telemetry_now_ns() - vt0;
 
 	if (memcmp(actual_rawsha1, target_rawsha1, 20) != 0) {
 		snprintf(errbuf, errlen, "Verify failed: decompressed rawsha1 mismatch!");
 		return -1;
 	}
+	return 0;
+}
+
+// Compute expected CHD rawsha1 directly from source .bin/.iso files so
+// --delete-existing only deletes originals when the existing .chd actually
+// contains the exact same disc data.
+static int compute_source_disc_rawsha1(const cue_disc_t *disc,
+                                       uint8_t rawsha1_out[20],
+                                       char *errbuf, size_t errlen) {
+	bin_reader_t br;
+	if (bin_reader_init_ex(&br, disc, NULL, errbuf, errlen) != 0) {
+		return -1;
+	}
+
+	sha1_ctx_t sha;
+	sha1_init(&sha);
+	uint8_t sector_tmp[CD_MAX_SECTOR_DATA];
+	uint8_t frame_buf[CD_FRAME_SIZE];
+	uint64_t dummy_ns = 0;
+
+	for (int t = 0; t < disc->num_tracks; t++) {
+		const cue_track_t *tr = &disc->tracks[t];
+		uint32_t tot = tr->frames + tr->pad_frames;
+		for (uint32_t f = 0; f < tot; f++) {
+			memset(frame_buf, 0, sizeof(frame_buf));
+			if (f < tr->frames) {
+				uint64_t want_off = tr->file_offset_bytes + (uint64_t)f * tr->sector_size;
+				if (tr->type == TRACK_AUDIO) {
+					if (bin_reader_read(&br, tr->file_index, want_off,
+					                    sector_tmp, tr->sector_size, &dummy_ns) != 0) {
+						snprintf(errbuf, errlen, "Source read failed on '%s' at offset %" PRIu64,
+						         disc->files[tr->file_index].path, want_off);
+						bin_reader_close(&br);
+						return -1;
+					}
+					for (uint32_t b = 0; b < 2352U; b += 2U) {
+						frame_buf[b]     = sector_tmp[b + 1];
+						frame_buf[b + 1] = sector_tmp[b];
+					}
+				} else {
+					if (bin_reader_read(&br, tr->file_index, want_off,
+					                    frame_buf, tr->sector_size, &dummy_ns) != 0) {
+						snprintf(errbuf, errlen, "Source read failed on '%s' at offset %" PRIu64,
+						         disc->files[tr->file_index].path, want_off);
+						bin_reader_close(&br);
+						return -1;
+					}
+				}
+			}
+			sha1_update(&sha, frame_buf, CD_FRAME_SIZE);
+		}
+	}
+
+	bin_reader_close(&br);
+	sha1_final(&sha, rawsha1_out);
 	return 0;
 }
 
@@ -1465,6 +1593,12 @@ static int bin_referenced_by_other_cue(const cue_disc_t *disc, const char *bin_p
 	DIR *d = opendir(disc->base_dir);
 	if (!d) return 1; // err on side of caution: do NOT delete if we cannot scan dir
 
+	cue_disc_t *other = (cue_disc_t *)malloc(sizeof(*other));
+	if (!other) {
+		closedir(d);
+		return 1; // err on side of caution on OOM
+	}
+
 	struct dirent *ent;
 	char other_path[CUE_PATH_MAX];
 	int shared = 0;
@@ -1473,14 +1607,14 @@ static int bin_referenced_by_other_cue(const cue_disc_t *disc, const char *bin_p
 		size_t nl = strlen(ent->d_name);
 		if (nl < 5 || strcasecmp(ent->d_name + nl - 4, ".cue") != 0) continue;
 
-		snprintf(other_path, sizeof(other_path), "%s/%s", disc->base_dir, ent->d_name);
+		int pn = snprintf(other_path, sizeof(other_path), "%s/%s", disc->base_dir, ent->d_name);
+		if (pn < 0 || (size_t)pn >= sizeof(other_path)) continue;
 		if (same_file_inode(other_path, disc->cue_path)) continue;
 
-		cue_disc_t other;
 		char dummy_err[128];
-		if (cue_parse(other_path, &other, dummy_err, sizeof(dummy_err)) == 0) {
-			for (int i = 0; i < other.num_files; i++) {
-				if (same_file_inode(other.files[i].path, bin_path)) {
+		if (cue_parse(other_path, other, dummy_err, sizeof(dummy_err)) == 0) {
+			for (int i = 0; i < other->num_files; i++) {
+				if (same_file_inode(other->files[i].path, bin_path)) {
 					shared = 1;
 					break;
 				}
@@ -1489,6 +1623,7 @@ static int bin_referenced_by_other_cue(const cue_disc_t *disc, const char *bin_p
 		if (shared) break;
 	}
 
+	free(other);
 	closedir(d);
 	return shared;
 }
@@ -1619,6 +1754,7 @@ typedef struct {
 	uint32_t      fph;
 	uint32_t      hunkbytes;
 	size_t        base_hunk_bytes;
+	uint32_t      dedup_seed;
 	int           audio_codec;
 	int           need_hunk_raw;
 	int           need_sw_crc16;
@@ -1635,11 +1771,12 @@ typedef struct {
 
 static void prep_hunk_range(batch_slot_t *cur, uint32_t bi_start, uint32_t bi_end,
                             uint32_t fph, uint32_t hunkbytes, size_t base_hunk_bytes,
+                            uint32_t dedup_seed,
                             int audio_codec, int need_hunk_raw, int need_sw_crc16,
                             int need_sw_ecc_clear) {
 	for (uint32_t bi = bi_start; bi < bi_end; bi++) {
 		const uint8_t *bptr = cur->base_buf + (size_t)bi * base_hunk_bytes;
-		uint32_t salt = (cur->valid_frames[bi] == fph) ? 0U : (0x9E3779B9U ^ cur->valid_frames[bi]);
+		uint32_t salt = dedup_seed ^ ((cur->valid_frames[bi] == fph) ? 0U : (0x9E3779B9U ^ cur->valid_frames[bi]));
 		dedup_hash128_fast(bptr, base_hunk_bytes, salt, &cur->dh0[bi], &cur->dh1[bi]);
 
 		if (need_hunk_raw) {
@@ -1688,13 +1825,13 @@ static void *pw_thread_main(void *arg) {
 
 		batch_slot_t *cur = pw->cur;
 		uint32_t bs = pw->bi_start, be = pw->bi_end;
-		uint32_t fph = pw->fph, hb = pw->hunkbytes;
+		uint32_t fph = pw->fph, hb = pw->hunkbytes, dseed = pw->dedup_seed;
 		size_t   bhb = pw->base_hunk_bytes;
 		int ac = pw->audio_codec, nhr = pw->need_hunk_raw;
 		int nsc = pw->need_sw_crc16, nsec = pw->need_sw_ecc_clear;
 		pthread_mutex_unlock(&pw->mu);
 
-		prep_hunk_range(cur, bs, be, fph, hb, bhb, ac, nhr, nsc, nsec);
+		prep_hunk_range(cur, bs, be, fph, hb, bhb, dseed, ac, nhr, nsc, nsec);
 
 		pthread_mutex_lock(&pw->mu);
 		pw->work_ready = 0;
@@ -1730,6 +1867,7 @@ static void pw_destroy(prep_worker_t *pw) {
 
 static void pw_run_batch(prep_worker_t *pw, batch_slot_t *cur, uint32_t B,
                          uint32_t fph, uint32_t hunkbytes, size_t base_hunk_bytes,
+                         uint32_t dedup_seed,
                          int audio_codec, int need_hunk_raw, int need_sw_crc16,
                          int need_sw_ecc_clear) {
 	if (pw->started && B >= 2U) {
@@ -1741,6 +1879,7 @@ static void pw_run_batch(prep_worker_t *pw, batch_slot_t *cur, uint32_t B,
 		pw->fph               = fph;
 		pw->hunkbytes         = hunkbytes;
 		pw->base_hunk_bytes   = base_hunk_bytes;
+		pw->dedup_seed        = dedup_seed;
 		pw->audio_codec       = audio_codec;
 		pw->need_hunk_raw     = need_hunk_raw;
 		pw->need_sw_crc16     = need_sw_crc16;
@@ -1750,7 +1889,7 @@ static void pw_run_batch(prep_worker_t *pw, batch_slot_t *cur, uint32_t B,
 		pthread_mutex_unlock(&pw->mu);
 
 		// Main thread processes first half on Core 0 while worker processes second half on Core 1!
-		prep_hunk_range(cur, 0, mid, fph, hunkbytes, base_hunk_bytes,
+		prep_hunk_range(cur, 0, mid, fph, hunkbytes, base_hunk_bytes, dedup_seed,
 		                audio_codec, need_hunk_raw, need_sw_crc16, need_sw_ecc_clear);
 
 		pthread_mutex_lock(&pw->mu);
@@ -1759,7 +1898,7 @@ static void pw_run_batch(prep_worker_t *pw, batch_slot_t *cur, uint32_t B,
 		}
 		pthread_mutex_unlock(&pw->mu);
 	} else {
-		prep_hunk_range(cur, 0, B, fph, hunkbytes, base_hunk_bytes,
+		prep_hunk_range(cur, 0, B, fph, hunkbytes, base_hunk_bytes, dedup_seed,
 		                audio_codec, need_hunk_raw, need_sw_crc16, need_sw_ecc_clear);
 	}
 	cur->hunk_raw_valid = need_hunk_raw;
@@ -1881,8 +2020,9 @@ static int collect_inflight_slot(accel_backend_t *accel, batch_slot_t *inflight,
 
 static int mkdir_p(const char *path) {
 	char tmp[CUE_PATH_MAX];
-	snprintf(tmp, sizeof(tmp), "%s", path);
-	size_t len = strlen(tmp);
+	int n = snprintf(tmp, sizeof(tmp), "%s", path);
+	if (n < 0 || (size_t)n >= sizeof(tmp)) return -1;
+	size_t len = (size_t)n;
 	if (len == 0) return -1;
 	while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
 
@@ -1909,6 +2049,13 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 	telemetry_reset(telem_out);
 	init_crc_tables();
 
+	if (!disc || disc->num_tracks <= 0 || disc->num_tracks > CUE_MAX_TRACKS ||
+	    disc->total_frames == 0 || disc->total_frames > CUE_MAX_TOTAL_FRAMES) {
+		snprintf(errbuf, errlen, "Invalid disc geometry (tracks=%d, frames=%u)",
+		         disc ? disc->num_tracks : 0, disc ? disc->total_frames : 0U);
+		return CONVERT_ERROR;
+	}
+
 	if (cd_drv != NULL) {
 		if (mkdir_p(disc->base_dir) != 0) {
 			snprintf(errbuf, errlen, "Cannot create destination folder '%s': %s",
@@ -1919,24 +2066,34 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 
 	char final_path[CUE_PATH_MAX];
 	char tmp_path[CUE_PATH_MAX];
-	snprintf(final_path, sizeof(final_path), "%s/%s.chd", disc->base_dir, disc->disc_name);
-	snprintf(tmp_path, sizeof(tmp_path), "%s/%s.chd.tmp", disc->base_dir, disc->disc_name);
+	int fn = snprintf(final_path, sizeof(final_path), "%s/%s.chd", disc->base_dir, disc->disc_name);
+	if (fn < 0 || (size_t)fn >= sizeof(final_path)) {
+		snprintf(errbuf, errlen, "Output CHD path exceeds maximum length");
+		return CONVERT_ERROR;
+	}
 	if (out_chd_path && out_chd_path_sz > 0) {
 		snprintf(out_chd_path, out_chd_path_sz, "%s", final_path);
 	}
 
 	// Skip if output .chd already exists and overwrite == 0
 	struct stat st;
-	if (!opts->overwrite && stat(final_path, &st) == 0) {
+	if (!opts->overwrite && lstat(final_path, &st) == 0) {
 		if (opts->delete_if_chd_exists && cd_drv == NULL) {
 			if (!S_ISREG(st.st_mode)) {
 				snprintf(errbuf, errlen, "Existing path '%s' is not a regular file (originals preserved)", final_path);
 				return CONVERT_ERROR;
 			}
+			// Verify the existing CHD actually matches the source disc's rawsha1
+			// before deleting any original .cue/.bin/.iso files!
+			uint8_t src_rawsha1[20];
 			char verr[200] = {0};
-			if (verify_chd_file(final_path, NULL, NULL, accel, telem_out,
+			if (compute_source_disc_rawsha1(disc, src_rawsha1, verr, sizeof(verr)) != 0) {
+				snprintf(errbuf, errlen, "Source verification read failed (originals preserved): %s", verr);
+				return CONVERT_ERROR;
+			}
+			if (verify_chd_file(final_path, src_rawsha1, NULL, accel, telem_out,
 			                    progress_cb, progress_userdata, verr, sizeof(verr)) != 0) {
-				snprintf(errbuf, errlen, "Existing CHD invalid (originals preserved): %s", verr);
+				snprintf(errbuf, errlen, "Existing CHD invalid or does not match source (originals preserved): %s", verr);
 				return CONVERT_ERROR;
 			}
 			delete_disc_originals(disc);
@@ -1950,7 +2107,14 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 	uint32_t fph = (opts->frames_per_hunk == 4) ? 4U : 8U;
 	uint32_t hunkbytes = fph * CD_FRAME_SIZE;
 	uint64_t logicalbytes = (uint64_t)disc->total_frames * (uint64_t)CD_FRAME_SIZE;
-	uint32_t total_hunks = (uint32_t)((logicalbytes + hunkbytes - 1ULL) / hunkbytes);
+	uint64_t total_hunks64 = (logicalbytes + hunkbytes - 1ULL) / hunkbytes;
+	if (total_hunks64 == 0 || total_hunks64 > UINT32_MAX ||
+	    total_hunks64 > (uint64_t)(SIZE_MAX / 16U)) {
+		snprintf(errbuf, errlen, "Disc hunk count out of supported range");
+		return CONVERT_ERROR;
+	}
+	uint32_t total_hunks = (uint32_t)total_hunks64;
+	const uint32_t dedup_seed = random_u32();
 
 	telem_out->raw_bytes_in = logicalbytes;
 	telem_out->total_hunks  = total_hunks;
@@ -1961,9 +2125,11 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		return CONVERT_ERROR;
 	}
 
-	// Open temp CHD with 4 MiB double-buffered background raw-FD writer
+	// Open unique temp CHD with O_EXCL | O_NOFOLLOW + async double-buffered raw-FD writer
 	async_writer_t aw;
-	if (aw_open(&aw, tmp_path, errbuf, errlen) != 0) {
+	tmp_path[0] = '\0';
+	if (aw_open_unique(&aw, disc->base_dir, disc->disc_name,
+	                   tmp_path, sizeof(tmp_path), errbuf, errlen) != 0) {
 		bin_reader_close(&br);
 		return CONVERT_ERROR;
 	}
@@ -2167,6 +2333,7 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		{
 			uint64_t dp0 = telemetry_now_ns();
 			pw_run_batch(&pw, cur, B, fph, hunkbytes, base_hunk_bytes,
+			             dedup_seed,
 			             opts->audio_codec,
 			             !use_fused_cur,              // need_hunk_raw
 			             !use_hw_sha1,                // need_sw_crc16
@@ -2478,6 +2645,10 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		                 tr->pregap_frames,
 		                 cue_track_pgtype_str(tr->type),
 		                 tr->postgap_frames);
+		if (n < 0 || (size_t)n >= sizeof(meta_strings[i])) {
+			snprintf(errbuf, errlen, "CHT2 metadata string overflow on track %d", tr->track_num);
+			goto fail;
+		}
 		meta_lens[i] = (uint32_t)(n + 1); // Include trailing NUL byte (MAME CHT2 convention)
 	}
 
@@ -2498,10 +2669,18 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 
 	// Compute overall SHA-1 combining rawsha1 + sorted CHT2 metadata hashes
 	uint8_t overall_sha1[20];
-	compute_overall_sha1(rawsha1, meta_strings, meta_lens, disc->num_tracks, overall_sha1);
+	if (compute_overall_sha1(rawsha1, meta_strings, meta_lens, disc->num_tracks, overall_sha1) != 0) {
+		snprintf(errbuf, errlen, "Out of memory computing overall SHA-1");
+		goto fail;
+	}
 
 	// 8. Build & compress CHD v5 Hunk Map
 	uint64_t mapoffset = file_offset;
+	size_t max_map_hunks = SIZE_MAX / 12U;
+	if ((size_t)total_hunks > max_map_hunks) {
+		snprintf(errbuf, errlen, "Hunk map size overflow");
+		goto fail;
+	}
 	uint8_t *rawmap = (uint8_t *)malloc((size_t)total_hunks * 12U);
 	uint8_t *rle_syms = (uint8_t *)malloc((size_t)total_hunks * 3U + 16U);
 	if (!rawmap || !rle_syms) {
@@ -2598,8 +2777,8 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 	uint8_t parentbits = 1;
 
 	bitwriter_t bw;
-	bw_init(&bw, (size_t)total_hunks * 4U + 256U);
-	if (export_huff16_rle(&bw, huff_len) != 0) {
+	if (bw_init(&bw, (size_t)total_hunks * 4U + 256U) != 0 ||
+	    export_huff16_rle(&bw, huff_len) != 0) {
 		bw_free(&bw);
 		free(rle_syms);
 		free(sym_types);
@@ -2620,29 +2799,41 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 	}
 
 	// Pass 2: Fixed-width length/offset/crc16 fields
-	for (uint32_t h = 0; h < total_hunks; h++) {
+	int bw_err = 0;
+	for (uint32_t h = 0; h < total_hunks && !bw_err; h++) {
 		switch (sym_types[h]) {
 			case COMP_TYPE_0:
 			case COMP_TYPE_1:
 			case COMP_TYPE_2:
 			case COMP_TYPE_3:
-				bw_write(&bw, hunk_map[h].length, lengthbits);
-				bw_write(&bw, hunk_map[h].crc16, 16);
+				if (bw_write(&bw, hunk_map[h].length, lengthbits) != 0 ||
+				    bw_write(&bw, hunk_map[h].crc16, 16) != 0) {
+					bw_err = 1;
+				}
 				break;
 			case COMP_NONE:
-				bw_write(&bw, hunk_map[h].crc16, 16);
+				if (bw_write(&bw, hunk_map[h].crc16, 16) != 0) {
+					bw_err = 1;
+				}
 				break;
 			case COMP_SELF:
-				bw_write(&bw, (uint32_t)hunk_map[h].offset, selfbits);
+				if (bw_write(&bw, (uint32_t)hunk_map[h].offset, selfbits) != 0) {
+					bw_err = 1;
+				}
 				break;
 			default:
 				// COMP_SELF_0 / COMP_SELF_1 carry no pass-2 bits
 				break;
 		}
 	}
-	bw_flush(&bw);
+	if (!bw_err && bw_flush(&bw) != 0) bw_err = 1;
 	free(rle_syms);
 	free(sym_types);
+	if (bw_err) {
+		bw_free(&bw);
+		snprintf(errbuf, errlen, "Failed writing v5 map pass 2 (out of memory)");
+		goto fail;
+	}
 
 	uint8_t maphdr[16];
 	memset(maphdr, 0, sizeof(maphdr));
@@ -2711,12 +2902,39 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		}
 	}
 
-	// 11. Atomic rename (.chd.tmp -> .chd) + parent dir fsync
-	if (rename(tmp_path, final_path) != 0) {
-		snprintf(errbuf, errlen, "Atomic rename '%s' -> '%s' failed: %s",
-		         tmp_path, final_path, strerror(errno));
-		unlink(tmp_path);
-		return CONVERT_ERROR;
+	// 11. Atomic commit (.chd.tmp.XXXXXXXX -> .chd) + parent dir fsync
+	if (!opts->overwrite) {
+		// Try atomic non-clobbering link()+unlink() on POSIX filesystems (ext4/tmpfs);
+		// fall back to lstat()+rename() on FAT/exFAT where hard links return EPERM/ENOSYS.
+		if (link(tmp_path, final_path) == 0) {
+			unlink(tmp_path);
+		} else if (errno == EEXIST) {
+			unlink(tmp_path);
+			return CONVERT_SKIPPED_EXISTS;
+		} else if (errno == EPERM || errno == ENOSYS || errno == EOPNOTSUPP) {
+			if (lstat(final_path, &st) == 0) {
+				unlink(tmp_path);
+				return CONVERT_SKIPPED_EXISTS;
+			}
+			if (rename(tmp_path, final_path) != 0) {
+				snprintf(errbuf, errlen, "Atomic rename '%s' -> '%s' failed: %s",
+				         tmp_path, final_path, strerror(errno));
+				unlink(tmp_path);
+				return CONVERT_ERROR;
+			}
+		} else {
+			snprintf(errbuf, errlen, "Atomic commit '%s' -> '%s' failed: %s",
+			         tmp_path, final_path, strerror(errno));
+			unlink(tmp_path);
+			return CONVERT_ERROR;
+		}
+	} else {
+		if (rename(tmp_path, final_path) != 0) {
+			snprintf(errbuf, errlen, "Atomic rename '%s' -> '%s' failed: %s",
+			         tmp_path, final_path, strerror(errno));
+			unlink(tmp_path);
+			return CONVERT_ERROR;
+		}
 	}
 	fsync_parent_dir(disc->base_dir);
 

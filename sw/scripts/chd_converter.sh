@@ -170,7 +170,7 @@ run_probe() {
 
 print_version() {
     cat <<'EOF'
-mister-chd-accel v1.5 (MiSTer FPGA Hardware-Accelerated CHD Utility)
+mister-chd-accel v1.6 (MiSTer FPGA Hardware-Accelerated CHD Utility)
 License: GNU General Public License v3.0 (GPL-3.0)
 This program comes with ABSOLUTELY NO WARRANTY; for details see LICENSE.
 This is free software, and you are welcome to redistribute it under

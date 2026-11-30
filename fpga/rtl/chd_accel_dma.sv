@@ -366,6 +366,7 @@ module chd_accel_dma #(
     logic [3:0]  pack_word_cnt;
 
     // SHA-1 + CRC-16 control
+    logic        sha_active;      // 1 after CMD_SHA1_INIT until finalize completes (prevents ING_IDLE hang)
     logic        sh_do_finish;
     logic        sh_do_crc16;
     logic [15:0] sh_crc_hunkbytes;
@@ -610,6 +611,7 @@ module chd_accel_dma #(
             sha_in_valid      <= 1'b0;
             sha_in_data       <= 8'd0;
             sha_finish        <= 1'b0;
+            sha_active        <= 1'b0;
             crc_init          <= 1'b0;
             crc_in_valid      <= 1'b0;
             crc_in_data       <= 8'd0;
@@ -891,7 +893,7 @@ module chd_accel_dma #(
                         end
 
                         CMD_ZSTD_SHA_BATCH: begin
-                            if (zf_args_bad) begin
+                            if (zf_args_bad || !sha_active) begin
                                 resp_status <= STATUS_BAD_ARG;
                                 state       <= S_WR_RESP;
                             end else begin
@@ -925,12 +927,13 @@ module chd_accel_dma #(
 
                         CMD_SHA1_INIT: begin
                             sha_start      <= 1'b1;
+                            sha_active     <= 1'b1;
                             zf_sha_blk_cnt <= 6'd0;
                             state          <= S_WR_RESP;
                         end
 
                         CMD_SHA1_UPDATE: begin
-                            if (cur_arg0[31:0] > 32'd81920) begin
+                            if (!sha_active || cur_arg0[31:0] > 32'd81920) begin
                                 resp_status <= STATUS_BAD_ARG;
                                 state       <= S_WR_RESP;
                             end else begin
@@ -955,9 +958,14 @@ module chd_accel_dma #(
                         end
 
                         CMD_SHA1_FINAL: begin
-                            sh_do_finish <= 1'b1;
-                            sh_do_crc16  <= 1'b0;
-                            state        <= S_SH_FIN_WAIT_RDY;
+                            if (!sha_active) begin
+                                resp_status <= STATUS_BAD_ARG;
+                                state       <= S_WR_RESP;
+                            end else begin
+                                sh_do_finish <= 1'b1;
+                                sh_do_crc16  <= 1'b0;
+                                state        <= S_SH_FIN_WAIT_RDY;
+                            end
                         end
 
                         CMD_VIDEO_WRITE: begin
@@ -1306,6 +1314,7 @@ module chd_accel_dma #(
                 S_SH_FIN_WAIT_RDY: begin
                     if (sha_in_ready) begin
                         sha_finish <= 1'b1;
+                        sha_active <= 1'b0;
                         state      <= S_SH_FIN_WAIT;
                     end
                 end

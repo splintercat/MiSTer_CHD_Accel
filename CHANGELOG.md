@@ -1,0 +1,67 @@
+# Changelog
+
+All notable changes to `mister-chd-accel` will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [1.6] - 2026-11-29
+
+### Added
+
+- **Fused v1.6 FPGA single-pass DMA pipeline (`CMD_ZSTD_SHA_BATCH`) (`fpga/chd_accel.sv`, `fpga/rtl/chd_accel_dma.sv`, `sw/src/accel_backend.h`, `sw/src/accel_backend.c`, `sim/tb_accel_dma.cpp`)**:
+  - Bumped Cyclone V FPGA hardware version to `v1.6` (`CAPS_FLAGS = 0x3F`) and added `CMD_ZSTD_SHA_BATCH`, which copies raw 2352-byte sector hunks to DDR3 once and performs SHA-1 hashing (with synthesized 96-byte zero subcodes), per-hunk CRC-16, on-the-fly ECC/sync zeroing, and parallel 4-lane Zstd compression in a single hardware pass.
+  - Added Verilator verification coverage for `CMD_ZSTD_SHA_BATCH` in `sim/tb_accel_dma.cpp` and surfaced `+ Fused` in the CLI hardware banner (`sw/src/main.c`).
+- **`--delete-existing` CLI option & TUI toggle (`sw/src/main.c`, `sw/src/chd_writer.h`, `sw/src/chd_writer.c`, `sw/src/tui.c`, `sw/scripts/chd_converter.sh`, `README.md`)**:
+  - Added `--delete-existing` (and "Delete If CHD Exists" in the Convert TUI page) to verify already-existing `.chd` files and safely remove redundant original `.cue`/`.bin`/`.iso` files when verified (`CONVERT_SKIPPED_DELETED`).
+- **Detailed FPGA micro-telemetry & bottleneck breakdown (`sw/src/accel_backend.h`, `sw/src/accel_backend.c`, `sw/src/telemetry.h`, `sw/src/telemetry.c`, `sw/src/fpga_fb.c`, `sw/src/tui.c`, `sw/src/chd_writer.c`)**:
+  - Split FPGA path timing into DDR3 copy (`wr`/`rd`), HW Zstd, HW SHA-1/CRC-16, and HW FLAC sub-timers across the live HDMI/TUI status lines and final conversion summary reports, and added a `"VERIFYING"` bottleneck label when verifying existing CHDs.
+- **Standalone `package` command (`scripts/build.sh`, `README.md`, `sw/README.md`)**:
+  - Added `./scripts/build.sh package` to re-stage `dist/` without recompiling, and updated `./scripts/build.sh arm` and `./scripts/build.sh fpga` to automatically refresh `dist/` after compilation.
+- **Security & I/O/compression regression test suites (`sw/tests/test_security.c`, `sw/tests/test_security.py`, `sw/CMakeLists.txt`)**:
+  - C test target `test_security` covering device path/injection rejection, multi-disc sanitization, CUE/ISO symlink/traversal/MSF/sparse-size limits, deep recursion, FLAC+Zstd CHD conversion with symlinked `.chd.tmp` protection, `--delete-existing` mismatch vs. match behavior, and ANSI CSI parsing.
+  - Python/script test script `sw/tests/test_security.py` covering `chd_lookup.py` `--system` allowlist, HTTPS-only enforcement, leading-dash argument safety, and `bash -n` syntax verification across all shell scripts.
+
+### Changed
+
+- **Host pipeline & I/O performance optimizations (`sw/src/chd_writer.c`)**:
+  - Added a 4-wide SWAR CD-ROM P/Q ECC verifier (`ecc_verify_fast()`), a fast native 32-bit 128-bit dedup hash (`dedup_hash128_fast()`), and a dual-core Stage-A prep worker (`prep_worker_t`) that parallelizes dedup hashing and ECC verification across both ARM Cortex-A9 cores.
+  - Switched to direct zero-copy sector reads into 32-byte aligned buffers, lazy raw-frame expansion (only on `COMP_NONE` fallback), and enlarged double-buffered async I/O (8 MiB reader, 16 MiB writer) to minimize MiSTer `exfat rw,sync` flush overhead so disk I/O becomes the primary bottleneck.
+- **FPGA default idle/splash HDMI screen (`fpga/rtl/status_video.sv`, `docs/ARCHITECTURE.md`)**:
+  - Updated the default core screen layout with clear instructions for launching via `Scripts -> chd_converter` / `chd_ripper` or installing the background core watcher (`/media/fat/Scripts/.chd_accel/chd_watcher.sh --install`) over SSH.
+- **Release installation documentation (`README.md`)**:
+  - Moved "Installing From a Prebuilt Release Zip" to the top of `README.md` and added a warning explaining that `chd_watcher.sh --install` appends to `user-startup.sh` and can be cleanly uninstalled.
+- **Version bump to `1.6` (`Makefile`, `sw/src/main.c`, `sw/scripts/chd_converter.sh`, `sw/scripts/chd_lookup.py`)**:
+  - Updated package release version, `--version` banners, and HTTP/GnuDB user-agent strings from `1.5` to `1.6`.
+
+### Security
+
+- **Optical tray eject command injection fix (`sw/src/cd_ripper.c`)**: Replaced `system()` in `cd_drive_eject()` with `fork()` + `execv("/usr/bin/eject", ...)` and added device path validation (`/dev/` prefix, no `..`, and `fstat()` block/char device check) in both `cd_drive_open()` and `cd_drive_eject()`.
+- **Symlink, temp-file, and path-truncation protections (`sw/src/cue_parser.c`, `sw/src/chd_writer.c`)**:
+  - Switched `.cue`/`.bin`/`.iso` resolution and opens to `lstat()` and `O_NOFOLLOW` + `fstat()` `S_ISREG` checks so symlinks cannot escape the disc directory into arbitrary host files.
+  - Replaced predictable `<disc>.chd.tmp` creation with `aw_open_unique()` using random suffixes and `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, plus non-clobbering `link()`+`unlink()` commit (with FAT/exFAT fallback) when `--overwrite` is not set.
+  - Added `snprintf()` truncation checks on constructed file and directory paths (`safe_join_path`, `mkdir_p`, `final_path`, `tmp_path`, `other_path`, CHT2 metadata strings).
+- **Multi-disc ripper path traversal fix (`sw/src/disc_id.c`)**: Hardened `sanitize_fat_name()` to strip leading dots/spaces and reject `.`/`..`, and re-sanitized `folder_name` after stripping `" (Disc "`/`" (Disk "` suffixes (closing the `".. (Disc 1)"` traversal bypass).
+- **Lookup argument & network transport hardening (`sw/src/disc_id.c`, `sw/scripts/chd_lookup.py`)**:
+  - Switched `disc_resolve_title()` to pass arguments in `--opt=value` form and invoke `/usr/bin/python3` directly when available, preventing leading-dash disc metadata from being misparsed as flags.
+  - Removed the insecure `curl -fsSLk` TLS-verification bypass in `chd_lookup.py`, enforced HTTPS-only fetches (including GnuDB), added a 32 MiB response size cap (`--max-filesize` / bounded `read()`), validated `--system` against an explicit allowlist, switched cache writes to `tempfile.NamedTemporaryFile`, and sanitized TSV output fields.
+- **32-bit integer overflow & OOM protections (`sw/src/cue_parser.h`, `sw/src/cue_parser.c`, `sw/src/chd_writer.c`)**:
+  - Added `CUE_MAX_TOTAL_FRAMES` (`540000`) and MSF minute limits to prevent 32-bit `uint32_t`/`size_t` overflows on crafted multi-track `.cue` sheets or sparse `.iso` images.
+  - Added checked arithmetic in `bw_reserve()`, `dedup_init()`, and CHD v5 hunk map allocations (`rawmap`, `rle_syms`, `sym_types`, `hunk_map`).
+  - Capped `hdr->hunkbytes` to `1 MiB` and validated `logicalbytes` consistency against `hunkcount * hunkbytes` in `verify_chd_file()`.
+  - Keyed `dedup_hash128_fast()` with a per-disc CSPRNG seed from `/dev/urandom` (`random_u32()`) and bounded linear probing in `dedup_lookup_or_insert()`.
+- **Hardware DDR3 mailbox mutual exclusion & bounds checks (`sw/src/accel_backend.h`, `sw/src/accel_backend.c`, `sw/src/chd_probe.c`)**:
+  - Added kernel-level `flock()` locking on `/var/run/chd_accel_hw.lock` around physical DDR3 `0x30000000` access, and switched `chd_probe --quiet` to read-only `/dev/mem` mapping.
+  - Validated hardware-reported output lengths against `OFF_SLOT_STEP` (`24 KiB`) before `ddr_copy_from()`.
+- **Build & script hardening (`sw/CMakeLists.txt`, `sw/scripts/chd_watcher.sh`, `scripts/build.sh`)**:
+  - Enabled `-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2`, `-Wformat -Wformat-security`, `-fPIE -pie`, and `-Wl,-z,relro,-z,now` on `mister-chd-accel` and `chd_probe`.
+  - Stopped unlinking active `flock` lockfiles in `chd_watcher.sh`, switched `user-startup.sh` edits to `mktemp`, and moved deploy SSH `ControlPath` into a `chmod 700` `mktemp -d` directory.
+
+### Fixed
+
+- **`--delete-existing` source equivalence verification (`sw/src/chd_writer.c`)**: Added `compute_source_disc_rawsha1()` so `--delete-existing` verifies that an existing `.chd` actually matches the source `.cue`/`.bin`/`.iso` `rawsha1` (not just internal self-consistency) before deleting original files.
+- **Bitwriter & verification error handling (`sw/src/chd_writer.c`)**: Checked `bw_init()`, Pass-2 `bw_write()`/`bw_flush()`, and `compute_overall_sha1()` return values; guarded all `telem->verify_ns` dereferences against `NULL`; handled `write() == 0` in `aw_thread_main()`; and used overflow-safe offset bounds checks in `bin_reader_read()`.
+- **Stack usage in recursive directory scans (`sw/src/cue_parser.c`, `sw/src/chd_writer.c`)**: Added `CUE_MAX_SCAN_DEPTH` (`32`) and moved ~141 KiB `cue_disc_t` temporaries from stack to heap in `scan_walk()` and `bin_referenced_by_other_cue()`.
+- **CLI & framebuffer edge cases (`sw/src/main.c`, `sw/src/accel_backend.c`, `sw/src/fpga_fb.c`)**: Clamped `--level` / `zstd_level` to `1..9`, cleared `fpga_has_fused` and `fpga_has_flac` on mailbox timeout in `fpga_wait_seq()`, and bounded CSI numeric parsing in `fpga_fb_write_ansi()` to avoid signed integer overflow UB.
+- **FPGA DMA & FLAC RTL edge cases (`fpga/rtl/chd_accel_dma.sv`, `fpga/rtl/flac_enc.sv`)**:
+  - Added `sha_active` state tracking in `chd_accel_dma.sv` so out-of-sequence `CMD_SHA1_UPDATE`, `CMD_SHA1_FINAL`, or `CMD_ZSTD_SHA_BATCH` commands return `STATUS_BAD_ARG` instead of permanently stalling the DMA FSM.
+  - Widened FLAC Pass-1 accumulators (`p1_sum`, `p1_best_sum`, `cost_*_r`) by 2 bits in `flac_enc.sv` to prevent 32-bit wrap on worst-case alternating Side channel Order-4 residuals.

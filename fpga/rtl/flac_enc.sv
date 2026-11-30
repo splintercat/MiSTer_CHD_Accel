@@ -218,7 +218,7 @@ module flac_enc (
     // -------------------------------------------------------------------------
     logic signed [16:0] p1_hist   [0:3][0:3]; // s[n-1], s[n-2], s[n-3], s[n-4]
     logic [21:0]        p1_zu_r   [0:3][0:4]; // Pipeline stage register: zigzag(|res|)
-    logic [31:0]        p1_sum    [0:3][0:4]; // Accumulated L1 norm per (ch, order)
+    logic [33:0]        p1_sum    [0:3][0:4]; // Accumulated L1 norm per (ch, order) (34b avoids wrap on worst-case Side ord4)
     logic signed [16:0] p1_first  [0:3];
     logic [3:0]         p1_const;
 
@@ -244,8 +244,8 @@ module flac_enc (
 
     // Registered Pass 1 decision intermediates
     logic [2:0]  p1_best_ord [0:3];
-    logic [31:0] p1_best_sum [0:3];
-    logic [32:0] cost_indep_r, cost_ls_r, cost_rs_r, cost_ms_r;
+    logic [33:0] p1_best_sum [0:3];
+    logic [34:0] cost_indep_r, cost_ls_r, cost_rs_r, cost_ms_r;
 
     // Pass 1 winning decisions
     logic [3:0]         chan_assign;     // FLAC header channel assignment (1, 8, 9, or 10)
@@ -340,20 +340,20 @@ module flac_enc (
             cur_rem        <= 22'd0;
             p1_const       <= 4'hF;
             p2_rice2       <= 2'b00;
-            cost_indep_r   <= 33'd0;
-            cost_ls_r      <= 33'd0;
-            cost_rs_r      <= 33'd0;
-            cost_ms_r      <= 33'd0;
+            cost_indep_r   <= 35'd0;
+            cost_ls_r      <= 35'd0;
+            cost_rs_r      <= 35'd0;
+            cost_ms_r      <= 35'd0;
             dec_k_r        <= 5'd0;
             dec_sum_r      <= 32'd0;
             for (int c = 0; c < 4; c = c + 1) begin
                 p1_first[c]    <= 17'sd0;
                 p1_best_ord[c] <= 3'd0;
-                p1_best_sum[c] <= 32'd0;
+                p1_best_sum[c] <= 34'd0;
                 for (int h = 0; h < 4; h = h + 1) p1_hist[c][h] <= 17'sd0;
                 for (int o = 0; o < 5; o = o + 1) begin
                     p1_zu_r[c][o] <= 22'd0;
-                    p1_sum[c][o]  <= 32'd0;
+                    p1_sum[c][o]  <= 34'd0;
                 end
             end
             for (int sf = 0; sf < 2; sf = sf + 1) begin
@@ -395,7 +395,7 @@ module flac_enc (
                         for (int c = 0; c < 4; c = c + 1) begin
                             p1_first[c] <= 17'sd0;
                             for (int h = 0; h < 4; h = h + 1) p1_hist[c][h] <= 17'sd0;
-                            for (int o = 0; o < 5; o = o + 1) p1_sum[c][o]  <= 32'd0;
+                            for (int o = 0; o < 5; o = o + 1) p1_sum[c][o]  <= 34'd0;
                         end
                         state <= S_P1_PRE0;
                     end
@@ -443,7 +443,7 @@ module flac_enc (
                         for (int c = 0; c < 4; c = c + 1) begin
                             for (int o = 0; o < 5; o = o + 1) begin
                                 if (p_idx >= o[11:0]) begin
-                                    p1_sum[c][o] <= p1_sum[c][o] + {10'd0, p1_zu_r[c][o]};
+                                    p1_sum[c][o] <= p1_sum[c][o] + {12'd0, p1_zu_r[c][o]};
                                 end
                             end
                         end
@@ -464,7 +464,7 @@ module flac_enc (
                 S_P1_FLUSH: begin
                     for (int c = 0; c < 4; c = c + 1) begin
                         for (int o = 0; o < 5; o = o + 1) begin
-                            p1_sum[c][o] <= p1_sum[c][o] + {10'd0, p1_zu_r[c][o]};
+                            p1_sum[c][o] <= p1_sum[c][o] + {12'd0, p1_zu_r[c][o]};
                         end
                     end
                     dec_c <= 2'd0;
@@ -476,7 +476,7 @@ module flac_enc (
                 S_P1_DEC_ORD: begin
                     if (dec_o == 3'd0) begin
                         p1_best_ord[dec_c] <= 3'd0;
-                        p1_best_sum[dec_c] <= p1_const[dec_c] ? 32'd0 : p1_sum[dec_c][0];
+                        p1_best_sum[dec_c] <= p1_const[dec_c] ? 34'd0 : p1_sum[dec_c][0];
                     end else if (!p1_const[dec_c] && p1_sum[dec_c][dec_o] < p1_best_sum[dec_c]) begin
                         p1_best_ord[dec_c] <= dec_o;
                         p1_best_sum[dec_c] <= p1_sum[dec_c][dec_o];

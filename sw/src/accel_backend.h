@@ -24,6 +24,7 @@ typedef struct {
 	void    *zstd_cctx;
 
 	// Mapped 320 KiB DDR3 shared window at 0x3000_0000 (ARM only)
+	int               lock_fd;
 	int               mem_fd;
 	volatile uint8_t *ddr_map;
 	uint32_t          cmd_seq;

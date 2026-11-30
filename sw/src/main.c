@@ -16,7 +16,7 @@
 
 static void print_version(void) {
 	printf(
-		"mister-chd-accel v1.5 (MiSTer FPGA Hardware-Accelerated CHD Utility)\n"
+		"mister-chd-accel v1.6 (MiSTer FPGA Hardware-Accelerated CHD Utility)\n"
 		"License: GNU General Public License v3.0 (GPL-3.0)\n"
 		"This program comes with ABSOLUTELY NO WARRANTY; for details see LICENSE.\n"
 		"This is free software, and you are welcome to redistribute it under\n"
@@ -336,7 +336,10 @@ int main(int argc, char **argv) {
 			int hf = atoi(argv[++i]);
 			cfg.opts.frames_per_hunk = (hf == 4) ? 4U : 8U;
 		} else if (strcmp(argv[i], "--level") == 0 && i + 1 < argc) {
-			cfg.opts.zstd_level = atoi(argv[++i]);
+			int lvl = atoi(argv[++i]);
+			if (lvl < 1) lvl = 1;
+			if (lvl > 9) lvl = 9;
+			cfg.opts.zstd_level = lvl;
 		} else if (strcmp(argv[i], "--delete") == 0) {
 			cfg.opts.delete_originals = 1;
 		} else if (strcmp(argv[i], "--delete-existing") == 0) {

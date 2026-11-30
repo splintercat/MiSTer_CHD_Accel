@@ -93,12 +93,13 @@ add_executable(chd_probe
     src/chd_probe.c
     src/accel_backend.c
 )
-target_compile_definitions(chd_probe PRIVATE _FILE_OFFSET_BITS=64)
-target_compile_options(chd_probe PRIVATE -O2 -Wall -Wextra)
+target_compile_definitions(chd_probe PRIVATE _FILE_OFFSET_BITS=64 _FORTIFY_SOURCE=2)
+target_compile_options(chd_probe PRIVATE -O2 -Wall -Wextra -Wformat -Wformat-security -fstack-protector-strong -fPIE)
 target_include_directories(chd_probe PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 target_link_libraries(chd_probe PRIVATE zstd)
+set_target_properties(chd_probe PROPERTIES LINK_FLAGS "-pie -Wl,-z,relro,-z,now")
 
 # -----------------------------------------------------------------------------
 # 5. Phase 1 CHD Converter + Bottleneck Telemetry + HDMI/Gamepad TUI
@@ -115,8 +116,9 @@ add_executable(mister-chd-accel
     src/chd_writer.c
     src/tui.c
 )
-target_compile_definitions(mister-chd-accel PRIVATE _FILE_OFFSET_BITS=64)
-target_compile_options(mister-chd-accel PRIVATE -O3 -Wall -Wextra)
+target_compile_definitions(mister-chd-accel PRIVATE _FILE_OFFSET_BITS=64 _FORTIFY_SOURCE=2)
+target_compile_options(mister-chd-accel PRIVATE -O3 -Wall -Wextra -Wformat -Wformat-security -fstack-protector-strong -fPIE)
+set_target_properties(mister-chd-accel PROPERTIES LINK_FLAGS "-pie -Wl,-z,relro,-z,now")
 target_include_directories(mister-chd-accel PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libchdr/include"
@@ -131,3 +133,37 @@ target_link_libraries(mister-chd-accel PRIVATE
     m
     pthread
 )
+
+# -----------------------------------------------------------------------------
+# 6. Host Security & Compression/I/O Regression Test Binary (`test_security`)
+# -----------------------------------------------------------------------------
+if(NOT CMAKE_CROSSCOMPILING)
+    add_executable(test_security
+        tests/test_security.c
+        src/sha1.c
+        src/telemetry.c
+        src/accel_backend.c
+        src/fpga_fb.c
+        src/cue_parser.c
+        src/cd_ripper.c
+        src/disc_id.c
+        src/chd_writer.c
+    )
+    target_compile_definitions(test_security PRIVATE _FILE_OFFSET_BITS=64 _FORTIFY_SOURCE=2)
+    target_compile_options(test_security PRIVATE -O2 -Wall -Wextra -Wformat -Wformat-security -fstack-protector-strong -fPIE)
+    set_target_properties(test_security PROPERTIES LINK_FLAGS "-pie -Wl,-z,relro,-z,now")
+    target_include_directories(test_security PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libchdr/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/libchdr/deps/miniz-3.1.2"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flac/include"
+    )
+    target_link_libraries(test_security PRIVATE
+        chdr-static
+        zstd
+        miniz
+        FLAC
+        m
+        pthread
+    )
+endif()

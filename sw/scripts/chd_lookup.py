@@ -15,10 +15,13 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 import urllib.request
 
-USER_AGENT = "mister-chd-accel/1.5 (https://github.com/mister-chd-accel)"
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024  # 32 MiB cap to protect 1 GiB MiSTer RAM
+
+USER_AGENT = "mister-chd-accel/1.6 (https://github.com/mister-chd-accel)"
 CA_BUNDLE_CANDIDATES = (
     "/media/fat/Scripts/.config/downloader/cacert.pem",  # Up-to-date Mozilla CA bundle on MiSTer
     "/etc/ssl/certs/ca-certificates.crt",                # Debian / Ubuntu / Mint
@@ -75,6 +78,10 @@ def find_ca_bundle() -> str:
 
 
 def fetch_text(url: str, timeout: int = 25) -> str:
+    # Enforce HTTPS-only fetches with strict TLS certificate verification.
+    if not url.startswith("https://"):
+        return ""
+
     # Prefer curl on MiSTer Linux with an up-to-date CA bundle (MiSTer's /etc/ssl/certs/cacert.pem
     # predates Let's Encrypt ISRG Root X1 used by MusicBrainz, whereas MiSTer downloader ships a
     # fresh Mozilla cacert.pem). Only fall back to urllib if curl binary is missing.
@@ -84,34 +91,19 @@ def fetch_text(url: str, timeout: int = 25) -> str:
         "-A", USER_AGENT,
         "--connect-timeout", "5",
         "--max-time", str(timeout),
+        "--max-filesize", str(MAX_RESPONSE_BYTES),
     ]
     if ca_bundle:
         base_cmd += ["--cacert", ca_bundle]
 
     try:
         res = subprocess.run(
-            base_cmd + [url],
+            base_cmd + ["--", url],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
-        if res.returncode == 0:
+        if res.returncode == 0 and len(res.stdout) <= MAX_RESPONSE_BYTES:
             return res.stdout.decode("utf-8", errors="replace")
-        # Exit 60 = SSL CA issuer missing (e.g. fresh MiSTer without downloader/cacert.pem):
-        # retry read-only metadata fetch without strict CA verification.
-        if res.returncode == 60 and url.startswith("https://"):
-            res2 = subprocess.run(
-                [
-                    "curl", "-fsSLk",
-                    "-A", USER_AGENT,
-                    "--connect-timeout", "5",
-                    "--max-time", str(timeout),
-                    url,
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            )
-            if res2.returncode == 0:
-                return res2.stdout.decode("utf-8", errors="replace")
         return ""
     except FileNotFoundError:
         pass
@@ -120,7 +112,10 @@ def fetch_text(url: str, timeout: int = 25) -> str:
     try:
         req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.read().decode("utf-8", errors="replace")
+            raw = r.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                return ""
+            return raw.decode("utf-8", errors="replace")
     except Exception:
         return ""
 
@@ -224,14 +219,27 @@ def build_cache(system: str, cache_path: str) -> bool:
     if not all_entries:
         return False
 
-    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-    tmp_path = cache_path + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        for serials, sz, rcnt, name in all_entries:
-            s_field = ",".join(serials)
-            clean_name = name.replace("\t", " ").replace("\r", "").replace("\n", "")
-            f.write(f"{s_field}\t{sz}\t{rcnt}\t{clean_name}\n")
-    os.replace(tmp_path, cache_path)
+    cache_dir = os.path.dirname(cache_path)
+    os.makedirs(cache_dir, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=cache_dir,
+            prefix=f".{system}.", suffix=".tmp", delete=False
+        ) as f:
+            tmp_path = f.name
+            for serials, sz, rcnt, name in all_entries:
+                s_field = ",".join(serials)
+                clean_name = name.replace("\t", " ").replace("\r", "").replace("\n", "")
+                f.write(f"{s_field}\t{sz}\t{rcnt}\t{clean_name}\n")
+        os.replace(tmp_path, cache_path)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     return True
 
 
@@ -412,9 +420,9 @@ def query_gnudb(cddb_id: str, leadout: int, offsets: list):
     total_sec = leadout // 75
     off_str = "+".join(str(o) for o in offsets)
     url = (
-        f"http://gnudb.gnudb.org/~cddb/cddb.cgi?"
-        f"cmd=cddb+query+{cddb_id}+{len(offsets)}+{off_str}+{total_sec}"
-        f"&hello=mister+localhost+mister-chd-accel+1.4&proto=6"
+        f"https://gnudb.gnudb.org/~cddb/cddb.cgi?"
+        f"cmd=cddb+query+{urllib.parse.quote(cddb_id)}+{len(offsets)}+{off_str}+{total_sec}"
+        f"&hello=mister+localhost+mister-chd-accel+1.6&proto=6"
     )
     text = fetch_text(url, timeout=4)
     if not text:
@@ -499,15 +507,22 @@ def main():
     ap.add_argument("--cache-dir", default="")
     args = ap.parse_args()
 
+    valid_systems = set(SYSTEM_DATS.keys()) | {"AudioCD"}
+    if args.system not in valid_systems:
+        sys.exit(2)
+
     script_dir = os.path.dirname(os.path.abspath(__file__))
     cache_dir = args.cache_dir or os.path.join(script_dir, "cache")
     cache_path = os.path.join(cache_dir, f"{args.system}.tsv")
+
+    def clean_tsv_field(s: str) -> str:
+        return s.replace("\t", " ").replace("\r", "").replace("\n", "").strip()
 
     # Audio CD path: strictly only runs when --system AudioCD
     if args.system == "AudioCD":
         res = lookup_audiocd(args.serial, args.toc, cache_path, args.offline)
         if res:
-            print(f"{res[0]}\t{res[1]}")
+            print(f"{clean_tsv_field(res[0])}\t{clean_tsv_field(res[1])}")
             sys.exit(0)
         sys.exit(1)
 
@@ -524,7 +539,7 @@ def main():
 
     found = lookup_entry(entries, args.serial, args.title, args.size, args.tracks)
     if found:
-        print(f"{source}\t{found}")
+        print(f"{clean_tsv_field(source)}\t{clean_tsv_field(found)}")
         sys.exit(0)
 
     sys.exit(1)

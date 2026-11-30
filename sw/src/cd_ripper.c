@@ -10,7 +10,37 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+static int is_valid_device_path(const char *path) {
+	if (!path || strncmp(path, "/dev/", 5) != 0) return 0;
+	if (strstr(path, "..") != NULL) return 0;
+	return 1;
+}
+
+static int eject_via_execv(const char *path) {
+	pid_t pid = fork();
+	if (pid < 0) return -1;
+	if (pid == 0) {
+		int devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0) {
+			dup2(devnull, STDIN_FILENO);
+			dup2(devnull, STDOUT_FILENO);
+			dup2(devnull, STDERR_FILENO);
+			if (devnull > STDERR_FILENO) close(devnull);
+		}
+		char *const argv[] = { (char *)"/usr/bin/eject", (char *)"--", (char *)path, NULL };
+		execv("/usr/bin/eject", argv);
+		_exit(127);
+	}
+	int status = 0;
+	while (waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR) return -1;
+	}
+	return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+}
 
 static const uint8_t s_cd_sync[12] = {
 	0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00
@@ -130,11 +160,25 @@ int cd_drive_open(cd_drive_t *drv, const char *dev_path, char *errbuf, size_t er
 	drv->fd = -1;
 
 	const char *path = (dev_path && dev_path[0]) ? dev_path : "/dev/sr0";
-	snprintf(drv->dev_path, sizeof(drv->dev_path), "%s", path);
+	if (!is_valid_device_path(path)) {
+		snprintf(errbuf, errlen, "Invalid optical device path '%s' (must be under /dev/)", path);
+		return -1;
+	}
+	int n = snprintf(drv->dev_path, sizeof(drv->dev_path), "%s", path);
+	if (n < 0 || (size_t)n >= sizeof(drv->dev_path)) {
+		snprintf(errbuf, errlen, "Optical device path too long");
+		return -1;
+	}
 
 	drv->fd = open(path, O_RDONLY | O_NONBLOCK);
 	if (drv->fd < 0) {
 		snprintf(errbuf, errlen, "Cannot open optical drive '%s': %s", path, strerror(errno));
+		return -1;
+	}
+	struct stat st;
+	if (fstat(drv->fd, &st) != 0 || (!S_ISBLK(st.st_mode) && !S_ISCHR(st.st_mode))) {
+		snprintf(errbuf, errlen, "Path '%s' is not a block or character device", path);
+		cd_drive_close(drv);
 		return -1;
 	}
 
@@ -274,8 +318,14 @@ void cd_drive_close(cd_drive_t *drv) {
 
 int cd_drive_eject(const char *dev_path) {
 	const char *path = (dev_path && dev_path[0]) ? dev_path : "/dev/sr0";
+	if (!is_valid_device_path(path)) return -1;
 	int fd = open(path, O_RDONLY | O_NONBLOCK);
 	if (fd < 0) return -1;
+	struct stat st;
+	if (fstat(fd, &st) != 0 || (!S_ISBLK(st.st_mode) && !S_ISCHR(st.st_mode))) {
+		close(fd);
+		return -1;
+	}
 
 	// 1. Explicitly unlock tray (Linux /proc/sys/dev/cdrom/lock defaults to 1)
 	(void)ioctl(fd, CDROM_LOCKDOOR, 0);
@@ -319,10 +369,8 @@ int cd_drive_eject(const char *dev_path) {
 		return 0;
 	}
 
-	// 4. Final fallback: BusyBox /usr/bin/eject
-	char cmd[320];
-	snprintf(cmd, sizeof(cmd), "/usr/bin/eject '%s' >/dev/null 2>&1", path);
-	return (system(cmd) == 0) ? 0 : -1;
+	// 4. Final fallback: BusyBox /usr/bin/eject (fork+execv, no shell)
+	return eject_via_execv(path);
 }
 
 void cd_drive_to_cue_disc(const cd_drive_t *drv,

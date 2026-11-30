@@ -4,11 +4,19 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
+
+static int safe_join_path(const char *dir, const char *name, char *out, size_t out_sz) {
+	int n = snprintf(out, out_sz, "%s/%s", dir, name);
+	if (n < 0 || (size_t)n >= out_sz) return -1;
+	return 0;
+}
 
 static int same_file_path(const char *a, const char *b) {
 	if (strcmp(a, b) == 0) return 1;
@@ -35,13 +43,15 @@ static char *trim_ws(char *s) {
 static int parse_msf(const char *s, uint32_t *frames_out) {
 	unsigned m = 0, sec = 0, f = 0;
 	if (sscanf(s, "%u:%u:%u", &m, &sec, &f) != 3) return -1;
-	if (sec >= 60 || f >= 75) return -1;
+	if (m > 9999U || sec >= 60U || f >= 75U) return -1;
 	*frames_out = (m * 60U + sec) * 75U + f;
 	return 0;
 }
 
-// Resolve filename inside dir (case-insensitive fallback if exact path doesn't exist)
+// Resolve filename inside dir (case-insensitive fallback if exact path doesn't exist).
+// Uses lstat() so symlinks cannot escape `dir` into arbitrary host files.
 static int resolve_bin_path(const char *dir, const char *raw_name, char *out, size_t out_sz) {
+	if (!raw_name || !raw_name[0]) return -1;
 	// Reject path traversal for safety (especially before safe-delete)
 	if (strstr(raw_name, "..") != NULL) return -1;
 
@@ -51,11 +61,12 @@ static int resolve_bin_path(const char *dir, const char *raw_name, char *out, si
 	const char *p2 = strrchr(base, '\\');
 	if (p1 && p1 + 1 > base) base = p1 + 1;
 	if (p2 && p2 + 1 > base) base = p2 + 1;
+	if (!base[0] || strcmp(base, ".") == 0 || strcmp(base, "..") == 0) return -1;
 
-	// Try exact match first
-	snprintf(out, out_sz, "%s/%s", dir, base);
+	// Try exact match first (reject symlinks via lstat)
+	if (safe_join_path(dir, base, out, out_sz) != 0) return -1;
 	struct stat st;
-	if (stat(out, &st) == 0 && S_ISREG(st.st_mode)) return 0;
+	if (lstat(out, &st) == 0 && S_ISREG(st.st_mode)) return 0;
 
 	// Case-insensitive directory scan fallback
 	DIR *d = opendir(dir);
@@ -64,8 +75,8 @@ static int resolve_bin_path(const char *dir, const char *raw_name, char *out, si
 	int found = -1;
 	while ((ent = readdir(d)) != NULL) {
 		if (strcasecmp(ent->d_name, base) == 0) {
-			snprintf(out, out_sz, "%s/%s", dir, ent->d_name);
-			if (stat(out, &st) == 0 && S_ISREG(st.st_mode)) {
+			if (safe_join_path(dir, ent->d_name, out, out_sz) != 0) continue;
+			if (lstat(out, &st) == 0 && S_ISREG(st.st_mode)) {
 				found = 0;
 				break;
 			}
@@ -120,19 +131,30 @@ static void split_path_and_name(const char *src_path, cue_disc_t *disc, const ch
 
 static int iso_parse(const char *iso_path, cue_disc_t *disc, char *errbuf, size_t errlen) {
 	memset(disc, 0, sizeof(*disc));
-	snprintf(disc->cue_path, sizeof(disc->cue_path), "%s", iso_path);
+	int pn = snprintf(disc->cue_path, sizeof(disc->cue_path), "%s", iso_path);
+	if (pn < 0 || (size_t)pn >= sizeof(disc->cue_path)) {
+		snprintf(errbuf, errlen, "ISO path too long");
+		return -1;
+	}
 	split_path_and_name(iso_path, disc, ".iso");
 	disc->is_iso = 1;
 
+	int fd = open(iso_path, O_RDONLY | O_NOFOLLOW);
+	if (fd < 0) {
+		snprintf(errbuf, errlen, "Cannot open ISO '%s': %s", iso_path, strerror(errno));
+		return -1;
+	}
 	struct stat st;
-	if (stat(iso_path, &st) != 0) {
-		snprintf(errbuf, errlen, "Cannot stat ISO '%s': %s", iso_path, strerror(errno));
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		snprintf(errbuf, errlen, "ISO '%s' is not a regular file", iso_path);
+		close(fd);
 		return -1;
 	}
 	uint64_t fsize = (uint64_t)st.st_size;
 	if (fsize < 2048ULL) {
 		snprintf(errbuf, errlen, "ISO file '%s' is too small (%llu bytes)",
 		         iso_path, (unsigned long long)fsize);
+		close(fd);
 		return -1;
 	}
 
@@ -142,13 +164,8 @@ static int iso_parse(const char *iso_path, cue_disc_t *disc, char *errbuf, size_
 	};
 	uint8_t hdr16[16];
 	memset(hdr16, 0, sizeof(hdr16));
-	FILE *fp = fopen(iso_path, "rb");
-	if (!fp) {
-		snprintf(errbuf, errlen, "Cannot open ISO '%s': %s", iso_path, strerror(errno));
-		return -1;
-	}
-	size_t got = fread(hdr16, 1, sizeof(hdr16), fp);
-	fclose(fp);
+	ssize_t got = pread(fd, hdr16, sizeof(hdr16), 0);
+	close(fd);
 	if (got < 16) {
 		snprintf(errbuf, errlen, "Failed reading header of ISO '%s'", iso_path);
 		return -1;
@@ -159,6 +176,13 @@ static int iso_parse(const char *iso_path, cue_disc_t *disc, char *errbuf, size_
 	if (memcmp(hdr16, cd_sync, 12) == 0 && fsize >= 2352ULL && (fsize % 2352ULL) == 0) {
 		sector_size = 2352U;
 		tr_type = (hdr16[15] == 0x02) ? TRACK_MODE2_2352 : TRACK_MODE1_2352;
+	}
+
+	uint64_t frames64 = fsize / sector_size;
+	if (frames64 == 0 || frames64 > CUE_MAX_TOTAL_FRAMES) {
+		snprintf(errbuf, errlen, "ISO '%s' exceeds maximum CD frame limit (%llu frames)",
+		         iso_path, (unsigned long long)frames64);
+		return -1;
 	}
 
 	disc->num_files = 1;
@@ -174,7 +198,7 @@ static int iso_parse(const char *iso_path, cue_disc_t *disc, char *errbuf, size_
 	tr->file_index        = 0;
 	tr->file_offset_bytes = 0;
 	tr->sector_size       = sector_size;
-	tr->frames            = (uint32_t)(fsize / sector_size);
+	tr->frames            = (uint32_t)frames64;
 	uint32_t rem          = tr->frames % 4U;
 	tr->pad_frames        = (rem == 0U) ? 0U : (4U - rem);
 	tr->chd_start_frame   = 0;
@@ -189,12 +213,28 @@ int cue_parse(const char *cue_path, cue_disc_t *disc, char *errbuf, size_t errle
 	}
 
 	memset(disc, 0, sizeof(*disc));
-	snprintf(disc->cue_path, sizeof(disc->cue_path), "%s", cue_path);
+	int pn = snprintf(disc->cue_path, sizeof(disc->cue_path), "%s", cue_path);
+	if (pn < 0 || (size_t)pn >= sizeof(disc->cue_path)) {
+		snprintf(errbuf, errlen, "CUE path too long");
+		return -1;
+	}
 	split_path_and_name(cue_path, disc, ".cue");
 
-	FILE *fp = fopen(cue_path, "r");
+	int cfd = open(cue_path, O_RDONLY | O_NOFOLLOW);
+	if (cfd < 0) {
+		snprintf(errbuf, errlen, "Cannot open CUE '%s': %s", cue_path, strerror(errno));
+		return -1;
+	}
+	struct stat cst;
+	if (fstat(cfd, &cst) != 0 || !S_ISREG(cst.st_mode)) {
+		snprintf(errbuf, errlen, "CUE '%s' is not a regular file", cue_path);
+		close(cfd);
+		return -1;
+	}
+	FILE *fp = fdopen(cfd, "r");
 	if (!fp) {
 		snprintf(errbuf, errlen, "Cannot open CUE '%s': %s", cue_path, strerror(errno));
+		close(cfd);
 		return -1;
 	}
 
@@ -247,8 +287,8 @@ int cue_parse(const char *cue_path, cue_disc_t *disc, char *errbuf, size_t errle
 			}
 
 			struct stat st;
-			if (stat(full_path, &st) != 0) {
-				snprintf(errbuf, errlen, "Line %d: stat failed on '%s'", line_num, full_path);
+			if (lstat(full_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+				snprintf(errbuf, errlen, "Line %d: invalid BIN file '%s'", line_num, full_path);
 				fclose(fp);
 				return -1;
 			}
@@ -364,7 +404,8 @@ int cue_parse(const char *cue_path, cue_disc_t *disc, char *errbuf, size_t errle
 	for (int i = 0; i < disc->num_tracks; i++) {
 		cue_track_t *tr = &disc->tracks[i];
 		uint64_t start_bytes = tr->has_index00 ? tr->index00_bytes : tr->index01_bytes;
-		uint64_t end_bytes   = disc->files[tr->file_index].size_bytes;
+		uint64_t file_size = disc->files[tr->file_index].size_bytes;
+		uint64_t end_bytes = file_size;
 
 		// If next track shares the same .bin file, this track ends where next track begins
 		if (i + 1 < disc->num_tracks && disc->tracks[i + 1].file_index == tr->file_index) {
@@ -372,26 +413,35 @@ int cue_parse(const char *cue_path, cue_disc_t *disc, char *errbuf, size_t errle
 			end_bytes = nxt->has_index00 ? nxt->index00_bytes : nxt->index01_bytes;
 		}
 
-		if (end_bytes < start_bytes) {
-			snprintf(errbuf, errlen, "Track %d: invalid byte range (%llu..%llu)",
-			         tr->track_num, (unsigned long long)start_bytes, (unsigned long long)end_bytes);
+		if (end_bytes > file_size || end_bytes < start_bytes) {
+			snprintf(errbuf, errlen, "Track %d: invalid byte range (%llu..%llu, file=%llu)",
+			         tr->track_num, (unsigned long long)start_bytes,
+			         (unsigned long long)end_bytes, (unsigned long long)file_size);
 			return -1;
 		}
 
-		uint64_t data_bytes  = end_bytes - start_bytes;
-		uint32_t file_frames = (uint32_t)(data_bytes / tr->sector_size);
-		if (data_bytes % tr->sector_size != 0) {
-			// Accept minor trailing bytes by rounding down only if < sector_size; warn via error if huge
-			if (file_frames == 0) {
-				snprintf(errbuf, errlen, "Track %d: file smaller than one sector", tr->track_num);
-				return -1;
-			}
+		uint64_t data_bytes = end_bytes - start_bytes;
+		uint64_t frames64   = data_bytes / tr->sector_size;
+		if (frames64 == 0) {
+			snprintf(errbuf, errlen, "Track %d: file range smaller than one sector", tr->track_num);
+			return -1;
 		}
+		if (frames64 > CUE_MAX_TOTAL_FRAMES) {
+			snprintf(errbuf, errlen, "Track %d: exceeds maximum CD frame limit (%llu frames)",
+			         tr->track_num, (unsigned long long)frames64);
+			return -1;
+		}
+		uint32_t file_frames = (uint32_t)frames64;
 
 		tr->file_offset_bytes = start_bytes;
 		uint32_t idx_pregap = 0;
 		if (tr->has_index00 && tr->index01_bytes >= tr->index00_bytes) {
-			idx_pregap = (uint32_t)((tr->index01_bytes - tr->index00_bytes) / tr->sector_size);
+			uint64_t pg64 = (tr->index01_bytes - tr->index00_bytes) / tr->sector_size;
+			if (pg64 > file_frames) {
+				snprintf(errbuf, errlen, "Track %d: INDEX 01 exceeds track bounds", tr->track_num);
+				return -1;
+			}
+			idx_pregap = (uint32_t)pg64;
 		}
 		tr->pregap_frames = tr->pregap_zero_frames + idx_pregap;
 		// In CHD CHT2: FRAMES = frames actually stored in CHD (from INDEX 00/01 in file + pregap_zero if stored).
@@ -403,9 +453,18 @@ int cue_parse(const char *cue_path, cue_disc_t *disc, char *errbuf, size_t errle
 		uint32_t rem        = tr->frames % 4U;
 		tr->pad_frames      = (rem == 0) ? 0U : (4U - rem);
 		tr->chd_start_frame = chd_frame_cursor;
+		if (tr->frames + tr->pad_frames > CUE_MAX_TOTAL_FRAMES - chd_frame_cursor) {
+			snprintf(errbuf, errlen, "CUE disc exceeds maximum CD frame limit (%u frames)",
+			         CUE_MAX_TOTAL_FRAMES);
+			return -1;
+		}
 		chd_frame_cursor   += tr->frames + tr->pad_frames;
 	}
 
+	if (chd_frame_cursor == 0) {
+		snprintf(errbuf, errlen, "CUE file '%s' contains zero frames", cue_path);
+		return -1;
+	}
 	disc->total_frames = chd_frame_cursor;
 	return 0;
 }
@@ -430,7 +489,8 @@ static int cmp_strptr(const void *a, const void *b) {
 	return strcmp(sa, sb);
 }
 
-static int scan_walk(const char *dir_path, int recursive, cue_list_t *list) {
+static int scan_walk(const char *dir_path, int recursive, int depth, cue_list_t *list) {
+	if (depth > CUE_MAX_SCAN_DEPTH) return 0;
 	DIR *d = opendir(dir_path);
 	if (!d) return -1;
 
@@ -446,13 +506,13 @@ static int scan_walk(const char *dir_path, int recursive, cue_list_t *list) {
 		if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
 		if (ent->d_name[0] == '.') continue; // skip hidden dirs like .chd_accel
 
-		snprintf(child, sizeof(child), "%s/%s", dir_path, ent->d_name);
+		if (safe_join_path(dir_path, ent->d_name, child, sizeof(child)) != 0) continue;
 		struct stat st;
 		if (lstat(child, &st) != 0) continue;
 
 		if (S_ISDIR(st.st_mode)) {
 			if (recursive) {
-				scan_walk(child, recursive, list);
+				scan_walk(child, recursive, depth + 1, list);
 			}
 		} else if (S_ISREG(st.st_mode)) {
 			if (ends_with_ci(ent->d_name, ".cue")) {
@@ -474,16 +534,18 @@ static int scan_walk(const char *dir_path, int recursive, cue_list_t *list) {
 	// Push standalone .iso files (skip any .iso already referenced by a .cue in this folder)
 	if (rc == 0 && local_isos.count > 0) {
 		uint8_t *iso_owned = (uint8_t *)calloc(local_isos.count, 1);
-		if (!iso_owned) {
+		cue_disc_t *tmp_disc = (cue_disc_t *)malloc(sizeof(*tmp_disc));
+		if (!iso_owned || !tmp_disc) {
+			free(iso_owned);
+			free(tmp_disc);
 			rc = -1;
 		} else {
 			for (size_t c = 0; c < local_cues.count; c++) {
-				cue_disc_t tmp_disc;
 				char dummy_err[128];
-				if (cue_parse(local_cues.paths[c], &tmp_disc, dummy_err, sizeof(dummy_err)) == 0) {
-					for (int f = 0; f < tmp_disc.num_files; f++) {
+				if (cue_parse(local_cues.paths[c], tmp_disc, dummy_err, sizeof(dummy_err)) == 0) {
+					for (int f = 0; f < tmp_disc->num_files; f++) {
 						for (size_t k = 0; k < local_isos.count; k++) {
-							if (same_file_path(tmp_disc.files[f].path, local_isos.paths[k])) {
+							if (same_file_path(tmp_disc->files[f].path, local_isos.paths[k])) {
 								iso_owned[k] = 1;
 							}
 						}
@@ -495,6 +557,7 @@ static int scan_walk(const char *dir_path, int recursive, cue_list_t *list) {
 					if (cue_list_push(list, local_isos.paths[k]) != 0) { rc = -1; break; }
 				}
 			}
+			free(tmp_disc);
 			free(iso_owned);
 		}
 	}
@@ -508,21 +571,24 @@ int cue_scan_dir(const char *root_dir, int recursive, cue_list_t *list) {
 	memset(list, 0, sizeof(*list));
 
 	struct stat st;
-	if (stat(root_dir, &st) != 0) return -1;
+	if (lstat(root_dir, &st) != 0) return -1;
 	if (S_ISREG(st.st_mode)) {
 		if (ends_with_ci(root_dir, ".cue") || ends_with_ci(root_dir, ".iso")) {
 			return cue_list_push(list, root_dir);
 		}
 		return -1;
 	}
+	if (!S_ISDIR(st.st_mode) && stat(root_dir, &st) != 0) return -1;
+	if (!S_ISDIR(st.st_mode)) return -1;
 
 	// Trim trailing slash (except "/")
 	char clean[CUE_PATH_MAX];
-	snprintf(clean, sizeof(clean), "%s", root_dir);
+	int cn = snprintf(clean, sizeof(clean), "%s", root_dir);
+	if (cn < 0 || (size_t)cn >= sizeof(clean)) return -1;
 	size_t l = strlen(clean);
 	while (l > 1 && clean[l - 1] == '/') clean[--l] = '\0';
 
-	if (scan_walk(clean, recursive, list) != 0) return -1;
+	if (scan_walk(clean, recursive, 0, list) != 0) return -1;
 	if (list->count > 1) {
 		qsort(list->paths, list->count, sizeof(char *), cmp_strptr);
 	}

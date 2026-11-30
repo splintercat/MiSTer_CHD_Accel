@@ -455,7 +455,15 @@ static void sanitize_fat_name(const char *in, char *out, size_t out_sz) {
 	}
 	out[n] = '\0';
 	while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '.')) out[--n] = '\0';
-	if (out[0] == '\0') snprintf(out, out_sz, "Unknown_Disc");
+	// Also strip leading dots so hidden/relative components (".", "..", ".foo") cannot be forged
+	size_t lead = 0;
+	while (out[lead] == '.' || out[lead] == ' ') lead++;
+	if (lead > 0) {
+		memmove(out, out + lead, strlen(out + lead) + 1);
+	}
+	if (out[0] == '\0' || strcmp(out, ".") == 0 || strcmp(out, "..") == 0) {
+		snprintf(out, out_sz, "Unknown_Disc");
+	}
 }
 
 void disc_sanitize_names(disc_identity_t *id) {
@@ -466,17 +474,15 @@ void disc_sanitize_names(disc_identity_t *id) {
 	// Derive subfolder name: truncate at " (Disc " / " (Disk " so multi-disc games
 	// (including ones with per-disc trailing tags like "(Disc 1) (Leon)" / "(Disc 2) (Claire)")
 	// all land cleanly in the same shared game subfolder for MiSTer saves!
-	snprintf(id->folder_name, sizeof(id->folder_name), "%s", clean);
-	char *p = strcasestr(id->folder_name, " (Disc ");
-	if (!p) p = strcasestr(id->folder_name, " (Disk ");
+	char raw_folder[256];
+	snprintf(raw_folder, sizeof(raw_folder), "%s", clean);
+	char *p = strcasestr(raw_folder, " (Disc ");
+	if (!p) p = strcasestr(raw_folder, " (Disk ");
 	if (p) {
 		*p = '\0';
-		size_t l = strlen(id->folder_name);
-		while (l > 0 && id->folder_name[l - 1] == ' ') id->folder_name[--l] = '\0';
 	}
-	if (id->folder_name[0] == '\0') {
-		snprintf(id->folder_name, sizeof(id->folder_name), "%s", id->resolved_title);
-	}
+	// Re-sanitize after truncation so titles like ".. (Disc 1)" cannot yield ".."
+	sanitize_fat_name(raw_folder, id->folder_name, sizeof(id->folder_name));
 }
 
 void disc_resolve_title(disc_identity_t *id, const char *lookup_script_path, int allow_online) {
@@ -512,31 +518,33 @@ void disc_resolve_title(disc_identity_t *id, const char *lookup_script_path, int
 					dup2(devnull, STDERR_FILENO);
 					close(devnull);
 				}
-				char size_str[32], trk_str[16];
-				snprintf(size_str, sizeof(size_str), "%llu", (unsigned long long)id->data_track_bytes);
-				snprintf(trk_str, sizeof(trk_str), "%d", id->num_tracks);
+				// Use --opt=value form so untrusted disc strings starting with '-'
+				// can never be misparsed as flags by Python argparse.
+				char arg_sys[64], arg_ser[96], arg_ttl[160], arg_sz[48], arg_trk[32], arg_toc[1040];
+				snprintf(arg_sys, sizeof(arg_sys), "--system=%s", id->mister_folder);
+				snprintf(arg_ser, sizeof(arg_ser), "--serial=%s", id->serial);
+				snprintf(arg_ttl, sizeof(arg_ttl), "--title=%s", id->internal_title);
+				snprintf(arg_sz,  sizeof(arg_sz),  "--size=%llu", (unsigned long long)id->data_track_bytes);
+				snprintf(arg_trk, sizeof(arg_trk), "--tracks=%d", id->num_tracks);
 
-				const char *argv[20];
+				const char *argv[12];
 				int a = 0;
-				argv[a++] = "python3";
+				const char *py_bin = (access("/usr/bin/python3", X_OK) == 0) ? "/usr/bin/python3" : "python3";
+				argv[a++] = py_bin;
 				argv[a++] = lookup_script_path;
-				argv[a++] = "--system";
-				argv[a++] = id->mister_folder;
-				argv[a++] = "--serial";
-				argv[a++] = id->serial;
-				argv[a++] = "--title";
-				argv[a++] = id->internal_title;
-				argv[a++] = "--size";
-				argv[a++] = size_str;
-				argv[a++] = "--tracks";
-				argv[a++] = trk_str;
+				argv[a++] = arg_sys;
+				argv[a++] = arg_ser;
+				argv[a++] = arg_ttl;
+				argv[a++] = arg_sz;
+				argv[a++] = arg_trk;
 				if (id->system == SYS_AUDIO_CD && id->audio_toc[0]) {
-					argv[a++] = "--toc";
-					argv[a++] = id->audio_toc;
+					snprintf(arg_toc, sizeof(arg_toc), "--toc=%s", id->audio_toc);
+					argv[a++] = arg_toc;
 				}
 				if (!allow_online) argv[a++] = "--offline";
 				argv[a++] = NULL;
-				execvp("python3", (char *const *)argv);
+				if (py_bin[0] == '/') execv(py_bin, (char *const *)argv);
+				else                  execvp(py_bin, (char *const *)argv);
 				_exit(127);
 			} else if (pid > 0) {
 				close(pfd[1]);

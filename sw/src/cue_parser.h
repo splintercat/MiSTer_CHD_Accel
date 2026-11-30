@@ -4,9 +4,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define CUE_MAX_TRACKS 99
-#define CUE_MAX_FILES  128
-#define CUE_PATH_MAX   1024
+#define CUE_MAX_TRACKS       99
+#define CUE_MAX_FILES        128
+#define CUE_PATH_MAX         1024
+#define CUE_MAX_TOTAL_FRAMES 540000U // ~120 min CD-ROM upper bound (~1.3 GiB raw); prevents 32-bit size_t overflows
+#define CUE_MAX_SCAN_DEPTH   32
 
 typedef enum {
 	TRACK_MODE1_2048 = 0,

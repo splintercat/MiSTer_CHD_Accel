@@ -79,7 +79,8 @@ stop_watcher() {
         dp="$(cat "${DAEMON_PID_FILE}")"
         kill -TERM "${dp}" 2>/dev/null || true
     fi
-    rm -f "${WATCHER_PID_FILE}" "${DAEMON_PID_FILE}" "${WATCHER_LOCK_FILE}" 2>/dev/null || true
+    # Never unlink ${WATCHER_LOCK_FILE}: unlinking an active flock file breaks mutual exclusion
+    rm -f "${WATCHER_PID_FILE}" "${DAEMON_PID_FILE}" 2>/dev/null || true
 }
 
 run_daemon() {
@@ -150,7 +151,8 @@ remove_startup_block() {
     if ! grep -qF "${BEGIN_MARK}" "${STARTUP_FILE}"; then
         return 0
     fi
-    local tmp="${STARTUP_FILE}.chd_tmp.$$"
+    local tmp
+    tmp="$(mktemp "${STARTUP_FILE}.chd_tmp.XXXXXX")" || return 1
     if awk -v b="${BEGIN_MARK}" -v e="${END_MARK}" '
         {
             line = $0
