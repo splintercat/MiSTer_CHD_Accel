@@ -208,7 +208,7 @@ int main(int argc, char **argv) {
     uint8_t  lanes = (uint8_t)((ident >> 40) & 0xFF);
     uint8_t  vmin  = (uint8_t)((ident >> 48) & 0xFF);
     uint8_t  vmaj  = (uint8_t)((ident >> 56) & 0xFF);
-    if (magic != 0x4348445AU || vmaj != 1 || vmin != 6 || lanes != 4 || caps != 0x3F) {
+    if (magic != 0x4348445AU || vmaj != 1 || vmin != 7 || lanes != 4 || caps != 0x3F) {
         std::fprintf(stderr, "[FAIL] Bad ident: 0x%016llX\n", (unsigned long long)ident);
         return 1;
     }
@@ -406,16 +406,16 @@ int main(int argc, char **argv) {
         std::printf("[PASS] CMD_VIDEO_WRITE (600 words / 80x30 HDMI VRAM) in %llu cyc (%.1f us @ 100 MHz)\n",
                     (unsigned long long)cyc, (double)cyc / 100.0);
 
-        // Pulse status[8] (Start Rip) & joy_state[4] (A button) briefly, hold joy_state[2] (Down)
-        dut->osd_status = 0x012A;
+        // Pulse status[8] (Start Rip), status[14] (Cancel Job) & joy_state[4] (A button) briefly, hold joy_state[2] (Down)
+        dut->osd_status = 0x412A;
         dut->joy_state  = 0x014; // Down (bit 2) + A (bit 4)
         for (int i = 0; i < 6; i++) ddr.step(dut);
         dut->osd_status = 0x002A;
         dut->joy_state  = 0x004; // Release A, keep Down held
         for (int i = 0; i < 6; i++) ddr.step(dut);
 
-        // Expected: osd=0x002A, trigs=0x1 (bit 16), joy_live=0x004 (<<18), joy_edge=0x014 (<<30)
-        uint64_t exp1 = 0x002AULL | (1ULL << 16) | (0x004ULL << 18) | (0x014ULL << 30);
+        // Expected: osd=0x002A, trigs=0x1 (bit 16), joy_live=0x004 (<<18), joy_edge=0x014 (<<30), trig_cancel=1 (bit 42)
+        uint64_t exp1 = 0x002AULL | (1ULL << 16) | (0x004ULL << 18) | (0x014ULL << 30) | (1ULL << 42);
         if (!send_cmd(dut, ddr, seq, CMD_READ_OSD, 0, 0, st, resp) || st != 0 || resp != exp1) {
             std::fprintf(stderr, "[FAIL] CMD_READ_OSD latched trigger/pad mismatch: st=0x%X resp=0x%llX exp=0x%llX\n",
                          st, (unsigned long long)resp, (unsigned long long)exp1);
@@ -429,17 +429,17 @@ int main(int argc, char **argv) {
             return 1;
         }
         dut->joy_state = 0;
-        std::printf("[PASS] CMD_READ_OSD verified (osd_status + sticky rip trigger + live/edge gamepad)\n");
+        std::printf("[PASS] CMD_READ_OSD verified (osd_status + sticky rip/cancel triggers + live/edge gamepad)\n");
 
-        // Test CMD_WRITE_OSD (masks momentary reset/trigger bits [0],[8],[12] via & 0xEEEE)
+        // Test CMD_WRITE_OSD (masks momentary reset/trigger bits [0],[8],[12],[14] via & 0xAEFE)
         uint8_t prev_tgl = dut->osd_set_tgl;
-        if (!send_cmd(dut, ddr, seq, CMD_WRITE_OSD, 0x117BULL, 0, st, resp) ||
+        if (!send_cmd(dut, ddr, seq, CMD_WRITE_OSD, 0x517BULL, 0, st, resp) ||
             st != 0 || resp != 0x007AULL || dut->osd_set_val != 0x007A || dut->osd_set_tgl == prev_tgl) {
             std::fprintf(stderr, "[FAIL] CMD_WRITE_OSD mismatch: st=0x%X resp=0x%llX val=0x%X tgl=%u->%u\n",
                          st, (unsigned long long)resp, dut->osd_set_val, prev_tgl, dut->osd_set_tgl);
             return 1;
         }
-        std::printf("[PASS] CMD_WRITE_OSD verified (val=0x007A, trigger/reset bits masked, toggle asserted)\n");
+        std::printf("[PASS] CMD_WRITE_OSD verified (val=0x007A, trigger/cancel/reset bits masked, toggle asserted)\n");
     }
 
     // 7. Test CMD_FLAC_ENCODE end-to-end DMA (2 slots x 2 frames = 37,632 B big-endian CD audio -> dr_flac!)

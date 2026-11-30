@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,9 +15,16 @@
 #include "telemetry.h"
 #include "tui.h"
 
+static volatile sig_atomic_t s_cli_cancel = 0;
+
+static void cli_sig_handler(int sig) {
+	(void)sig;
+	s_cli_cancel = 1;
+}
+
 static void print_version(void) {
 	printf(
-		"mister-chd-accel v1.6 (MiSTer FPGA Hardware-Accelerated CHD Utility)\n"
+		"mister-chd-accel v1.7 (MiSTer FPGA Hardware-Accelerated CHD Utility)\n"
 		"License: GNU General Public License v3.0 (GPL-3.0)\n"
 		"This program comes with ABSOLUTELY NO WARRANTY; for details see LICENSE.\n"
 		"This is free software, and you are welcome to redistribute it under\n"
@@ -82,7 +90,42 @@ typedef struct {
 	size_t           disc_total;
 	const char      *disc_name;
 	const char      *subtitle;
+	uint64_t         last_osd_poll_ns;
+	int              cancelled;
 } cli_prog_ctx_t;
+
+static int cli_cancel_cb(void *userdata) {
+	cli_prog_ctx_t *p = (cli_prog_ctx_t *)userdata;
+	if (s_cli_cancel) {
+		if (p) p->cancelled = 1;
+		return 1;
+	}
+	if (!p) return 0;
+	if (p->cancelled) return 1;
+	if (p->accel && p->accel->fpga_has_video) {
+		uint64_t now = telemetry_now_ns();
+		if (now - p->last_osd_poll_ns >= 100000000ULL) {
+			p->last_osd_poll_ns = now;
+			uint16_t osd = 0, jlive = 0, jedge = 0;
+			uint8_t trigs = 0;
+			if (accel_read_osd_pad(p->accel, &osd, &trigs, &jlive, &jedge) == 0) {
+				if (trigs & ACCEL_OSD_TRIG_CANCEL) {
+					p->cancelled = 1;
+					return 1;
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+static void cli_drain_osd_triggers(accel_backend_t *accel) {
+	if (accel && accel->fpga_has_video && accel_fpga_alive(accel)) {
+		uint16_t osd = 0, jlive = 0, jedge = 0;
+		uint8_t trigs = 0;
+		(void)accel_read_osd_pad(accel, &osd, &trigs, &jlive, &jedge);
+	}
+}
 
 static void cli_progress_cb(const char *phase, uint32_t done, uint32_t total,
                             const chd_telemetry_t *t, void *userdata) {
@@ -214,9 +257,26 @@ static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
 	char sub_info[160];
 	snprintf(sub_info, sizeof(sub_info), "%s | %s | %s",
 	         id.system_name, id.serial[0] ? id.serial : "No Serial", mode_desc);
-	cli_prog_ctx_t pctx = { accel, "SuperDock Optical Rip", 0, 1, id.resolved_title, sub_info };
+	cli_prog_ctx_t pctx;
+	memset(&pctx, 0, sizeof(pctx));
+	pctx.accel      = accel;
+	pctx.mode_title = "SuperDock Optical Rip";
+	pctx.disc_idx   = 0;
+	pctx.disc_total = 1;
+	pctx.disc_name  = id.resolved_title;
+	pctx.subtitle   = sub_info;
+
+	s_cli_cancel = 0;
+	signal(SIGINT,  cli_sig_handler);
+	signal(SIGTERM, cli_sig_handler);
+	cli_drain_osd_triggers(accel);
+
+	chd_convert_opts_t opts_run = cfg->opts;
+	opts_run.cancel_cb       = cli_cancel_cb;
+	opts_run.cancel_userdata = &pctx;
+
 	chd_convert_result_t r = chd_rip_disc(
-		&drv, &disc, &cfg->opts, accel, &dt,
+		&drv, &disc, &opts_run, accel, &dt,
 		cli_progress_cb, &pctx,
 		out_chd, sizeof(out_chd), err, sizeof(err));
 	printf("\n");
@@ -240,6 +300,11 @@ static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
 			}
 		}
 		return 0;
+	} else if (r == CONVERT_CANCELLED) {
+		fpga_fb_show_cli_done(accel, "SuperDock Optical Rip", id.resolved_title, out_chd, &dt, 0,
+		                      "Cancelled by user (temporary files cleaned up)");
+		printf("  [CANCELLED] Rip cancelled — temporary files cleaned up.\n");
+		return 130;
 	} else if (r == CONVERT_SKIPPED_EXISTS) {
 		printf("  [SKIP] Already exists: %s (pass --overwrite to re-rip)\n", out_chd);
 		return 0;
@@ -422,8 +487,18 @@ int main(int argc, char **argv) {
 	chd_telemetry_t batch_t;
 	telemetry_reset(&batch_t);
 
+	s_cli_cancel = 0;
+	signal(SIGINT,  cli_sig_handler);
+	signal(SIGTERM, cli_sig_handler);
+	cli_drain_osd_triggers(&accel);
+
 	size_t ok_cnt = 0, skip_cnt = 0, clean_cnt = 0, fail_cnt = 0;
+	int cli_cancelled = 0;
 	for (size_t i = 0; i < list.count; i++) {
+		if (s_cli_cancel) {
+			cli_cancelled = 1;
+			break;
+		}
 		printf("[%zu/%zu] %s\n", i + 1, list.count, list.paths[i]);
 		cue_disc_t disc;
 		char err[256] = {0};
@@ -438,14 +513,32 @@ int main(int argc, char **argv) {
 
 		chd_telemetry_t dt;
 		char out_chd[CUE_PATH_MAX];
-		cli_prog_ctx_t pctx = { &accel, "Batch CHD Conversion", i, list.count, disc.disc_name, disc.base_dir };
+		cli_prog_ctx_t pctx;
+		memset(&pctx, 0, sizeof(pctx));
+		pctx.accel      = &accel;
+		pctx.mode_title = "Batch CHD Conversion";
+		pctx.disc_idx   = i;
+		pctx.disc_total = list.count;
+		pctx.disc_name  = disc.disc_name;
+		pctx.subtitle   = disc.base_dir;
+
+		chd_convert_opts_t opts_run = cfg.opts;
+		opts_run.cancel_cb       = cli_cancel_cb;
+		opts_run.cancel_userdata = &pctx;
+
 		chd_convert_result_t r = chd_convert_disc(
-			&disc, &cfg.opts, &accel, &dt,
+			&disc, &opts_run, &accel, &dt,
 			cli_progress_cb, &pctx,
 			out_chd, sizeof(out_chd), err, sizeof(err));
 		printf("\n");
 
-		if (r == CONVERT_OK) {
+		if (r == CONVERT_CANCELLED) {
+			cli_cancelled = 1;
+			fpga_fb_show_cli_done(&accel, "Batch CHD Conversion", disc.disc_name, out_chd, &dt, 0,
+			                      "Cancelled by user (temporary files cleaned up)");
+			printf("  [CANCELLED] Stopped on %s — temporary files cleaned up.\n\n", disc.disc_name);
+			break;
+		} else if (r == CONVERT_OK) {
 			ok_cnt++;
 			telemetry_add(&batch_t, &dt);
 			fpga_fb_show_cli_done(&accel, "Batch CHD Conversion", disc.disc_name, out_chd, &dt, 1, NULL);
@@ -468,7 +561,10 @@ int main(int argc, char **argv) {
 
 	batch_t.end_ns = telemetry_now_ns();
 	printf("============================================================\n");
-	if (clean_cnt > 0) {
+	if (cli_cancelled) {
+		printf("  Summary (CANCELLED): converted=%zu  cleaned=%zu  skipped=%zu  failed=%zu\n",
+		       ok_cnt, clean_cnt, skip_cnt, fail_cnt);
+	} else if (clean_cnt > 0) {
 		printf("  Summary: converted=%zu  cleaned=%zu  skipped=%zu  failed=%zu\n",
 		       ok_cnt, clean_cnt, skip_cnt, fail_cnt);
 	} else {
@@ -481,5 +577,6 @@ int main(int argc, char **argv) {
 
 	cue_list_free(&list);
 	accel_free(&accel);
+	if (cli_cancelled) return 130;
 	return (fail_cnt == 0) ? 0 : 1;
 }

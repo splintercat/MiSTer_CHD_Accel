@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -273,6 +274,97 @@ static void test_compression_and_io_safety(const char *tmp) {
 	accel_free(&accel);
 }
 
+typedef struct {
+	int calls;
+	int cancel_at;
+} test_cancel_state_t;
+
+static int test_cancel_after_n(void *userdata) {
+	test_cancel_state_t *st = (test_cancel_state_t *)userdata;
+	st->calls++;
+	return (st->calls >= st->cancel_at) ? 1 : 0;
+}
+
+static int count_tmp_chd_files(const char *dir_path) {
+	DIR *d = opendir(dir_path);
+	if (!d) return -1;
+	int cnt = 0;
+	struct dirent *ent;
+	while ((ent = readdir(d)) != NULL) {
+		if (strstr(ent->d_name, ".chd.tmp.") != NULL) cnt++;
+	}
+	closedir(d);
+	return cnt;
+}
+
+static void test_cancel_and_tmp_cleanup(const char *tmp) {
+	printf("[TEST] Mid-conversion & mid-verification cancel cleans up .chd.tmp.* and preserves originals...\n");
+
+	char subdir[512];
+	snprintf(subdir, sizeof(subdir), "%s/cancel_dir", tmp);
+	REQUIRE(mkdir(subdir, 0755) == 0);
+
+	char bin_p[600], cue_p[600], chd_p[600], err[256] = {0};
+	snprintf(bin_p, sizeof(bin_p), "%s/cancel_game.bin", subdir);
+	snprintf(cue_p, sizeof(cue_p), "%s/cancel_game.cue", subdir);
+	snprintf(chd_p, sizeof(chd_p), "%s/cancel_game.chd", subdir);
+
+	// 64 sectors (8 hunks = 2 full 4-hunk batches) so cancel hits mid-conversion & mid-verify
+	FILE *bf = fopen(bin_p, "wb");
+	REQUIRE(bf != NULL);
+	uint8_t sec[2352];
+	for (int s = 0; s < 64; s++) {
+		for (int i = 0; i < 2352; i++) sec[i] = (uint8_t)((s * 29 + i * 7) & 0xFF);
+		REQUIRE(fwrite(sec, 1, sizeof(sec), bf) == sizeof(sec));
+	}
+	fclose(bf);
+	const char *ccue = "FILE \"cancel_game.bin\" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n";
+	write_file_bytes(cue_p, ccue, strlen(ccue));
+
+	cue_disc_t *d = (cue_disc_t *)calloc(1, sizeof(cue_disc_t));
+	REQUIRE(d != NULL);
+	REQUIRE(cue_parse(cue_p, d, err, sizeof(err)) == 0);
+
+	accel_backend_t accel;
+	REQUIRE(accel_init_ex(&accel, 3, 1) == 0);
+
+	chd_convert_opts_t opts;
+	memset(&opts, 0, sizeof(opts));
+	opts.audio_codec      = AUDIO_CODEC_FLAC;
+	opts.frames_per_hunk  = 8;
+	opts.zstd_level       = 3;
+	opts.verify_after     = 1;
+	opts.delete_originals = 1; // Originals MUST stay intact when cancelled!
+
+	// 1) Cancel mid-conversion (on 2nd batch)
+	test_cancel_state_t cs1 = { 0, 2 };
+	opts.cancel_cb       = test_cancel_after_n;
+	opts.cancel_userdata = &cs1;
+	chd_telemetry_t telem;
+	char out_p[CUE_PATH_MAX];
+	chd_convert_result_t r1 = chd_convert_disc(d, &opts, &accel, &telem, NULL, NULL,
+	                                           out_p, sizeof(out_p), err, sizeof(err));
+	struct stat st;
+	CHECK(r1 == CONVERT_CANCELLED, "mid-conversion cancel must return CONVERT_CANCELLED");
+	CHECK(count_tmp_chd_files(subdir) == 0, "mid-conversion cancel must unlink all .chd.tmp.* files");
+	CHECK(stat(chd_p, &st) != 0, "mid-conversion cancel must not create final .chd");
+	CHECK(stat(bin_p, &st) == 0 && stat(cue_p, &st) == 0, "mid-conversion cancel must preserve originals");
+
+	// 2) Cancel during verification (after the 2 conversion batches + pre-verify check)
+	test_cancel_state_t cs2 = { 0, 4 };
+	opts.cancel_cb       = test_cancel_after_n;
+	opts.cancel_userdata = &cs2;
+	chd_convert_result_t r2 = chd_convert_disc(d, &opts, &accel, &telem, NULL, NULL,
+	                                           out_p, sizeof(out_p), err, sizeof(err));
+	CHECK(r2 == CONVERT_CANCELLED, "mid-verification cancel must return CONVERT_CANCELLED");
+	CHECK(count_tmp_chd_files(subdir) == 0, "mid-verification cancel must unlink all .chd.tmp.* files");
+	CHECK(stat(chd_p, &st) != 0, "mid-verification cancel must not commit unverified .chd");
+	CHECK(stat(bin_p, &st) == 0 && stat(cue_p, &st) == 0, "mid-verification cancel must preserve originals");
+
+	free(d);
+	accel_free(&accel);
+}
+
 static void test_ansi_parser_safety(void) {
 	printf("[TEST] FPGA framebuffer ANSI parser huge numeric CSI safety...\n");
 	fpga_fb_t fb;
@@ -289,6 +381,7 @@ int main(void) {
 	test_disc_name_sanitization();
 	test_cue_parser_security(tmp);
 	test_compression_and_io_safety(tmp);
+	test_cancel_and_tmp_cleanup(tmp);
 	test_ansi_parser_safety();
 
 	if (g_failures == 0) {

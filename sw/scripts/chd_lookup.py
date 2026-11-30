@@ -21,7 +21,7 @@ import urllib.request
 
 MAX_RESPONSE_BYTES = 32 * 1024 * 1024  # 32 MiB cap to protect 1 GiB MiSTer RAM
 
-USER_AGENT = "mister-chd-accel/1.6 (https://github.com/mister-chd-accel)"
+USER_AGENT = "mister-chd-accel/1.7 (https://github.com/mister-chd-accel)"
 CA_BUNDLE_CANDIDATES = (
     "/media/fat/Scripts/.config/downloader/cacert.pem",  # Up-to-date Mozilla CA bundle on MiSTer
     "/etc/ssl/certs/ca-certificates.crt",                # Debian / Ubuntu / Mint
@@ -422,7 +422,7 @@ def query_gnudb(cddb_id: str, leadout: int, offsets: list):
     url = (
         f"https://gnudb.gnudb.org/~cddb/cddb.cgi?"
         f"cmd=cddb+query+{urllib.parse.quote(cddb_id)}+{len(offsets)}+{off_str}+{total_sec}"
-        f"&hello=mister+localhost+mister-chd-accel+1.6&proto=6"
+        f"&hello=mister+localhost+mister-chd-accel+1.7&proto=6"
     )
     text = fetch_text(url, timeout=4)
     if not text:

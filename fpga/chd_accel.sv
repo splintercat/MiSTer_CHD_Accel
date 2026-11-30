@@ -57,6 +57,7 @@ localparam CONF_STR = {
 	"O[4],Hunk Size,8 frames (std),4 frames (fast);",
 	"O[13],Engine,FPGA Accel,ARM Software;",
 	"-;",
+	"R[14],Cancel Running Job;",
 	"R[0],Reset Accelerator;",
 	"J1,A,B,Select,Start;",
 	"jn,A,B,Select,Start;",
@@ -202,7 +203,7 @@ assign DDRAM_CLK = clk_accel;
 chd_accel_dma #(
 	.MAILBOX_WORD_BASE(29'h0600_0000), // Physical DDR3 0x3000_0000
 	.VER_MAJ          (8'd1),
-	.VER_MIN          (8'd6),
+	.VER_MIN          (8'd7),
 	.NUM_LANES        (4),
 	.CAPS_FLAGS       (8'h3F),
 	.POLL_INTERVAL    (16'd128)

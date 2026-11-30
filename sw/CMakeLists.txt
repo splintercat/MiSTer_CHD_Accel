@@ -7,6 +7,11 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# Enable ARM Cortex-A9 scheduling & NEON SIMD across all targets (zstd, libchdr, FLAC, app)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^arm")
+    add_compile_options(-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard)
+endif()
+
 # -----------------------------------------------------------------------------
 # 1. Full Zstd 1.5.7 static library (compressor + decompressor)
 #    Named `zstd` so libchdr automatically links against it via `if(NOT TARGET zstd)`
@@ -83,7 +88,7 @@ target_compile_definitions(FLAC PRIVATE
     HAVE_FSEEKO=1
     _FILE_OFFSET_BITS=64
 )
-target_compile_options(FLAC PRIVATE -O2)
+target_compile_options(FLAC PRIVATE -O3)
 set_target_properties(FLAC PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # -----------------------------------------------------------------------------
@@ -98,7 +103,7 @@ target_compile_options(chd_probe PRIVATE -O2 -Wall -Wextra -Wformat -Wformat-sec
 target_include_directories(chd_probe PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
-target_link_libraries(chd_probe PRIVATE zstd)
+target_link_libraries(chd_probe PRIVATE zstd pthread)
 set_target_properties(chd_probe PROPERTIES LINK_FLAGS "-pie -Wl,-z,relro,-z,now")
 
 # -----------------------------------------------------------------------------

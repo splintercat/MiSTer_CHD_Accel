@@ -22,6 +22,7 @@ typedef struct {
 	uint8_t  fpga_flags;
 	int      zstd_level;
 	void    *zstd_cctx;
+	void    *sw_zstd_worker; // Lazy 2nd-core SW Zstd worker for dual-core --sw mode
 
 	// Mapped 320 KiB DDR3 shared window at 0x3000_0000 (ARM only)
 	int               lock_fd;
@@ -121,8 +122,9 @@ int accel_sha1_update_collect(accel_backend_t *b, int do_finish, uint8_t digest_
 
 // 80x30 Hardware HDMI/CRT Text Framebuffer, Core OSD status & hps_io Pad Input
 // `cells` must point to 2400 uint16_t cells (80x30, 4800 bytes).
-#define ACCEL_OSD_TRIG_RIP   0x01U
-#define ACCEL_OSD_TRIG_CONV  0x02U
+#define ACCEL_OSD_TRIG_RIP    0x01U
+#define ACCEL_OSD_TRIG_CONV   0x02U
+#define ACCEL_OSD_TRIG_CANCEL 0x04U
 
 #define ACCEL_PAD_RIGHT      (1U << 0)
 #define ACCEL_PAD_LEFT       (1U << 1)

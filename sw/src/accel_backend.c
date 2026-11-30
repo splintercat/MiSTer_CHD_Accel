@@ -2,6 +2,7 @@
 #include "accel_backend.h"
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
@@ -370,8 +371,103 @@ void accel_set_force_sw(accel_backend_t *b, int force_sw) {
 	}
 }
 
+typedef struct {
+	ZSTD_CCtx             *cctx;
+	int                    level;
+	int                    start_idx;
+	int                    end_idx;
+	const uint8_t *const  *srcs;
+	const size_t          *src_lens;
+	uint8_t *const        *dsts;
+	const size_t          *dst_caps;
+	size_t                *out_lens;
+	int                    err;
+
+	int                    work_ready;
+	int                    stop;
+	pthread_mutex_t        mu;
+	pthread_cond_t         cv_work;
+	pthread_cond_t         cv_done;
+	pthread_t              tid;
+} sw_zstd_worker_t;
+
+static void *sw_zstd_worker_main(void *arg) {
+	sw_zstd_worker_t *w = (sw_zstd_worker_t *)arg;
+	pthread_mutex_lock(&w->mu);
+	for (;;) {
+		while (!w->work_ready && !w->stop) {
+			pthread_cond_wait(&w->cv_work, &w->mu);
+		}
+		if (!w->work_ready && w->stop) break;
+
+		int s0 = w->start_idx, s1 = w->end_idx, lvl = w->level;
+		const uint8_t *const *srcs = w->srcs;
+		const size_t *slens = w->src_lens;
+		uint8_t *const *dsts = w->dsts;
+		const size_t *dcaps = w->dst_caps;
+		size_t *olens = w->out_lens;
+		pthread_mutex_unlock(&w->mu);
+
+		int err = 0;
+		for (int k = s0; k < s1; k++) {
+			size_t ret = ZSTD_compressCCtx(w->cctx, dsts[k], dcaps[k],
+			                               srcs[k], slens[k], lvl);
+			if (ZSTD_isError(ret)) {
+				err = -1;
+				break;
+			}
+			olens[k] = ret;
+		}
+
+		pthread_mutex_lock(&w->mu);
+		w->err        = err;
+		w->work_ready = 0;
+		pthread_cond_signal(&w->cv_done);
+	}
+	pthread_mutex_unlock(&w->mu);
+	return NULL;
+}
+
+static sw_zstd_worker_t *sw_zstd_worker_get(accel_backend_t *b) {
+	if (b->sw_zstd_worker) return (sw_zstd_worker_t *)b->sw_zstd_worker;
+	sw_zstd_worker_t *w = (sw_zstd_worker_t *)calloc(1, sizeof(*w));
+	if (!w) return NULL;
+	w->cctx = ZSTD_createCCtx();
+	if (!w->cctx) {
+		free(w);
+		return NULL;
+	}
+	pthread_mutex_init(&w->mu, NULL);
+	pthread_cond_init(&w->cv_work, NULL);
+	pthread_cond_init(&w->cv_done, NULL);
+	if (pthread_create(&w->tid, NULL, sw_zstd_worker_main, w) != 0) {
+		pthread_cond_destroy(&w->cv_done);
+		pthread_cond_destroy(&w->cv_work);
+		pthread_mutex_destroy(&w->mu);
+		ZSTD_freeCCtx(w->cctx);
+		free(w);
+		return NULL;
+	}
+	b->sw_zstd_worker = w;
+	return w;
+}
+
 void accel_free(accel_backend_t *b) {
 	if (!b) return;
+	if (b->sw_zstd_worker) {
+		sw_zstd_worker_t *w = (sw_zstd_worker_t *)b->sw_zstd_worker;
+		pthread_mutex_lock(&w->mu);
+		w->stop = 1;
+		pthread_cond_signal(&w->cv_work);
+		pthread_mutex_unlock(&w->mu);
+		pthread_join(w->tid, NULL);
+		pthread_cond_destroy(&w->cv_done);
+		pthread_cond_destroy(&w->cv_work);
+		pthread_mutex_destroy(&w->mu);
+		ZSTD_freeCCtx(w->cctx);
+		free(w);
+		b->sw_zstd_worker = NULL;
+	}
 	if (b->ddr_map) {
 		munmap((void *)b->ddr_map, DDR_MAP_SIZE);
 		b->ddr_map = NULL;
@@ -600,13 +696,52 @@ int accel_zstd_batch(accel_backend_t *b,
 		}
 	}
 
-	// Software fallback (ARM / host x86_64)
+	// Software fallback (dual-core parallel on ARM Cortex-A9 / host!)
 	if (b) {
 		b->last_ddr_wr_ns  = 0;
 		b->last_ddr_rd_ns  = 0;
 		b->last_hw_wait_ns = 0;
 	}
 	if (used_fpga_out) *used_fpga_out = 0;
+
+	sw_zstd_worker_t *w = (count >= 2) ? sw_zstd_worker_get(b) : NULL;
+	if (w) {
+		int mid = count / 2;
+		pthread_mutex_lock(&w->mu);
+		w->level      = b->zstd_level;
+		w->start_idx  = mid;
+		w->end_idx    = count;
+		w->srcs       = srcs;
+		w->src_lens   = src_lens;
+		w->dsts       = dsts;
+		w->dst_caps   = dst_caps;
+		w->out_lens   = out_lens;
+		w->err        = 0;
+		w->work_ready = 1;
+		pthread_cond_signal(&w->cv_work);
+		pthread_mutex_unlock(&w->mu);
+
+		int err0 = 0;
+		for (int k = 0; k < mid; k++) {
+			size_t ret = ZSTD_compressCCtx((ZSTD_CCtx *)b->zstd_cctx,
+			                               dsts[k], dst_caps[k],
+			                               srcs[k], src_lens[k], b->zstd_level);
+			if (ZSTD_isError(ret)) {
+				err0 = -1;
+				break;
+			}
+			out_lens[k] = ret;
+		}
+
+		pthread_mutex_lock(&w->mu);
+		while (w->work_ready) {
+			pthread_cond_wait(&w->cv_done, &w->mu);
+		}
+		int err1 = w->err;
+		pthread_mutex_unlock(&w->mu);
+		return (err0 == 0 && err1 == 0) ? 0 : -1;
+	}
+
 	for (int k = 0; k < count; k++) {
 		size_t ret = ZSTD_compressCCtx((ZSTD_CCtx *)b->zstd_cctx,
 		                               dsts[k], dst_caps[k],
@@ -858,7 +993,11 @@ int accel_read_osd_pad(accel_backend_t *b,
 	uint64_t resp = 0;
 	if (fpga_exec_cmd(b, CMD_READ_OSD, 0, 0, &resp) != 0) return -1;
 	if (osd_out)      *osd_out      = (uint16_t)(resp & 0xFFFFU);
-	if (trigs_out)    *trigs_out    = (uint8_t)((resp >> 16) & 0x03U);
+	if (trigs_out) {
+		uint8_t t = (uint8_t)((resp >> 16) & 0x03U);
+		if ((resp >> 42) & 1ULL) t |= ACCEL_OSD_TRIG_CANCEL;
+		*trigs_out = t;
+	}
 	if (joy_live_out) *joy_live_out = (uint16_t)((resp >> 18) & 0x0FFFU);
 	if (joy_edge_out) *joy_edge_out = (uint16_t)((resp >> 30) & 0x0FFFU);
 	return 0;
@@ -877,7 +1016,7 @@ int accel_write_osd(accel_backend_t *b, uint16_t osd_val) {
 	if (!b || !b->fpga_has_video || !b->ddr_map) return -1;
 	if (b->fpga_ver_maj < 1 || (b->fpga_ver_maj == 1 && b->fpga_ver_min < 4)) return -1;
 	if (b->inflight_active) return -1;
-	uint64_t arg0 = (uint64_t)(osd_val & 0xEEFEU);
+	uint64_t arg0 = (uint64_t)(osd_val & 0xAEFEU);
 	return fpga_exec_cmd(b, CMD_WRITE_OSD, arg0, 0, NULL);
 #else
 	(void)b; (void)osd_val;

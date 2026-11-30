@@ -14,6 +14,10 @@ typedef enum {
 	AUDIO_CODEC_ZSTD = 1  // cdzs (Zstd) for all tracks
 } chd_audio_codec_t;
 
+typedef void (*chd_progress_cb)(const char *phase, uint32_t done_hunks, uint32_t total_hunks,
+                                const chd_telemetry_t *telem, void *userdata);
+typedef int  (*chd_cancel_cb)(void *userdata);
+
 typedef struct {
 	chd_audio_codec_t audio_codec;
 	uint32_t          frames_per_hunk; // 8 (standard 19584 B) or 4 (MiSTer fast-seek 9792 B)
@@ -22,15 +26,15 @@ typedef struct {
 	int               delete_originals;    // 1 = delete .cue + exclusively-referenced .bin files on verified success
 	int               delete_if_chd_exists;// 1 = when output .chd already exists, verify it and delete originals if valid
 	int               overwrite;           // 0 = skip if output .chd already exists
+	chd_cancel_cb     cancel_cb;           // optional: returns non-zero to cancel running job & delete .tmp
+	void             *cancel_userdata;
 } chd_convert_opts_t;
-
-typedef void (*chd_progress_cb)(const char *phase, uint32_t done_hunks, uint32_t total_hunks,
-                                const chd_telemetry_t *telem, void *userdata);
 
 typedef enum {
 	CONVERT_OK = 0,
 	CONVERT_SKIPPED_EXISTS = 1,
 	CONVERT_SKIPPED_DELETED = 2, // Existing .chd verified valid; originals safely deleted
+	CONVERT_CANCELLED = 3,       // Cancelled by user / Core OSD / signal; temp files cleaned up
 	CONVERT_ERROR = -1
 } chd_convert_result_t;
 

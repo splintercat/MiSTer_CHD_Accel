@@ -25,7 +25,7 @@
 #define CHD_BUSY_FLAG_PATH    "/var/run/chd_accel.busy"
 #define CHD_WATCHER_OFF_PATH  "/media/fat/Scripts/.chd_accel/disable_watcher"
 #define MISTER_CORENAME_PATH  "/tmp/CORENAME"
-#define OSD_OPTION_MASK       0xEEFEU // masks out momentary reset/trigger bits [0],[8],[12]
+#define OSD_OPTION_MASK       0xAEFEU // masks out momentary reset/trigger/cancel bits [0],[8],[12],[14]
 
 static volatile sig_atomic_t s_got_signal = 0;
 
@@ -784,16 +784,48 @@ static int browse_folder(input_ctx_t *in, chd_app_config_t *cfg, accel_backend_t
 // ============================================================================
 
 typedef struct {
-	size_t      disc_idx;
-	size_t      disc_total;
-	const char *disc_name;
-	const char *fpga_banner;
-	const char *mode_label;
+	size_t                  disc_idx;
+	size_t                  disc_total;
+	const char             *disc_name;
+	const char             *fpga_banner;
+	const char             *mode_label;
+	input_ctx_t            *in;
+	const chd_app_config_t *cfg;
+	accel_backend_t        *accel;
+	uint64_t                last_poll_ms;
+	uint64_t                cancel_confirm_until_ms;
+	int                     cancel_confirm_sec;
+	int                     cancelling;
+	int                     daemon_exit;
+	int                     has_last;
+	char                    last_phase[24];
+	uint32_t                last_done;
+	uint32_t                last_total;
+	chd_telemetry_t         last_telem;
 } tui_prog_ctx_t;
+
+static void tui_progress_drain_inputs(input_ctx_t *in, accel_backend_t *accel) {
+	if (in) input_drain(in);
+	if (accel && accel->fpga_has_video && accel_fpga_alive(accel)) {
+		uint16_t osd = 0, jlive = 0, jedge = 0;
+		uint8_t trigs = 0;
+		(void)accel_read_osd_pad(accel, &osd, &trigs, &jlive, &jedge);
+	}
+}
 
 static void tui_progress_cb(const char *phase, uint32_t done, uint32_t total,
                             const chd_telemetry_t *t, void *userdata) {
 	tui_prog_ctx_t *p = (tui_prog_ctx_t *)userdata;
+	if (phase && phase != p->last_phase) {
+		snprintf(p->last_phase, sizeof(p->last_phase), "%s", phase);
+	}
+	p->last_done  = done;
+	p->last_total = total;
+	if (t && t != &p->last_telem) {
+		p->last_telem = *t;
+	}
+	p->has_last = 1;
+
 	double pct = (total > 0) ? (100.0 * (double)done / (double)total) : 0.0;
 
 	uint64_t conv_ns = t->disk_read_ns + t->prep_ecc_ns + t->sha1_arm_ns +
@@ -848,7 +880,109 @@ static void tui_progress_cb(const char *phase, uint32_t done, uint32_t total,
 		tui_printf("   - HW FLAC  : "); tui_draw_bar(ff_p, 26); tui_printf(" %5.1f%% (%5.1fs)\n", ff_p, (double)t->fpga_flac_ns / 1e9);
 	}
 	tui_printf("====================================================================\n");
+	if (p->cancelling) {
+		tui_printf("\033[1;31m  [!] CANCELLING JOB & CLEANING UP TEMPORARY FILES...\033[0m\n");
+	} else if (p->cancel_confirm_until_ms != 0) {
+		uint64_t now = tui_now_ms();
+		int rem_s = (p->cancel_confirm_until_ms > now)
+		          ? (int)((p->cancel_confirm_until_ms - now + 999ULL) / 1000ULL) : 1;
+		tui_printf("\033[1;33m  [!] Press B / Esc / Q again to CANCEL & delete .tmp (%ds)...\033[0m\n", rem_s);
+	} else {
+		tui_printf("  Cancel: Press B / Esc / Q  (or Core OSD -> Cancel Running Job)\n");
+	}
 	tui_flush();
+}
+
+static void tui_progress_redraw(tui_prog_ctx_t *p) {
+	if (!p || !p->has_last) return;
+	tui_progress_cb(p->last_phase, p->last_done, p->last_total, &p->last_telem, p);
+}
+
+static int tui_cancel_cb(void *userdata) {
+	tui_prog_ctx_t *p = (tui_prog_ctx_t *)userdata;
+	if (!p) return 0;
+	if (p->cancelling) return 1;
+
+	if (s_got_signal) {
+		p->cancelling  = 1;
+		p->daemon_exit = 1;
+		tui_progress_redraw(p);
+		return 1;
+	}
+
+	uint64_t now = tui_now_ms();
+	if (now - p->last_poll_ms < 80ULL) return 0;
+	p->last_poll_ms = now;
+
+	if (p->cfg && tui_daemon_should_exit(p->cfg, p->accel)) {
+		p->cancelling  = 1;
+		p->daemon_exit = 1;
+		tui_progress_redraw(p);
+		return 1;
+	}
+
+	int want_btn_cancel = 0;
+	int want_osd_cancel = 0;
+
+	if (p->in) {
+		nav_key_t k = input_poll_raw(p->in, 0);
+		if (k == NAV_BACK || k == NAV_QUIT) {
+			want_btn_cancel = 1;
+		}
+	}
+
+	if (p->accel && p->accel->fpga_has_video && accel_fpga_alive(p->accel)) {
+		uint16_t osd = 0, jlive = 0, jedge = 0;
+		uint8_t trigs = 0;
+		if (accel_read_osd_pad(p->accel, &osd, &trigs, &jlive, &jedge) == 0) {
+			if (trigs & ACCEL_OSD_TRIG_CANCEL) {
+				want_osd_cancel = 1;
+			}
+			if (p->in && p->in->use_fpga_pad) {
+				nav_key_t pk = decode_fpga_pad_bits(jedge);
+				if (pk == NAV_BACK || pk == NAV_QUIT) {
+					want_btn_cancel = 1;
+				}
+			}
+		}
+	}
+
+	// Core OSD "Cancel Running Job" is already an intentional 2-step menu action -> cancel immediately!
+	if (want_osd_cancel) {
+		p->cancelling = 1;
+		tui_progress_redraw(p);
+		return 1;
+	}
+
+	// On-screen B / Esc / Q uses a non-blocking 2-press confirmation (4s window) so an
+	// accidental controller bump never aborts a long rip/conversion!
+	if (want_btn_cancel) {
+		if (p->cancel_confirm_until_ms != 0 && now <= p->cancel_confirm_until_ms) {
+			p->cancelling = 1;
+			tui_progress_redraw(p);
+			return 1;
+		}
+		p->cancel_confirm_until_ms = now + 4000ULL;
+		p->cancel_confirm_sec      = 4;
+		tui_progress_redraw(p);
+		return 0;
+	}
+
+	if (p->cancel_confirm_until_ms != 0) {
+		if (now >= p->cancel_confirm_until_ms) {
+			p->cancel_confirm_until_ms = 0;
+			p->cancel_confirm_sec      = 0;
+			tui_progress_redraw(p);
+		} else {
+			int rem_s = (int)((p->cancel_confirm_until_ms - now + 999ULL) / 1000ULL);
+			if (rem_s != p->cancel_confirm_sec) {
+				p->cancel_confirm_sec = rem_s;
+				tui_progress_redraw(p);
+			}
+		}
+	}
+
+	return 0;
 }
 
 // ============================================================================
@@ -1045,15 +1179,34 @@ static int run_rip_now(input_ctx_t *in, chd_app_config_t *cfg,
 	cd_drive_to_cue_disc(&drv, out_dir, id.resolved_title, &disc);
 
 	chd_telemetry_t dt;
-	tui_prog_ctx_t pctx = { 0, 1, id.resolved_title, fpga_banner, "SuperDock Optical Ripper" };
+	tui_prog_ctx_t pctx;
+	memset(&pctx, 0, sizeof(pctx));
+	pctx.disc_idx    = 0;
+	pctx.disc_total  = 1;
+	pctx.disc_name   = id.resolved_title;
+	pctx.fpga_banner = fpga_banner;
+	pctx.mode_label  = "SuperDock Optical Ripper";
+	pctx.in          = in;
+	pctx.cfg         = cfg;
+	pctx.accel       = accel;
+
+	chd_convert_opts_t opts_run = cfg->opts;
+	opts_run.cancel_cb       = tui_cancel_cb;
+	opts_run.cancel_userdata = &pctx;
+
+	tui_progress_drain_inputs(in, accel);
 	char out_chd[CUE_PATH_MAX];
 	chd_convert_result_t r = chd_rip_disc(
-		&drv, &disc, &cfg->opts, accel, &dt,
+		&drv, &disc, &opts_run, accel, &dt,
 		tui_progress_cb, &pctx,
 		out_chd, sizeof(out_chd), err, sizeof(err));
 	uint32_t rec = drv.recovered_sectors;
 	uint32_t gap = drv.blanked_gap_sectors;
 	cd_drive_close(&drv);
+
+	if (r == CONVERT_CANCELLED && pctx.daemon_exit) {
+		return -1;
+	}
 
 	int eject_rc = -2; // -2 = not requested, 0 = ok, -1 = failed
 	if (r == CONVERT_OK && cfg->rip_eject) {
@@ -1089,6 +1242,13 @@ static int run_rip_now(input_ctx_t *in, chd_app_config_t *cfg,
 			tui_printf("  Notes : %u retried sector(s), %u boundary gap sector(s) blanked\n", rec, gap);
 		}
 		tui_print_report(id.resolved_title, &dt);
+	} else if (r == CONVERT_CANCELLED) {
+		tui_printf("\033[1;33m  SuperDock Rip Cancelled\033[0m\n");
+		tui_printf("\033[1;36m====================================================================\033[0m\n");
+		tui_printf("  Disc  : %.58s\n", id.resolved_title);
+		tui_printf("  Clean : Temporary files (.chd.tmp) removed.\n");
+		usleep(120000);
+		tui_progress_drain_inputs(in, accel);
 	} else if (r == CONVERT_SKIPPED_EXISTS) {
 		tui_printf("\033[1;33m  Skipped — CHD Already Exists\033[0m\n");
 		tui_printf("\033[1;36m====================================================================\033[0m\n");
@@ -1130,6 +1290,10 @@ static int run_convert_batch_now(input_ctx_t *in, chd_app_config_t *cfg,
 	telemetry_reset(&batch_t);
 	size_t ok_cnt = 0, clean_cnt = 0, skip_cnt = 0, fail_cnt = 0;
 	char last_err[256] = {0};
+	int cancelled = 0;
+	char cancelled_disc[256] = {0};
+
+	tui_progress_drain_inputs(in, accel);
 
 	for (size_t i = 0; i < scan.count; i++) {
 		if (tui_daemon_should_exit(cfg, accel)) {
@@ -1144,13 +1308,35 @@ static int run_convert_batch_now(input_ctx_t *in, chd_app_config_t *cfg,
 			continue;
 		}
 		chd_telemetry_t dt;
-		tui_prog_ctx_t pctx = { i, scan.count, disc.disc_name, fpga_banner, "MiSTer CHD Batch Converter" };
+		tui_prog_ctx_t pctx;
+		memset(&pctx, 0, sizeof(pctx));
+		pctx.disc_idx    = i;
+		pctx.disc_total  = scan.count;
+		pctx.disc_name   = disc.disc_name;
+		pctx.fpga_banner = fpga_banner;
+		pctx.mode_label  = "MiSTer CHD Batch Converter";
+		pctx.in          = in;
+		pctx.cfg         = cfg;
+		pctx.accel       = accel;
+
+		chd_convert_opts_t opts_run = cfg->opts;
+		opts_run.cancel_cb       = tui_cancel_cb;
+		opts_run.cancel_userdata = &pctx;
+
 		char out_chd[CUE_PATH_MAX];
 		chd_convert_result_t r = chd_convert_disc(
-			&disc, &cfg->opts, accel, &dt,
+			&disc, &opts_run, accel, &dt,
 			tui_progress_cb, &pctx,
 			out_chd, sizeof(out_chd), err, sizeof(err));
-		if (r == CONVERT_OK) {
+		if (r == CONVERT_CANCELLED) {
+			if (pctx.daemon_exit) {
+				cue_list_free(&scan);
+				return -1;
+			}
+			cancelled = 1;
+			snprintf(cancelled_disc, sizeof(cancelled_disc), "%s", disc.disc_name);
+			break;
+		} else if (r == CONVERT_OK) {
 			ok_cnt++;
 			telemetry_add(&batch_t, &dt);
 		} else if (r == CONVERT_SKIPPED_DELETED) {
@@ -1167,14 +1353,24 @@ static int run_convert_batch_now(input_ctx_t *in, chd_app_config_t *cfg,
 
 	tui_clear();
 	tui_printf("\033[1;36m====================================================================\033[0m\n");
-	if (clean_cnt > 0) {
-		tui_printf("\033[1;32m  Batch Complete!  Conv: %zu  Clean: %zu  Skip: %zu  Fail: %zu\033[0m\n",
+	if (cancelled) {
+		tui_printf("\033[1;33m  Batch Cancelled!  Conv: %zu  Clean: %zu  Skip: %zu  Fail: %zu\033[0m\n",
 		           ok_cnt, clean_cnt, skip_cnt, fail_cnt);
+		tui_printf("\033[1;36m====================================================================\033[0m\n");
+		tui_printf("  Stopped : %.56s\n", cancelled_disc);
+		tui_printf("  Clean   : Incomplete temporary files (.chd.tmp) removed.\n");
+		usleep(120000);
+		tui_progress_drain_inputs(in, accel);
 	} else {
-		tui_printf("\033[1;32m  Batch Complete!  Converted: %zu  Skipped: %zu  Failed: %zu\033[0m\n",
-		           ok_cnt, skip_cnt, fail_cnt);
+		if (clean_cnt > 0) {
+			tui_printf("\033[1;32m  Batch Complete!  Conv: %zu  Clean: %zu  Skip: %zu  Fail: %zu\033[0m\n",
+			           ok_cnt, clean_cnt, skip_cnt, fail_cnt);
+		} else {
+			tui_printf("\033[1;32m  Batch Complete!  Converted: %zu  Skipped: %zu  Failed: %zu\033[0m\n",
+			           ok_cnt, skip_cnt, fail_cnt);
+		}
+		tui_printf("\033[1;36m====================================================================\033[0m\n");
 	}
-	tui_printf("\033[1;36m====================================================================\033[0m\n");
 	if (ok_cnt > 0) {
 		tui_print_report("Batch Total", &batch_t);
 	}

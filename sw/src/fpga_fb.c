@@ -291,6 +291,8 @@ void fpga_fb_show_cli_progress(accel_backend_t *accel,
 	}
 
 	fpga_fb_hline(&fb, 26, 4, 72, FB_COL_BCYAN, FB_COL_BG, FB_GLYPH_DHLINE);
+	fpga_fb_printf(&fb, 27, 6, FB_COL_GRAY, FB_COL_BG,
+	               "Cancel : Ctrl-C  or  MiSTer Core OSD -> Cancel Running Job");
 	fpga_fb_present(&fb, accel);
 }
 

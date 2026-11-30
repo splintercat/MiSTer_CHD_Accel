@@ -4,6 +4,25 @@ All notable changes to `mister-chd-accel` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.7] - 2026-11-29
+
+### Added
+
+- **Live job cancellation & automatic temp-file cleanup across Screen, Core OSD, and CLI (`fpga/chd_accel.sv`, `fpga/rtl/chd_accel_dma.sv`, `sw/src/accel_backend.h`, `sw/src/accel_backend.c`, `sw/src/chd_writer.h`, `sw/src/chd_writer.c`, `sw/src/tui.c`, `sw/src/fpga_fb.c`, `sw/src/main.c`, `sim/tb_accel_dma.cpp`, `sw/tests/test_security.c`)**:
+  - Added `R[14],Cancel Running Job;` to the MiSTer Core OSD menu (`chd_accel.sv`), bumped Cyclone V FPGA hardware version to `v1.7`, latched the rising edge into `CMD_READ_OSD` bit `42` (`ACCEL_OSD_TRIG_CANCEL`), and masked bit 14 in `CMD_WRITE_OSD` (`0xAEFE`).
+  - Added on-screen cancellation during running conversions and optical rips: pressing `B` / `Esc` / `Q` displays a non-blocking 4-second confirmation banner (`Press B / Esc / Q again to CANCEL & delete .tmp`), while selecting `Cancel Running Job` in the Core OSD or sending `SIGINT`/`SIGTERM` (Ctrl-C) cancels immediately.
+  - Added `CONVERT_CANCELLED` and `chd_cancel_cb` polling at safe idle-mailbox windows across conversion, verification, and `--delete-existing` source hashing; on cancel, any in-flight FPGA batch is drained cleanly, the async writer is aborted, `.chd.tmp.*` files are unlinked and parent-directory `fsync`ed, empty newly-created rip folders are removed, and all original `.cue`/`.bin`/`.iso` files are preserved.
+  - Added Verilator RTL tests for the sticky OSD cancel trigger/mask (`sim/tb_accel_dma.cpp`) and C regression tests verifying zero leftover `.chd.tmp.*` files on mid-conversion and mid-verification cancel (`sw/tests/test_security.c`).
+- **ARMv7 Cortex-A9 NEON SIMD & dual-core software compression (`sw/CMakeLists.txt`, `sw/src/chd_writer.c`, `sw/src/accel_backend.h`, `sw/src/accel_backend.c`)**:
+  - Enabled `-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard` across all ARM cross-compiled targets (`mister-chd-accel`, `chd_probe`, `libzstd`, `libFLAC` at `-O3`, `libchdr`/`miniz`/`lzma`).
+  - Added hand-tuned ARM NEON implementations for 16-row P-parity / 8-row Q-parity `ecc_verify_fast()`, `vrev16q_u8` CDDA audio sector byte-swapping (`byteswap_cdda_sector()`), and `vrev16q_u8` + `vmovl_s16` big-endian PCM unpacking in `encode_cdfl_hunk()`.
+  - Parallelized ARM software Zstd (`accel_zstd_batch()`) and ARM software FLAC (`PW_JOB_FLAC` in `prep_worker_t`) across both Cortex-A9 cores when running in `--sw` mode or FPGA fallback.
+
+### Changed
+
+- **Version bump to `1.7` (`Makefile`, `fpga/chd_accel.sv`, `fpga/rtl/chd_accel_dma.sv`, `sw/src/main.c`, `sw/scripts/chd_converter.sh`, `sw/scripts/chd_lookup.py`)**:
+  - Updated release version, FPGA hardware version (`v1.7`), `--version` banners, and HTTP/GnuDB user-agent strings from `1.6` to `1.7`.
+
 ## [1.6] - 2026-11-29
 
 ### Added
