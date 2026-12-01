@@ -37,6 +37,8 @@ Rip Destination & Lookup:
   --eject                Eject optical disc tray after verified rip completes
 
 Encoding & Safety:
+  --high                 High compression: FPGA Huffman+Lazy / ARM SW Zstd L6 (default)
+  --fast                 Fast compression: FPGA Fast / ARM SW Zstd L3
   --audio flac|zstd      Audio track codec: flac (cdfl, FPGA HW default) or zstd (cdzs)
   --hunk-frames 8|4      Frames per hunk: 8 (19.6 KiB, default) or 4 (9.8 KiB, fast-seek)
   --overwrite            Overwrite existing .chd file (default: skip if already exists)
@@ -81,7 +83,7 @@ fi
 has_mode=0
 for arg in "$@"; do
     case "${arg}" in
-        --rip|--rip-info|--cli|--probe|--ui-home|--ui-convert|--ui-rip|-h|--help)
+        --rip|--rip-info|--cli|--extract|--probe|--ui-home|--ui-convert|--ui-rip|--ui-extract|-h|--help)
             has_mode=1
             break
             ;;

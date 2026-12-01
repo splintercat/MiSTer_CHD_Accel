@@ -4,7 +4,7 @@
 # =============================================================================
 
 JOBS          ?= $(shell nproc)
-VERSION       ?= 1.7
+VERSION       ?= 1.8
 FPGA_DIR      := fpga
 FPGA_PROJECT  := chd_accel
 SW_DIR        := sw

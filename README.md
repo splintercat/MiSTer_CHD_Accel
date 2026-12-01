@@ -26,8 +26,9 @@ If you downloaded a prebuilt `mister-chd-accel-v*.zip` release archive (no Docke
 | Aspect | Choice |
 | :--- | :--- |
 | **Target Hardware** | **SuperStationᵒⁿᵉ + SuperDock** (Cyclone V SE `5CSEBA6U23I7`, built-in **128 MB FPGA SDRAM**, 1 GB HPS DDR3, HDMI + ADV7125 analog video, USB SSD + optical drive); compatible with DE10-Nano + 128 MB SDRAM |
-| **Launch & UI** | Unified **single FPGA core (`chd_accel.rbf`)** + **single ARM binary** powering: (1) MiSTer Scripts `chd_converter.sh` & `chd_ripper.sh` with native 80×30 FPGA HDMI/CRT TUI, (2) direct `_Utility -> chd_accel` launch via optional `chd_watcher.sh` with Core OSD **P1 (Rip)** & **P2 (Convert)** sub-menus, and (3) SSH `--cli` / `--rip` modes (auto-restores `menu.rbf` on exit) |
-| **FPGA Acceleration** | 4 parallel **fast-Zstd (levels 1–3 equivalent)** compression lanes + hardware **FLAC (`cdfl`)** encoder + streaming **SHA-1 + CRC-16** engine over 64-bit DDR3 burst DMA (with selectable **FPGA Accel** / **ARM Software** fallback) |
+| **Launch & UI** | Unified **single FPGA core (`chd_accel.rbf`)** + **single ARM binary** powering: (1) MiSTer Scripts `chd_converter.sh` & `chd_ripper.sh` with native 80×30 FPGA HDMI/CRT TUI (Home, Ripper, Batch Converter, **CHD Extractor**), (2) direct `_Utility -> chd_accel` launch via optional `chd_watcher.sh` with Core OSD **P1 (Rip)**, **P2 (Convert)**, & **P3 (Extract CHD)** sub-menus, and (3) SSH `--cli` / `--rip` / `--extract` modes (auto-restores `menu.rbf` on exit) |
+| **FPGA Acceleration** | 4 parallel **Zstd** compression lanes with **hardware Huffman literals + lazy matching** (**High (L6)** / **Fast (L3)** toggle) + hardware **FLAC (`cdfl`)** encoder + streaming **SHA-1 + CRC-16** engine over 64-bit DDR3 burst DMA (with selectable **FPGA Accel** / **ARM Software** fallback; 4-stream Huffman output preserves full-speed ARM gameplay decompression on SuperStationᵒⁿᵉ) |
+| **CHD Extraction** | Fast dual-core ARM NEON + FPGA HW SHA-1/CRC-16 CHD v3–v5 extractor (`--extract` / TUI / Core OSD P3) supporting all codecs (`cdzs`/`cdfl`/`cdzl`/`cdlz`/etc.) into per-disc sibling folders (`<dir>/<disc>/`) as **single `.bin`+`.cue`** (default), **split Redump per-track `.bin`+`.cue`**, or **2048B `.iso`** (auto-fallback to `.bin`+`.cue` on multi-track/audio), with optional verified `--delete-chd` |
 | **CHD Codec Pipeline** | `cdzs` (CD Zstd) for data tracks; hardware-accelerated **FLAC (`cdfl`)** or **Zstd (`cdzs`)** for Redbook CD audio tracks (with fast reusable ARM `libFLAC` fallback) |
 | **SuperDock Ripping** | Direct `/dev/sr0` → FPGA → `.chd` streaming (no temp `.bin`), console auto-ID (PSX, Saturn, MegaCD, TGFX16-CD, NeoGeo-CD, 3DO, CD-i) + Audio CD metadata (CD-Text, MusicBrainz DiscID/TOC, GnuDB → `AudioCD/Artist - Album`), online Redump lookup + local cache, per-game subfolder placement |
 | **Safe Deletion** | Optional deletion of `.cue`/`.bin`/`.iso` files **only after** atomic write + full read-back CHD verification passes |
@@ -114,10 +115,11 @@ A single unified FPGA core (`chd_accel.rbf`) and single ARM binary (`mister-chd-
 - **`Scripts -> chd_ripper`** (`/media/fat/Scripts/chd_ripper.sh`) — Opens directly on the **SuperDock Optical Disc Ripper** HDMI page (auto-scans `/dev/sr0`, resolves Redump title, lets you pick MiSTer Auto / Drive / Explicit destination, and restores `menu.rbf` when you quit).
 
 ### 2. Direct Core Launch (`_Utility -> chd_accel`) & Core OSD Sub-Menus
-Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches the **Neutral Home** HDMI screen (with bidirectional live sync between the HDMI UI and MiSTer Core OSD — toggling options in either place updates the other, and **Save Settings** in the Core OSD persists them across reboots). Pressing the MiSTer OSD button (`F12` / controller Menu) opens two clean sub-menus:
+Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches the **Neutral Home** HDMI screen (with bidirectional live sync between the HDMI UI and MiSTer Core OSD — toggling options in either place updates the other, and **Save Settings** in the Core OSD persists them across reboots). Pressing the MiSTer OSD button (`F12` / controller Menu) opens three sub-menus plus shared top-level controls:
 - **`Rip Optical Disc` (P1)** — Rip Drive (`MiSTer Auto` / `USB0` / `SD (fat)`), Eject After Rip, Redump Lookup, and **`Start Disc Rip`** trigger.
 - **`Convert CUE / ISO` (P2)** — Convert Source (`MiSTer Auto` / `USB0` / `SD (fat)`), Recursive Scan, Delete Originals, and **`Start Batch Convert`** trigger.
-- **Top-Level Shared Options** — **Engine (`FPGA Accel` / `ARM Software`)**, Audio Codec (`FLAC` / `Zstd`), Hunk Size (`8 frames` / `4 frames`), and `Reset Accelerator` (all live-synced bidirectionally with the HDMI Ripper and Converter screens).
+- **`Extract CHD -> CUE/ISO` (P3)** — Extract Source (`MiSTer Auto` / `USB0` / `SD (fat)`), Extract Format (`BIN+CUE` / `Split BIN` / `ISO auto`), Delete Source CHD (`Off` / `On Verified`), and **`Start CHD Extract`** trigger.
+- **Top-Level Shared Options** — **Engine (`FPGA Accel` / `ARM Software`)**, **Compression (`High (L6)` / `Fast (L3)`)**, Audio Codec (`FLAC` / `Zstd`), Hunk Size (`8 frames` / `4 frames`), **`Cancel Running Job`**, and `Reset Accelerator` (all live-synced bidirectionally with the HDMI screens).
 
 #### Background Core Watcher (`chd_watcher.sh`) — How It Works & How to Disable It
 > **Note:** To make direct `_Utility -> chd_accel` launches interactive without going through the Scripts menu, `./scripts/build.sh deploy` installs a lightweight background watcher (`/media/fat/Scripts/.chd_accel/chd_watcher.sh`) in **`/media/fat/linux/user-startup.sh`**.
@@ -137,15 +139,23 @@ Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches 
 
 ```bash
 # Interactive HDMI / gamepad TUI pages
-/media/fat/Scripts/chd_converter.sh            # Opens CUE / ISO Batch Converter page
-/media/fat/Scripts/chd_ripper.sh               # Opens SuperDock Optical Ripper page
-/media/fat/Scripts/chd_converter.sh --ui-home  # Opens Neutral Home page
+/media/fat/Scripts/chd_converter.sh               # Opens CUE / ISO Batch Converter page
+/media/fat/Scripts/chd_ripper.sh                  # Opens SuperDock Optical Ripper page
+/media/fat/Scripts/chd_converter.sh --ui-extract  # Opens CHD Extractor (.chd -> .cue/.bin/.iso) page
+/media/fat/Scripts/chd_converter.sh --ui-home     # Opens Neutral Home page
 
-# Batch convert .cue/.bin and .iso files recursively (writes each .chd next to its source, restores menu.rbf on exit)
+# Batch convert .cue/.bin and .iso files recursively (High compression by default; pass --fast for Fast/L3)
 /media/fat/Scripts/chd_converter.sh --cli /media/usb0/games/PSX
+/media/fat/Scripts/chd_converter.sh --cli /media/usb0/games/PSX --fast
 
 # Batch convert and delete originals after verified CHD creation, plus verify & clean up originals for already-existing CHDs
 /media/fat/Scripts/chd_converter.sh --cli /media/usb0/games/PSX --delete --delete-existing
+
+# Extract .chd archive(s) into per-disc sibling folders (<chd_dir>/<disc_name>/) with FPGA HW SHA-1/CRC-16 verify
+/media/fat/Scripts/chd_converter.sh --extract /media/usb0/games/PSX/Game.chd                        # Single .bin + .cue (default)
+/media/fat/Scripts/chd_converter.sh --extract /media/usb0/games/PSX --extract-format split          # Redump per-track .bin + .cue
+/media/fat/Scripts/chd_converter.sh --extract /media/usb0/games/PSX --extract-format iso            # 2048B .iso (auto-fallback on audio)
+/media/fat/Scripts/chd_converter.sh --extract /media/usb0/games/PSX/Game.chd --sw --delete-chd      # Software fallback + delete verified .chd
 
 # Identify an inserted SuperDock optical disc (console, serial, Redump title, destination folder)
 /media/fat/Scripts/chd_ripper.sh --rip-info

@@ -171,6 +171,7 @@ module flac_enc (
         S_P2_PRE1,
         S_P2_SCAN,
         S_P2_FLUSH,
+        S_P2_DEC_MUX,
         S_P2_DEC_K,
         S_P2_DEC_COST,
         S_P2_DEC_FIN,
@@ -266,6 +267,7 @@ module flac_enc (
     logic [31:0] p2_bits_acc [0:1];
     logic [4:0]  dec_k_r;
     logic [31:0] dec_sum_r;
+    logic [21:0] dec_max_r;
 
     // Pass 3 bitstream packer (64-bit MSB-first accumulator; flushes registered top byte!)
     logic [63:0] bit_buf;
@@ -346,6 +348,7 @@ module flac_enc (
             cost_ms_r      <= 35'd0;
             dec_k_r        <= 5'd0;
             dec_sum_r      <= 32'd0;
+            dec_max_r      <= 22'd0;
             for (int c = 0; c < 4; c = c + 1) begin
                 p1_first[c]    <= 17'sd0;
                 p1_best_ord[c] <= 3'd0;
@@ -627,16 +630,22 @@ module flac_enc (
                     end
                     dec_sf <= 1'b0;
                     dec_m  <= 3'd0;
-                    state  <= S_P2_DEC_K;
+                    state  <= S_P2_DEC_MUX;
                 end
 
-                // Sequential 32-cycle Rice k + 0-DSP bit-cost estimator (1 partition / 2 cycles)
+                // Pipeline mux stage: register partition sum/max before pick_rice_k
+                S_P2_DEC_MUX: begin
+                    dec_sum_r <= p2_part_sum[dec_sf][dec_m];
+                    dec_max_r <= p2_part_max[dec_sf][dec_m];
+                    state     <= S_P2_DEC_K;
+                end
+
+                // Sequential 48-cycle Rice k + 0-DSP bit-cost estimator (1 partition / 3 cycles)
                 S_P2_DEC_K: begin
                     logic [4:0] kv;
-                    kv = pick_rice_k(p2_part_sum[dec_sf][dec_m], p2_part_max[dec_sf][dec_m]);
+                    kv = pick_rice_k(dec_sum_r, dec_max_r);
                     p2_k[dec_sf][dec_m] <= kv;
                     dec_k_r             <= kv;
-                    dec_sum_r           <= p2_part_sum[dec_sf][dec_m];
                     if (kv >= 5'd15) begin
                         p2_rice2[dec_sf] <= 1'b1;
                     end
@@ -656,11 +665,11 @@ module flac_enc (
                             state <= S_P2_DEC_FIN;
                         end else begin
                             dec_sf <= 1'b1;
-                            state  <= S_P2_DEC_K;
+                            state  <= S_P2_DEC_MUX;
                         end
                     end else begin
                         dec_m <= dec_m + 3'd1;
-                        state <= S_P2_DEC_K;
+                        state <= S_P2_DEC_MUX;
                     end
                 end
 

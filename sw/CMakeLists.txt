@@ -119,6 +119,7 @@ add_executable(mister-chd-accel
     src/cd_ripper.c
     src/disc_id.c
     src/chd_writer.c
+    src/chd_extract.c
     src/tui.c
 )
 target_compile_definitions(mister-chd-accel PRIVATE _FILE_OFFSET_BITS=64 _FORTIFY_SOURCE=2)
@@ -153,6 +154,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         src/cd_ripper.c
         src/disc_id.c
         src/chd_writer.c
+        src/chd_extract.c
     )
     target_compile_definitions(test_security PRIVATE _FILE_OFFSET_BITS=64 _FORTIFY_SOURCE=2)
     target_compile_options(test_security PRIVATE -O2 -Wall -Wextra -Wformat -Wformat-security -fstack-protector-strong -fPIE)

@@ -170,7 +170,7 @@ run_probe() {
 
 print_version() {
     cat <<'EOF'
-mister-chd-accel v1.7 (MiSTer FPGA Hardware-Accelerated CHD Utility)
+mister-chd-accel v1.8 (MiSTer FPGA Hardware-Accelerated CHD Utility)
 License: GNU General Public License v3.0 (GPL-3.0)
 This program comes with ABSOLUTELY NO WARRANTY; for details see LICENSE.
 This is free software, and you are welcome to redistribute it under
@@ -197,21 +197,30 @@ MiSTer FPGA Hardware-Accelerated CUE / BIN / ISO -> CHD v5 Converter
 
 Modes:
   (no arguments)         Launch interactive Batch Converter HDMI/Console TUI
-  --ui-home              Launch TUI on Neutral Home page (Ripper + Converter)
-  --cli <path>           Non-interactive CLI conversion of a folder, .cue, or .iso
+  --ui-home              Launch TUI on Neutral Home page (Ripper + Converter + Extractor)
+  --ui-extract           Launch TUI directly on CHD Extractor (.chd -> .cue/.bin/.iso) page
+  --cli <path>           Non-interactive CLI conversion of a folder, .cue, or .iso -> .chd
+  --extract <path>       Non-interactive CLI extraction of a folder or .chd -> .cue/.bin/.iso
   --probe                Load chd_accel.rbf (if needed) and run FPGA hardware self-test
 
 Conversion Options:
-  -r, --recursive        Recursively scan subdirectories for .cue and .iso files (default)
+  -r, --recursive        Recursively scan subdirectories (default)
   --no-recursive         Scan only the specified target directory
+  --high                 High compression: FPGA Huffman+Lazy / ARM SW Zstd L6 (default)
+  --fast                 Fast compression: FPGA Fast / ARM SW Zstd L3
+  --compression high|fast  Select compression preset (default: high)
   --audio flac|zstd      Audio track codec: flac (cdfl, FPGA HW default) or zstd (cdzs)
   --hunk-frames 8|4      Frames per hunk: 8 (19.6 KiB, default) or 4 (9.8 KiB, fast-seek)
-  --level <1..9>         Zstd compression level when running in ARM SW mode (default: 3)
+  --level <1..9>         Override Zstd compression level when running in ARM SW mode
   --delete               Delete original .bin/.cue/.iso ONLY after full libchdr verify passes
   --delete-existing      If .chd already exists, verify it and delete original .bin/.cue/.iso
-  --overwrite            Overwrite existing .chd files (default: skip existing)
+  --overwrite            Overwrite existing output files (default: skip existing)
   --no-verify            Skip libchdr read-back verification (ignored if --delete is set)
   --sw                   Force ARM software engine (skip Cyclone V FPGA offload)
+
+Extraction Options (--extract):
+  --extract-format <fmt> bin (single .bin+.cue, default), split (Redump per-track), or iso
+  --delete-chd           Delete source .chd ONLY after full rawsha1 verification passes
 
 Core Lifecycle:
   --restore-menu         Restore MiSTer menu.rbf on exit (default in --cli mode)
@@ -274,11 +283,11 @@ for arg in "$@"; do
             USE_FPGA=0
             PASS_ARGS+=("${arg}")
             ;;
-        --cli|--rip)
+        --cli|--rip|--extract)
             IS_CLI=1
             PASS_ARGS+=("${arg}")
             ;;
-        --ui-home|--ui-convert|--ui-rip)
+        --ui-home|--ui-convert|--ui-rip|--ui-extract)
             HAS_UI_PAGE=1
             PASS_ARGS+=("${arg}")
             ;;

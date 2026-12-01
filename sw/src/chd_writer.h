@@ -21,7 +21,8 @@ typedef int  (*chd_cancel_cb)(void *userdata);
 typedef struct {
 	chd_audio_codec_t audio_codec;
 	uint32_t          frames_per_hunk; // 8 (standard 19584 B) or 4 (MiSTer fast-seek 9792 B)
-	int               zstd_level;      // 1..9 (default 3)
+	int               high_comp;       // 1 = High (FPGA Huff+Lazy / SW L6), 0 = Fast (L3)
+	int               zstd_level;      // 1..9 (default 6 in High, 3 in Fast)
 	int               verify_after;        // 1 = full libchdr read-back + SHA-1 check (required for safe delete)
 	int               delete_originals;    // 1 = delete .cue + exclusively-referenced .bin files on verified success
 	int               delete_if_chd_exists;// 1 = when output .chd already exists, verify it and delete originals if valid

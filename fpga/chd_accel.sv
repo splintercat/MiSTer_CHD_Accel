@@ -52,9 +52,15 @@ localparam CONF_STR = {
 	"P2O[11],Recursive Scan,On,Off;",
 	"P2O[6],Delete Originals,Off,On (Verified);",
 	"P2R[12],Start Batch Convert;",
+	"P3,Extract CHD -> CUE/ISO;",
+	"P3O[17:16],Extract Source,MiSTer Auto,USB0,SD (fat);",
+	"P3O[19:18],Extract Format,BIN+CUE,Split BIN,ISO (auto);",
+	"P3O[20],Delete Source CHD,Off,On (Verified);",
+	"P3R[21],Start CHD Extract;",
 	"-;",
 	"O[3],Audio Codec,FLAC (cdfl),Zstd (cdzs);",
 	"O[4],Hunk Size,8 frames (std),4 frames (fast);",
+	"O[15],Compression,High (L6),Fast (L3);",
 	"O[13],Engine,FPGA Accel,ARM Software;",
 	"-;",
 	"R[14],Cancel Running Job;",
@@ -83,7 +89,7 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 	.forced_scandoubler(forced_scandoubler),
 	.buttons(buttons),
 	.status(status),
-	.status_in({status[127:16], osd_set_sys}),
+	.status_in({status[127:24], osd_set_sys}),
 	.status_set(status_set),
 	.joystick_0(joystick_0),
 	.joystick_1(joystick_1),
@@ -92,11 +98,11 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 );
 
 // Synchronize ARM -> FPGA OSD writeback (clk_accel -> clk_sys) into hps_io.status_set
-wire [15:0] osd_set_val;
+wire [23:0] osd_set_val;
 wire        osd_set_tgl;
 (* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *)
 reg   [2:0] osd_tgl_sync = 3'b000;
-reg  [15:0] osd_set_sys  = 16'd0;
+reg  [23:0] osd_set_sys  = 24'd0;
 reg         status_set   = 1'b0;
 always @(posedge clk_sys) begin
 	if (raw_reset) begin
@@ -203,9 +209,9 @@ assign DDRAM_CLK = clk_accel;
 chd_accel_dma #(
 	.MAILBOX_WORD_BASE(29'h0600_0000), // Physical DDR3 0x3000_0000
 	.VER_MAJ          (8'd1),
-	.VER_MIN          (8'd7),
+	.VER_MIN          (8'd8),
 	.NUM_LANES        (4),
-	.CAPS_FLAGS       (8'h3F),
+	.CAPS_FLAGS       (8'h7F),
 	.POLL_INTERVAL    (16'd128)
 ) accel_dma (
 	.clk             (clk_accel),
@@ -221,7 +227,7 @@ chd_accel_dma #(
 	.ddram_be        (DDRAM_BE),
 	.ddram_we        (DDRAM_WE),
 
-	.osd_status      (status[15:0]),
+	.osd_status      (status[23:0]),
 	.joy_state       (pad_state),
 	.osd_set_val     (osd_set_val),
 	.osd_set_tgl     (osd_set_tgl),

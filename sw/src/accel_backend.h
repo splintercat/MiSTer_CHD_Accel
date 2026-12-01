@@ -14,8 +14,10 @@ typedef struct {
 	int      fpga_has_sha1;
 	int      fpga_has_flac;
 	int      fpga_has_fused;
+	int      fpga_has_high_comp;
 	int      fpga_has_video;
 	int      force_sw;
+	int      high_comp;        // 1 = High (FPGA Huff+Lazy / SW L6), 0 = Fast (FPGA Fast / SW L3)
 	uint8_t  fpga_ver_maj;
 	uint8_t  fpga_ver_min;
 	uint8_t  fpga_lanes;
@@ -116,15 +118,20 @@ int accel_sha1_update_crc(accel_backend_t *b,
                           int *used_fpga_out);
 int accel_sha1_final(accel_backend_t *b, uint8_t digest_out[20], int *used_fpga_out);
 
-// Non-blocking SHA-1 update (for overlapping verify decompression with FPGA SHA-1!)
+// Non-blocking SHA-1 (+ optional 4x per-hunk CRC-16) update for overlapping verify/extract!
+int accel_sha1_update_submit_crc(accel_backend_t *b, const uint8_t *data, size_t len,
+                                 int do_finish, int do_crc16, uint16_t crc_hunkbytes);
+int accel_sha1_update_collect_crc(accel_backend_t *b, int do_finish,
+                                  int do_crc16, uint16_t crcs_out[4], uint8_t digest_out[20]);
 int accel_sha1_update_submit(accel_backend_t *b, const uint8_t *data, size_t len, int do_finish);
 int accel_sha1_update_collect(accel_backend_t *b, int do_finish, uint8_t digest_out[20]);
 
 // 80x30 Hardware HDMI/CRT Text Framebuffer, Core OSD status & hps_io Pad Input
 // `cells` must point to 2400 uint16_t cells (80x30, 4800 bytes).
-#define ACCEL_OSD_TRIG_RIP    0x01U
-#define ACCEL_OSD_TRIG_CONV   0x02U
-#define ACCEL_OSD_TRIG_CANCEL 0x04U
+#define ACCEL_OSD_TRIG_RIP     0x01U
+#define ACCEL_OSD_TRIG_CONV    0x02U
+#define ACCEL_OSD_TRIG_CANCEL  0x04U
+#define ACCEL_OSD_TRIG_EXTRACT 0x08U
 
 #define ACCEL_PAD_RIGHT      (1U << 0)
 #define ACCEL_PAD_LEFT       (1U << 1)
@@ -137,11 +144,11 @@ int accel_sha1_update_collect(accel_backend_t *b, int do_finish, uint8_t digest_
 
 int accel_video_write(accel_backend_t *b, const uint16_t *cells_80x30);
 int accel_video_reset_splash(accel_backend_t *b);
-int accel_read_osd(accel_backend_t *b, uint16_t *osd_out, uint8_t *trigs_out);
+int accel_read_osd(accel_backend_t *b, uint32_t *osd_out, uint8_t *trigs_out);
 int accel_read_osd_pad(accel_backend_t *b,
-                       uint16_t *osd_out, uint8_t *trigs_out,
+                       uint32_t *osd_out, uint8_t *trigs_out,
                        uint16_t *joy_live_out, uint16_t *joy_edge_out);
-int accel_write_osd(accel_backend_t *b, uint16_t osd_val);
+int accel_write_osd(accel_backend_t *b, uint32_t osd_val);
 int accel_fpga_alive(accel_backend_t *b);
 
 // Diagnostic benchmark helper (used by chd_probe to measure pure DDR3 burst copy MB/s)

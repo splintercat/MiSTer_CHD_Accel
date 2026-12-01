@@ -8,6 +8,7 @@
 
 #include "accel_backend.h"
 #include "cd_ripper.h"
+#include "chd_extract.h"
 #include "chd_writer.h"
 #include "cue_parser.h"
 #include "disc_id.h"
@@ -24,7 +25,7 @@ static void cli_sig_handler(int sig) {
 
 static void print_version(void) {
 	printf(
-		"mister-chd-accel v1.7 (MiSTer FPGA Hardware-Accelerated CHD Utility)\n"
+		"mister-chd-accel v1.8 (MiSTer FPGA Hardware-Accelerated CHD Utility)\n"
 		"License: GNU General Public License v3.0 (GPL-3.0)\n"
 		"This program comes with ABSOLUTELY NO WARRANTY; for details see LICENSE.\n"
 		"This is free software, and you are welcome to redistribute it under\n"
@@ -44,25 +45,35 @@ static void usage(const char *prog) {
 		"\n"
 		"Modes:\n"
 		"  (default)              Launch interactive HDMI/Console TUI (Neutral Home page)\n"
-		"  --ui-home              Launch TUI on Neutral Home page (Ripper + Converter)\n"
+		"  --ui-home              Launch TUI on Neutral Home page (Ripper + Converter + Extractor)\n"
 		"  --ui-convert           Launch TUI directly on CUE/BIN/ISO Batch Converter page\n"
 		"  --ui-rip               Launch TUI directly on SuperDock Optical Ripper page\n"
+		"  --ui-extract           Launch TUI directly on CHD Extractor (.chd -> .cue/.iso) page\n"
 		"  --core-daemon          Core-watcher mode (auto-exits on core switch or script lock)\n"
-		"  --cli <path>           Non-interactive CLI conversion of folder, .cue, or .iso\n"
+		"  --cli <path>           Non-interactive CLI conversion of folder, .cue, or .iso -> .chd\n"
+		"  --extract <path>       Non-interactive CLI extraction of folder or .chd -> .cue/.bin/.iso\n"
 		"  --rip                  Rip physical CD-ROM from SuperDock directly to .chd\n"
 		"  --rip-info             Identify inserted SuperDock disc & destination without ripping\n"
 		"\n"
 		"Conversion Options:\n"
-		"  -r, --recursive        Recursively scan subdirectories for .cue and .iso files\n"
+		"  -r, --recursive        Recursively scan subdirectories (default)\n"
 		"  --no-recursive         Scan only the target directory\n"
+		"  --high                 High compression: FPGA Huffman+Lazy / ARM SW Zstd L6 (default)\n"
+		"  --fast                 Fast compression: FPGA Fast / ARM SW Zstd L3\n"
+		"  --compression high|fast  Select compression preset (default: high)\n"
 		"  --audio flac|zstd      Audio track codec: flac (cdfl, default) or zstd (cdzs)\n"
 		"  --hunk-frames 8|4      Frames per hunk: 8 (19584 B, default) or 4 (9792 B)\n"
-		"  --level <1..9>         Zstd compression level for SW backend (default: 3)\n"
+		"  --level <1..9>         Override Zstd compression level for ARM SW backend\n"
 		"  --delete               Delete original .bin/.cue/.iso ONLY after verified CHD creation\n"
 		"  --delete-existing      If .chd already exists, verify it and delete original .bin/.cue/.iso\n"
-		"  --overwrite            Overwrite existing .chd files (default: skip existing)\n"
+		"  --overwrite            Overwrite existing output files (default: skip existing)\n"
 		"  --no-verify            Skip libchdr read-back verification (ignored if --delete)\n"
 		"  --sw                   Force ARM/Host software engine (skip FPGA offload)\n"
+		"\n"
+		"Extraction Options (--extract):\n"
+		"  --extract-format <fmt> Output layout: bin (single .bin+.cue, default), split (Redump\n"
+		"                         per-track .bin+.cue), or iso (2048B .iso; auto-fallback on audio)\n"
+		"  --delete-chd           Delete source .chd ONLY after full rawsha1 verification passes\n"
 		"\n"
 		"SuperDock Rip Options:\n"
 		"  --device <dev>         Optical drive device (default: /dev/sr0)\n"
@@ -106,7 +117,8 @@ static int cli_cancel_cb(void *userdata) {
 		uint64_t now = telemetry_now_ns();
 		if (now - p->last_osd_poll_ns >= 100000000ULL) {
 			p->last_osd_poll_ns = now;
-			uint16_t osd = 0, jlive = 0, jedge = 0;
+			uint32_t osd = 0;
+			uint16_t jlive = 0, jedge = 0;
 			uint8_t trigs = 0;
 			if (accel_read_osd_pad(p->accel, &osd, &trigs, &jlive, &jedge) == 0) {
 				if (trigs & ACCEL_OSD_TRIG_CANCEL) {
@@ -121,7 +133,8 @@ static int cli_cancel_cb(void *userdata) {
 
 static void cli_drain_osd_triggers(accel_backend_t *accel) {
 	if (accel && accel->fpga_has_video && accel_fpga_alive(accel)) {
-		uint16_t osd = 0, jlive = 0, jedge = 0;
+		uint32_t osd = 0;
+		uint16_t jlive = 0, jedge = 0;
 		uint8_t trigs = 0;
 		(void)accel_read_osd_pad(accel, &osd, &trigs, &jlive, &jedge);
 	}
@@ -176,18 +189,20 @@ static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
 	printf("  MiSTer SuperDock Optical Ripper — %s\n", info_only ? "Disc Identify" : "Direct-to-CHD");
 	printf("  Device    : %s\n", cfg->rip_device);
 	if (!info_only) {
-		printf("  Codecs    : cdzs%s | hunk=%u frames | zstd_lvl=%d\n",
+		printf("  Codecs    : cdzs%s | comp=%s | hunk=%u frames | zstd_lvl=%d\n",
 		       cfg->opts.audio_codec == AUDIO_CODEC_FLAC ? ",cdfl" : " (all tracks)",
+		       cfg->opts.high_comp ? "high" : "fast",
 		       cfg->opts.frames_per_hunk, cfg->opts.zstd_level);
 		printf("  Safety    : verify=%s | eject=%s\n",
 		       cfg->opts.verify_after ? "ON" : "OFF",
 		       cfg->rip_eject ? "ON" : "OFF");
 		if (accel && (accel->fpga_has_zstd || accel->fpga_has_sha1 || accel->fpga_has_flac)) {
-			printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s%s%s)\n",
+			printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s%s%s%s)\n",
 			       accel->fpga_ver_maj, accel->fpga_ver_min, accel->fpga_lanes,
 			       accel->fpga_has_flac ? " + HW FLAC" : "",
 			       accel->fpga_has_sha1 ? " + HW SHA-1/CRC16" : "",
-			       accel->fpga_has_fused ? " + Fused" : "");
+			       accel->fpga_has_fused ? " + Fused" : "",
+			       accel->fpga_has_high_comp ? " + HighComp" : "");
 		} else if (accel && accel->fpga_detected) {
 			printf("  Hardware  : FPGA CHDZ v%u.%u (%s -> ARM SW engine)\n",
 			       accel->fpga_ver_maj, accel->fpga_ver_min,
@@ -315,17 +330,138 @@ static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
 	}
 }
 
+static int run_extract_cli(const chd_app_config_t *cfg, accel_backend_t *accel) {
+	printf("============================================================\n");
+	printf("  MiSTer CHD Extractor (.chd -> .cue/.bin/.iso) — CLI Mode\n");
+	printf("  Target    : %s (recursive=%s)\n", cfg->extract_dir, cfg->extract_recursive ? "yes" : "no");
+	printf("  Format    : %s | overwrite=%s | delete_chd=%s\n",
+	       chd_extract_fmt_name(cfg->extract_opts.format),
+	       cfg->extract_opts.overwrite ? "ON" : "OFF",
+	       cfg->extract_opts.delete_chd ? "ON (after rawsha1 verify)" : "OFF");
+	if (accel && accel->fpga_has_sha1) {
+		printf("  Hardware  : Cyclone V FPGA v%u.%u (HW SHA-1/CRC16 + Dual-Core NEON)\n",
+		       accel->fpga_ver_maj, accel->fpga_ver_min);
+	} else if (accel && accel->fpga_detected) {
+		printf("  Hardware  : FPGA CHDZ v%u.%u (%s -> ARM Dual-Core NEON SW)\n",
+		       accel->fpga_ver_maj, accel->fpga_ver_min,
+		       cfg->force_sw ? "--sw forced" : "no HW SHA-1");
+	} else {
+		printf("  Hardware  : ARM/Host Dual-Core Software Engine\n");
+	}
+	printf("============================================================\n");
+
+	cue_list_t list;
+	if (chd_scan_dir(cfg->extract_dir, cfg->extract_recursive, &list) != 0) {
+		fprintf(stderr, "ERROR: Failed to scan '%s'\n", cfg->extract_dir);
+		return 1;
+	}
+
+	printf("Found %zu CHD archive(s).\n\n", list.count);
+	chd_telemetry_t batch_t;
+	telemetry_reset(&batch_t);
+
+	s_cli_cancel = 0;
+	signal(SIGINT,  cli_sig_handler);
+	signal(SIGTERM, cli_sig_handler);
+	cli_drain_osd_triggers(accel);
+
+	size_t ok_cnt = 0, skip_cnt = 0, fail_cnt = 0;
+	int cli_cancelled = 0;
+	for (size_t i = 0; i < list.count; i++) {
+		if (s_cli_cancel) {
+			cli_cancelled = 1;
+			break;
+		}
+		const char *sl = strrchr(list.paths[i], '/');
+		const char *dname = sl ? (sl + 1) : list.paths[i];
+		printf("[%zu/%zu] %s\n", i + 1, list.count, list.paths[i]);
+
+		chd_telemetry_t dt;
+		char out_primary[CUE_PATH_MAX] = {0};
+		char err[256] = {0};
+		chd_extract_fmt_t act_fmt = cfg->extract_opts.format;
+
+		cli_prog_ctx_t pctx;
+		memset(&pctx, 0, sizeof(pctx));
+		pctx.accel      = accel;
+		pctx.mode_title = "Batch CHD Extraction";
+		pctx.disc_idx   = i;
+		pctx.disc_total = list.count;
+		pctx.disc_name  = dname;
+		pctx.subtitle   = chd_extract_fmt_name(cfg->extract_opts.format);
+
+		chd_extract_opts_t opts_run = cfg->extract_opts;
+		opts_run.cancel_cb       = cli_cancel_cb;
+		opts_run.cancel_userdata = &pctx;
+
+		chd_extract_result_t r = chd_extract_disc(
+			list.paths[i], &opts_run, accel, &dt,
+			cli_progress_cb, &pctx,
+			out_primary, sizeof(out_primary), &act_fmt,
+			err, sizeof(err));
+		printf("\n");
+
+		if (r == EXTRACT_CANCELLED) {
+			cli_cancelled = 1;
+			fpga_fb_show_cli_done(accel, "Batch CHD Extraction", dname, out_primary, &dt, 0,
+			                      "Cancelled by user (temporary files cleaned up)");
+			printf("  [CANCELLED] Stopped on %s — temp files cleaned up, source .chd kept.\n\n", dname);
+			break;
+		} else if (r == EXTRACT_OK) {
+			ok_cnt++;
+			telemetry_add(&batch_t, &dt);
+			fpga_fb_show_cli_done(accel, "Batch CHD Extraction", dname, out_primary, &dt, 1, NULL);
+			if (cfg->extract_opts.format == EXTRACT_FMT_ISO && act_fmt != EXTRACT_FMT_ISO) {
+				printf("  [INFO] Multi-track/audio disc -> auto-fallback to BIN+CUE\n");
+			}
+			printf("  [OK] Extracted & Verified: %s%s\n", out_primary,
+			       cfg->extract_opts.delete_chd ? " (source .chd deleted)" : "");
+			telemetry_print_report(stdout, dname, &dt);
+		} else if (r == EXTRACT_SKIPPED_EXISTS) {
+			skip_cnt++;
+			printf("  [SKIP] Already exists: %s\n\n", out_primary);
+		} else {
+			fail_cnt++;
+			fpga_fb_show_cli_done(accel, "Batch CHD Extraction", dname, out_primary, &dt, 0, err);
+			fprintf(stderr, "  [FAIL] %s\n\n", err);
+		}
+	}
+
+	batch_t.end_ns = telemetry_now_ns();
+	printf("============================================================\n");
+	if (cli_cancelled) {
+		printf("  Summary (CANCELLED): extracted=%zu  skipped=%zu  failed=%zu\n",
+		       ok_cnt, skip_cnt, fail_cnt);
+	} else {
+		printf("  Summary: extracted=%zu  skipped=%zu  failed=%zu\n",
+		       ok_cnt, skip_cnt, fail_cnt);
+	}
+	if (ok_cnt > 1) {
+		telemetry_print_report(stdout, "Extract Batch Overall", &batch_t);
+	}
+	printf("============================================================\n");
+
+	cue_list_free(&list);
+	if (cli_cancelled) return 130;
+	return (fail_cnt == 0) ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
 	chd_app_config_t cfg;
 	memset(&cfg, 0, sizeof(cfg));
-	cfg.recursive              = 1;
-	cfg.opts.audio_codec       = AUDIO_CODEC_FLAC;
-	cfg.opts.frames_per_hunk   = 8;
-	cfg.opts.zstd_level        = 3;
+	cfg.recursive                  = 1;
+	cfg.extract_recursive          = 1;
+	cfg.opts.audio_codec           = AUDIO_CODEC_FLAC;
+	cfg.opts.frames_per_hunk       = 8;
+	cfg.opts.high_comp             = 1; // Default: High Compression (FPGA Huff+Lazy / SW L6)
+	cfg.opts.zstd_level            = 6;
 	cfg.opts.verify_after          = 1;
 	cfg.opts.delete_originals      = 0;
 	cfg.opts.delete_if_chd_exists  = 0;
 	cfg.opts.overwrite             = 0;
+	cfg.extract_opts.format        = EXTRACT_FMT_CUE_SINGLE;
+	cfg.extract_opts.overwrite     = 0;
+	cfg.extract_opts.delete_chd    = 0;
 	snprintf(cfg.rip_device, sizeof(cfg.rip_device), "/dev/sr0");
 	find_lookup_script(argv[0], cfg.lookup_script, sizeof(cfg.lookup_script));
 
@@ -340,10 +476,13 @@ int main(int argc, char **argv) {
 	} else {
 		snprintf(cfg.target_dir, sizeof(cfg.target_dir), ".");
 	}
+	snprintf(cfg.extract_dir, sizeof(cfg.extract_dir), "%s", cfg.target_dir);
 
-	int cli_mode  = 0;
-	int rip_mode  = 0;
-	int rip_info  = 0;
+	int cli_mode       = 0;
+	int extract_mode   = 0;
+	int rip_mode       = 0;
+	int rip_info       = 0;
+	int explicit_level = 0;
 	char name_override[256] = {0};
 
 	for (int i = 1; i < argc; i++) {
@@ -360,6 +499,8 @@ int main(int argc, char **argv) {
 			cfg.start_page = TUI_PAGE_CONVERT;
 		} else if (strcmp(argv[i], "--ui-rip") == 0) {
 			cfg.start_page = TUI_PAGE_RIP;
+		} else if (strcmp(argv[i], "--ui-extract") == 0) {
+			cfg.start_page = TUI_PAGE_EXTRACT;
 		} else if (strcmp(argv[i], "--core-daemon") == 0) {
 			cfg.core_daemon = 1;
 		} else if (strcmp(argv[i], "--cli") == 0) {
@@ -367,6 +508,22 @@ int main(int argc, char **argv) {
 			if (i + 1 < argc && argv[i + 1][0] != '-') {
 				snprintf(cfg.target_dir, sizeof(cfg.target_dir), "%s", argv[++i]);
 			}
+		} else if (strcmp(argv[i], "--extract") == 0) {
+			extract_mode = 1;
+			if (i + 1 < argc && argv[i + 1][0] != '-') {
+				snprintf(cfg.extract_dir, sizeof(cfg.extract_dir), "%s", argv[++i]);
+			}
+		} else if (strcmp(argv[i], "--extract-format") == 0 && i + 1 < argc) {
+			i++;
+			if (strcmp(argv[i], "split") == 0 || strcmp(argv[i], "redump") == 0) {
+				cfg.extract_opts.format = EXTRACT_FMT_CUE_SPLIT;
+			} else if (strcmp(argv[i], "iso") == 0) {
+				cfg.extract_opts.format = EXTRACT_FMT_ISO;
+			} else {
+				cfg.extract_opts.format = EXTRACT_FMT_CUE_SINGLE;
+			}
+		} else if (strcmp(argv[i], "--delete-chd") == 0) {
+			cfg.extract_opts.delete_chd = 1;
 		} else if (strcmp(argv[i], "--rip") == 0) {
 			rip_mode = 1;
 		} else if (strcmp(argv[i], "--rip-info") == 0) {
@@ -387,9 +544,26 @@ int main(int argc, char **argv) {
 		} else if (strcmp(argv[i], "--eject") == 0) {
 			cfg.rip_eject = 1;
 		} else if (strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--recursive") == 0) {
-			cfg.recursive = 1;
+			cfg.recursive         = 1;
+			cfg.extract_recursive = 1;
 		} else if (strcmp(argv[i], "--no-recursive") == 0) {
-			cfg.recursive = 0;
+			cfg.recursive         = 0;
+			cfg.extract_recursive = 0;
+		} else if (strcmp(argv[i], "--high") == 0) {
+			cfg.opts.high_comp = 1;
+			if (!explicit_level) cfg.opts.zstd_level = 6;
+		} else if (strcmp(argv[i], "--fast") == 0) {
+			cfg.opts.high_comp = 0;
+			if (!explicit_level) cfg.opts.zstd_level = 3;
+		} else if (strcmp(argv[i], "--compression") == 0 && i + 1 < argc) {
+			i++;
+			if (strcmp(argv[i], "fast") == 0 || strcmp(argv[i], "l3") == 0) {
+				cfg.opts.high_comp = 0;
+				if (!explicit_level) cfg.opts.zstd_level = 3;
+			} else {
+				cfg.opts.high_comp = 1;
+				if (!explicit_level) cfg.opts.zstd_level = 6;
+			}
 		} else if (strcmp(argv[i], "--audio") == 0 && i + 1 < argc) {
 			i++;
 			if (strcmp(argv[i], "zstd") == 0 || strcmp(argv[i], "cdzs") == 0) {
@@ -405,18 +579,21 @@ int main(int argc, char **argv) {
 			if (lvl < 1) lvl = 1;
 			if (lvl > 9) lvl = 9;
 			cfg.opts.zstd_level = lvl;
+			explicit_level      = 1;
 		} else if (strcmp(argv[i], "--delete") == 0) {
 			cfg.opts.delete_originals = 1;
 		} else if (strcmp(argv[i], "--delete-existing") == 0) {
 			cfg.opts.delete_if_chd_exists = 1;
 		} else if (strcmp(argv[i], "--overwrite") == 0) {
-			cfg.opts.overwrite = 1;
+			cfg.opts.overwrite         = 1;
+			cfg.extract_opts.overwrite = 1;
 		} else if (strcmp(argv[i], "--no-verify") == 0) {
 			cfg.opts.verify_after = 0;
 		} else if (strcmp(argv[i], "--sw") == 0) {
 			cfg.force_sw = 1;
 		} else if (argv[i][0] != '-') {
 			snprintf(cfg.target_dir, sizeof(cfg.target_dir), "%s", argv[i]);
+			snprintf(cfg.extract_dir, sizeof(cfg.extract_dir), "%s", argv[i]);
 		} else {
 			fprintf(stderr, "Unknown option: %s\n", argv[i]);
 			usage(argv[0]);
@@ -434,9 +611,16 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "ERROR: Failed to initialize accelerator backend\n");
 		return 1;
 	}
+	accel.high_comp = cfg.opts.high_comp;
 
 	if (rip_mode) {
 		int rc = run_rip_cli(&cfg, &accel, name_override, 0, cfg.force_sw);
+		accel_free(&accel);
+		return rc;
+	}
+
+	if (extract_mode) {
+		int rc = run_extract_cli(&cfg, &accel);
 		accel_free(&accel);
 		return rc;
 	}
@@ -454,19 +638,21 @@ int main(int argc, char **argv) {
 	printf("============================================================\n");
 	printf("  MiSTer CHD (cdzs) Converter — CLI Mode\n");
 	printf("  Target    : %s (recursive=%s)\n", cfg.target_dir, cfg.recursive ? "yes" : "no");
-	printf("  Codecs    : cdzs%s | hunk=%u frames | zstd_lvl=%d\n",
+	printf("  Codecs    : cdzs%s | comp=%s | hunk=%u frames | zstd_lvl=%d\n",
 	       cfg.opts.audio_codec == AUDIO_CODEC_FLAC ? ",cdfl" : " (all tracks)",
+	       cfg.opts.high_comp ? "high" : "fast",
 	       cfg.opts.frames_per_hunk, cfg.opts.zstd_level);
 	printf("  Safety    : verify=%s | delete_originals=%s | delete_existing=%s\n",
 	       (cfg.opts.verify_after || cfg.opts.delete_originals) ? "ON" : "OFF",
 	       cfg.opts.delete_originals ? "ON" : "OFF",
 	       cfg.opts.delete_if_chd_exists ? "ON" : "OFF");
 	if (accel.fpga_has_zstd || accel.fpga_has_sha1 || accel.fpga_has_flac) {
-		printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s%s%s)\n",
+		printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s%s%s%s)\n",
 		       accel.fpga_ver_maj, accel.fpga_ver_min, accel.fpga_lanes,
 		       accel.fpga_has_flac ? " + HW FLAC" : "",
 		       accel.fpga_has_sha1 ? " + HW SHA-1/CRC16" : "",
-		       accel.fpga_has_fused ? " + Fused" : "");
+		       accel.fpga_has_fused ? " + Fused" : "",
+		       accel.fpga_has_high_comp ? " + HighComp" : "");
 	} else if (accel.fpga_detected) {
 		printf("  Hardware  : FPGA CHDZ v%u.%u (%s -> ARM SW engine)\n",
 		       accel.fpga_ver_maj, accel.fpga_ver_min,

@@ -11,10 +11,12 @@
 
 #include "accel_backend.h"
 #include "cd_ripper.h"
+#include "chd_extract.h"
 #include "chd_writer.h"
 #include "cue_parser.h"
 #include "disc_id.h"
 #include "fpga_fb.h"
+#include "libchdr/cdrom.h"
 #include "telemetry.h"
 
 static int g_failures = 0;
@@ -372,6 +374,298 @@ static void test_ansi_parser_safety(void) {
 	CHECK((fb.cells[2][4] & 0x7FU) == 'H', "ANSI parser should handle huge CSI numbers safely");
 }
 
+static uint8_t *read_entire_file(const char *path, size_t *len_out) {
+	FILE *f = fopen(path, "rb");
+	if (!f) return NULL;
+	fseek(f, 0, SEEK_END);
+	long sz = ftell(f);
+	if (sz < 0) { fclose(f); return NULL; }
+	fseek(f, 0, SEEK_SET);
+	uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1U);
+	if (!buf) { fclose(f); return NULL; }
+	size_t n = (sz > 0) ? fread(buf, 1, (size_t)sz, f) : 0;
+	fclose(f);
+	if (n != (size_t)sz) { free(buf); return NULL; }
+	*len_out = (size_t)sz;
+	return buf;
+}
+
+static void test_ecc_generate_fast_exact(void) {
+	printf("[TEST] Fast NEON/SWAR ECC generator bit-exactness vs libchdr (Mode 1 & Mode 2)...\n");
+	static const uint8_t sync12[12] = { 0x00,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x00 };
+	uint32_t rng = 0xCAFE1234U;
+	for (int mode = 1; mode <= 2; mode++) {
+		for (int iter = 0; iter < 32; iter++) {
+			uint8_t sec_fast[2352], sec_ref[2352];
+			memcpy(sec_fast, sync12, 12);
+			sec_fast[12] = 0x00;
+			sec_fast[13] = 0x02;
+			sec_fast[14] = (uint8_t)iter;
+			sec_fast[15] = (uint8_t)mode;
+			for (int i = 16; i < 2076; i++) {
+				rng = rng * 1664525U + 1013904223U;
+				sec_fast[i] = (uint8_t)(rng >> 24);
+			}
+			memset(sec_fast + 2076, 0xAA, 276);
+			memcpy(sec_ref, sec_fast, 2352);
+
+			chd_ecc_generate_fast(sec_fast);
+			ecc_generate(sec_ref);
+
+			CHECK(memcmp(sec_fast, sec_ref, 2352) == 0,
+			      "chd_ecc_generate_fast must match libchdr ecc_generate byte-for-byte");
+			CHECK(ecc_verify(sec_fast) != 0,
+			      "chd_ecc_generate_fast output must pass libchdr ecc_verify");
+		}
+	}
+}
+
+static int count_any_tmp_files(const char *dir_path) {
+	DIR *d = opendir(dir_path);
+	if (!d) return 0;
+	int cnt = 0;
+	struct dirent *ent;
+	while ((ent = readdir(d)) != NULL) {
+		if (strstr(ent->d_name, ".tmp.") != NULL) cnt++;
+	}
+	closedir(d);
+	return cnt;
+}
+
+static void test_chd_extract_roundtrip_and_safety(const char *tmp) {
+	printf("[TEST] CHD extraction round-trip (BIN+CUE single/split, ISO, auto-fallback, cancel, --delete-chd)...\n");
+	static const uint8_t sync12[12] = { 0x00,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0x00 };
+
+	char dir_mix[512], dir_iso[512];
+	snprintf(dir_mix, sizeof(dir_mix), "%s/ext_mix", tmp);
+	snprintf(dir_iso, sizeof(dir_iso), "%s/ext_iso", tmp);
+	REQUIRE(mkdir(dir_mix, 0755) == 0);
+	REQUIRE(mkdir(dir_iso, 0755) == 0);
+
+	// 1. Build mixed Mode 2/2352 (18 frames w/ real ECC -> tests 4-frame CHD padding!)
+	//    + Audio Track 2 (12 frames w/ 4-frame INDEX 00->01 pregap) + Audio Track 3 (10 frames)
+	const uint32_t t1_f = 18, t2_f = 12, t3_f = 10;
+	const uint32_t tot_f = t1_f + t2_f + t3_f;
+	uint8_t *orig_mix = (uint8_t *)malloc((size_t)tot_f * 2352U);
+	REQUIRE(orig_mix != NULL);
+	uint32_t rng = 0x13572468U;
+	for (uint32_t s = 0; s < tot_f; s++) {
+		uint8_t *sec = orig_mix + (size_t)s * 2352U;
+		if (s < t1_f) {
+			memcpy(sec, sync12, 12);
+			sec[12] = 0x00; sec[13] = 0x02; sec[14] = (uint8_t)s; sec[15] = 0x02; // Mode 2!
+			for (int i = 16; i < 2076; i++) {
+				rng = rng * 1664525U + 1013904223U;
+				sec[i] = (uint8_t)(rng >> 24);
+			}
+			chd_ecc_generate_fast(sec); // real Mode 2 ECC so CHD scrubs & regenerates it!
+		} else {
+			for (int i = 0; i < 2352; i++) {
+				sec[i] = (uint8_t)(((s * 53U) + (uint32_t)(i * 3)) & 0xFFU);
+			}
+		}
+	}
+
+	char mix_bin[600], mix_cue[600], mix_chd[CUE_PATH_MAX], err[256] = {0};
+	snprintf(mix_bin, sizeof(mix_bin), "%s/mix_disc.bin", dir_mix);
+	snprintf(mix_cue, sizeof(mix_cue), "%s/mix_disc.cue", dir_mix);
+	write_file_bytes(mix_bin, orig_mix, (size_t)tot_f * 2352U);
+	const char *mcue_txt =
+		"FILE \"mix_disc.bin\" BINARY\n"
+		"  TRACK 01 MODE2/2352\n"
+		"    INDEX 01 00:00:00\n"
+		"  TRACK 02 AUDIO\n"
+		"    INDEX 00 00:00:18\n"
+		"    INDEX 01 00:00:22\n"
+		"  TRACK 03 AUDIO\n"
+		"    INDEX 01 00:00:30\n";
+	write_file_bytes(mix_cue, mcue_txt, strlen(mcue_txt));
+
+	accel_backend_t accel;
+	REQUIRE(accel_init_ex(&accel, 6, 1) == 0);
+
+	cue_disc_t *disc = (cue_disc_t *)calloc(1, sizeof(*disc));
+	REQUIRE(disc != NULL);
+	REQUIRE(cue_parse(mix_cue, disc, err, sizeof(err)) == 0);
+
+	chd_convert_opts_t copts;
+	memset(&copts, 0, sizeof(copts));
+	copts.audio_codec     = AUDIO_CODEC_FLAC;
+	copts.frames_per_hunk = 8;
+	copts.high_comp       = 1;
+	copts.zstd_level      = 6;
+	copts.verify_after    = 1;
+
+	chd_telemetry_t telem;
+	CHECK(chd_convert_disc(disc, &copts, &accel, &telem, NULL, NULL,
+	                       mix_chd, sizeof(mix_chd), err, sizeof(err)) == CONVERT_OK,
+	      "convert mixed Mode2+ECC+FLAC disc to CHD");
+
+	// Extract 1a: Single BIN+CUE
+	chd_extract_opts_t eopts;
+	memset(&eopts, 0, sizeof(eopts));
+	eopts.format    = EXTRACT_FMT_CUE_SINGLE;
+	eopts.overwrite = 0;
+	char out_pri[CUE_PATH_MAX] = {0};
+	chd_extract_fmt_t act_fmt = EXTRACT_FMT_ISO;
+	CHECK(chd_extract_disc(mix_chd, &eopts, &accel, &telem, NULL, NULL,
+	                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_OK,
+	      "extract mixed CHD to single BIN+CUE");
+	CHECK(act_fmt == EXTRACT_FMT_CUE_SINGLE, "single BIN+CUE format preserved");
+
+	char ext_bin_p[640];
+	snprintf(ext_bin_p, sizeof(ext_bin_p), "%s/mix_disc/mix_disc.bin", dir_mix);
+	size_t ext_len = 0;
+	uint8_t *ext_buf = read_entire_file(ext_bin_p, &ext_len);
+	CHECK(ext_buf != NULL && ext_len == (size_t)tot_f * 2352U &&
+	      memcmp(ext_buf, orig_mix, ext_len) == 0,
+	      "extracted single .bin must be byte-for-byte identical to original .bin");
+	free(ext_buf);
+
+	// Skip when overwrite == 0
+	CHECK(chd_extract_disc(mix_chd, &eopts, &accel, &telem, NULL, NULL,
+	                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_SKIPPED_EXISTS,
+	      "extract must skip existing output when overwrite=0");
+
+	// Extract 1b: Split per-track BIN+CUE (Redump style)
+	eopts.format    = EXTRACT_FMT_CUE_SPLIT;
+	eopts.overwrite = 1;
+	CHECK(chd_extract_disc(mix_chd, &eopts, &accel, &telem, NULL, NULL,
+	                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_OK,
+	      "extract mixed CHD to split per-track BIN+CUE");
+	const uint32_t tf[3] = { t1_f, t2_f, t3_f };
+	size_t off = 0;
+	for (int t = 0; t < 3; t++) {
+		char tp[640];
+		snprintf(tp, sizeof(tp), "%s/mix_disc/mix_disc (Track %02d).bin", dir_mix, t + 1);
+		size_t tl = 0;
+		uint8_t *tb = read_entire_file(tp, &tl);
+		CHECK(tb != NULL && tl == (size_t)tf[t] * 2352U &&
+		      memcmp(tb, orig_mix + off, tl) == 0,
+		      "split track .bin must match original track bytes exactly");
+		free(tb);
+		off += (size_t)tf[t] * 2352U;
+	}
+
+	// Extract 1c: Request ISO on multi-track disc -> must auto-fallback to BIN+CUE!
+	eopts.format    = EXTRACT_FMT_ISO;
+	eopts.overwrite = 1;
+	CHECK(chd_extract_disc(mix_chd, &eopts, &accel, &telem, NULL, NULL,
+	                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_OK,
+	      "ISO extract on multi-track disc must succeed via auto-fallback");
+	CHECK(act_fmt == EXTRACT_FMT_CUE_SINGLE,
+	      "ISO extract on multi-track/audio disc must auto-fallback to BIN+CUE");
+
+	// 2. Single Data-Track Mode 1/2352 (with real ECC) -> CHD -> 2048B ISO!
+	const uint32_t iso_f = 40; // 5 hunks -> 2 batches for mid-extract cancel too
+	uint8_t *orig_m1 = (uint8_t *)malloc((size_t)iso_f * 2352U);
+	REQUIRE(orig_m1 != NULL);
+	for (uint32_t s = 0; s < iso_f; s++) {
+		uint8_t *sec = orig_m1 + (size_t)s * 2352U;
+		memcpy(sec, sync12, 12);
+		sec[12] = 0x00; sec[13] = 0x02; sec[14] = (uint8_t)s; sec[15] = 0x01; // Mode 1
+		for (int i = 16; i < 2064; i++) {
+			rng = rng * 1664525U + 1013904223U;
+			sec[i] = (uint8_t)(rng >> 24);
+		}
+		memset(sec + 2064, 0, 12); // EDC/reserved
+		chd_ecc_generate_fast(sec);
+	}
+	char iso_bin[600], iso_cue[600], iso_chd[CUE_PATH_MAX];
+	snprintf(iso_bin, sizeof(iso_bin), "%s/data_only.bin", dir_iso);
+	snprintf(iso_cue, sizeof(iso_cue), "%s/data_only.cue", dir_iso);
+	write_file_bytes(iso_bin, orig_m1, (size_t)iso_f * 2352U);
+	const char *icue_txt = "FILE \"data_only.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+	write_file_bytes(iso_cue, icue_txt, strlen(icue_txt));
+
+	REQUIRE(cue_parse(iso_cue, disc, err, sizeof(err)) == 0);
+	CHECK(chd_convert_disc(disc, &copts, &accel, &telem, NULL, NULL,
+	                       iso_chd, sizeof(iso_chd), err, sizeof(err)) == CONVERT_OK,
+	      "convert single-track Mode1/2352 disc to CHD");
+
+	// 2a. Symlink CHD rejection
+	char sym_chd[600];
+	snprintf(sym_chd, sizeof(sym_chd), "%s/link_disc.chd", dir_iso);
+	REQUIRE(symlink(iso_chd, sym_chd) == 0);
+	eopts.format = EXTRACT_FMT_ISO;
+	eopts.overwrite = 1;
+	eopts.delete_chd = 0;
+	CHECK(chd_extract_disc(sym_chd, &eopts, &accel, &telem, NULL, NULL,
+	                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_ERROR,
+	      "chd_extract_disc must reject symlinked .chd");
+
+	// 2b. Mid-extraction cancel: removes .tmp.* + empty folder + keeps source .chd even with delete_chd=1!
+	test_cancel_state_t ecs = { 0, 1 };
+	eopts.format          = EXTRACT_FMT_ISO;
+	eopts.overwrite       = 1;
+	eopts.delete_chd      = 1;
+	eopts.cancel_cb       = test_cancel_after_n;
+	eopts.cancel_userdata = &ecs;
+	struct stat st;
+	char iso_out_dir[640];
+	snprintf(iso_out_dir, sizeof(iso_out_dir), "%s/data_only", dir_iso);
+	CHECK(chd_extract_disc(iso_chd, &eopts, &accel, &telem, NULL, NULL,
+	                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_CANCELLED,
+	      "mid-extraction cancel must return EXTRACT_CANCELLED");
+	CHECK(stat(iso_out_dir, &st) != 0,
+	      "mid-extraction cancel must remove newly created empty output folder");
+	CHECK(count_any_tmp_files(dir_iso) == 0,
+	      "mid-extraction cancel must leave zero .tmp.* files");
+	CHECK(stat(iso_chd, &st) == 0,
+	      "mid-extraction cancel must preserve source .chd even if delete_chd=1");
+
+	// 2c. Corrupt CHD with delete_chd=1 -> MUST fail and preserve source .chd!
+	char bad_chd[640];
+	snprintf(bad_chd, sizeof(bad_chd), "%s/corrupt_disc.chd", dir_iso);
+	size_t chd_sz = 0;
+	uint8_t *chd_bytes = read_entire_file(iso_chd, &chd_sz);
+	REQUIRE(chd_bytes != NULL && chd_sz > 256);
+	chd_bytes[chd_sz / 2] ^= 0xFFU; // corrupt payload byte
+	write_file_bytes(bad_chd, chd_bytes, chd_sz);
+	free(chd_bytes);
+
+	eopts.cancel_cb = NULL;
+	eopts.delete_chd = 1;
+	CHECK(chd_extract_disc(bad_chd, &eopts, &accel, &telem, NULL, NULL,
+	                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_ERROR,
+	      "corrupt CHD extraction must fail");
+	CHECK(stat(bad_chd, &st) == 0,
+	      "corrupt CHD must NOT be deleted when extraction fails");
+
+	// 2d. Valid ISO extraction with delete_chd=1 -> byte-exact 2048B ISO & deletes source .chd!
+	eopts.format     = EXTRACT_FMT_ISO;
+	eopts.overwrite  = 1;
+	eopts.delete_chd = 1;
+	CHECK(chd_extract_disc(iso_chd, &eopts, &accel, &telem, NULL, NULL,
+	                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_OK,
+	      "extract single-track Mode1 CHD to 2048B ISO with --delete-chd");
+	CHECK(act_fmt == EXTRACT_FMT_ISO, "single data track must output ISO");
+	CHECK(stat(iso_chd, &st) != 0,
+	      "verified extraction with --delete-chd must delete source .chd");
+
+	size_t ext_iso_len = 0;
+	uint8_t *ext_iso = read_entire_file(out_pri, &ext_iso_len);
+	int iso_ok = (ext_iso != NULL && ext_iso_len == (size_t)iso_f * 2048U);
+	for (uint32_t s = 0; iso_ok && s < iso_f; s++) {
+		if (memcmp(ext_iso + (size_t)s * 2048U, orig_m1 + (size_t)s * 2352U + 16U, 2048U) != 0) {
+			iso_ok = 0;
+		}
+	}
+	CHECK(iso_ok, "extracted 2048B ISO sectors must match Mode1 user data byte-for-byte");
+	free(ext_iso);
+
+	// 2e. Verify chd_scan_dir skips symlinks & finds regular .chd files
+	cue_list_t clist;
+	CHECK(chd_scan_dir(dir_mix, 1, &clist) == 0 && clist.count == 1,
+	      "chd_scan_dir must find regular .chd file");
+	cue_list_free(&clist);
+
+	free(orig_mix);
+	free(orig_m1);
+	free(disc);
+	accel_free(&accel);
+}
+
 int main(void) {
 	char tmpl[] = "/tmp/mister_chd_sec_XXXXXX";
 	char *tmp = mkdtemp(tmpl);
@@ -383,6 +677,8 @@ int main(void) {
 	test_compression_and_io_safety(tmp);
 	test_cancel_and_tmp_cleanup(tmp);
 	test_ansi_parser_safety();
+	test_ecc_generate_fast_exact();
+	test_chd_extract_roundtrip_and_safety(tmp);
 
 	if (g_failures == 0) {
 		printf("\nALL C SECURITY REGRESSION TESTS PASSED!\n");

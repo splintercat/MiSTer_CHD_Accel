@@ -23,13 +23,15 @@ static void tick(Vzstd_lane *dut) {
 
 static bool run_case(Vzstd_lane *dut, const char *name,
                      const std::vector<uint8_t> &input,
+                     bool high_comp = false,
                      bool verbose = true) {
     const size_t in_len = input.size();
 
     // 1. Load input bytes into lane BRAM
-    dut->start    = 0;
-    dut->in_len   = (uint16_t)in_len;
-    dut->in_wr_en = 0;
+    dut->start     = 0;
+    dut->high_comp = high_comp ? 1 : 0;
+    dut->in_len    = (uint16_t)in_len;
+    dut->in_wr_en  = 0;
     for (size_t i = 0; i < in_len; i++) {
         dut->in_wr_en   = 1;
         dut->in_wr_addr = (uint16_t)i;
@@ -85,11 +87,36 @@ static bool run_case(Vzstd_lane *dut, const char *name,
     if (ZSTD_isError(dret)) {
         std::fprintf(stderr, "[FAIL] %s: ZSTD_decompress ERROR: %s (in=%zu, out=%zu)\n",
                      name, ZSTD_getErrorName(dret), in_len, out_len);
-        std::fprintf(stderr, "  First 32 bytes of HW frame: ");
-        for (size_t i = 0; i < std::min<size_t>(32, out_len); i++) {
+        std::fprintf(stderr, "  First 48 bytes of HW frame: ");
+        for (size_t i = 0; i < std::min<size_t>(48, out_len); i++) {
             std::fprintf(stderr, "%02X ", zframe[i]);
         }
         std::fprintf(stderr, "\n");
+        // Parse block & literals header for instant diagnosis
+        size_t pos = (in_len < 256) ? 6 : 7;
+        uint32_t bh = zframe[pos] | (zframe[pos+1] << 8) | (zframe[pos+2] << 16);
+        uint32_t btype = (bh >> 1) & 3, bsize = bh >> 3;
+        pos += 3;
+        uint8_t l0 = zframe[pos];
+        uint32_t ltype = l0 & 3, lfmt = (l0 >> 2) & 3;
+        std::fprintf(stderr, "  blk: type=%u size=%u (actual=%zu) | lit: type=%u fmt=%u\n",
+                     btype, bsize, out_len - pos, ltype, lfmt);
+        if (ltype == 2) {
+            uint32_t regen = 0, comp = 0, lhdr = 0;
+            if (lfmt <= 1) {
+                uint32_t v = zframe[pos] | (zframe[pos+1] << 8) | (zframe[pos+2] << 16);
+                regen = (v >> 4) & 0x3FF; comp = (v >> 14) & 0x3FF; lhdr = 3;
+            } else if (lfmt == 2) {
+                uint32_t v = zframe[pos] | (zframe[pos+1] << 8) | (zframe[pos+2] << 16) | (zframe[pos+3] << 24);
+                regen = (v >> 4) & 0x3FFF; comp = (v >> 18) & 0x3FFF; lhdr = 4;
+            } else {
+                uint64_t v = zframe[pos] | ((uint64_t)zframe[pos+1]<<8) | ((uint64_t)zframe[pos+2]<<16) |
+                             ((uint64_t)zframe[pos+3]<<24) | ((uint64_t)zframe[pos+4]<<32);
+                regen = (uint32_t)((v >> 4) & 0x3FFFF); comp = (uint32_t)((v >> 22) & 0x3FFFF); lhdr = 5;
+            }
+            uint8_t th = zframe[pos + lhdr];
+            std::fprintf(stderr, "  huf: regen=%u comp=%u lhdr=%u tree_hdr_b0=%u\n", regen, comp, lhdr, th);
+        }
         return false;
     }
     if (dret != in_len) {
@@ -110,14 +137,17 @@ static bool run_case(Vzstd_lane *dut, const char *name,
     if (verbose) {
         std::vector<uint8_t> sw1(ZSTD_compressBound(in_len));
         std::vector<uint8_t> sw3(ZSTD_compressBound(in_len));
+        std::vector<uint8_t> sw6(ZSTD_compressBound(in_len));
         size_t sw1_len = ZSTD_compress(sw1.data(), sw1.size(), input.data(), in_len, 1);
         size_t sw3_len = ZSTD_compress(sw3.data(), sw3.size(), input.data(), in_len, 3);
+        size_t sw6_len = ZSTD_compress(sw6.data(), sw6.size(), input.data(), in_len, 6);
         double mbps = (cycles > 0) ? (((double)in_len / (double)cycles) * 100.0) : 0.0;
         double hw_pct  = (in_len > 0) ? (100.0 * (double)out_len / (double)in_len) : 0.0;
         double sw1_pct = (in_len > 0) ? (100.0 * (double)sw1_len / (double)in_len) : 0.0;
         double sw3_pct = (in_len > 0) ? (100.0 * (double)sw3_len / (double)in_len) : 0.0;
-        std::printf("[PASS] %-28s | in=%5zu -> hw=%5zu (%5.1f%%) | sw1=%5zu (%5.1f%%) | sw3=%5zu (%5.1f%%) | %6llu cyc (%5.1f MB/s)\n",
-                    name, in_len, out_len, hw_pct, sw1_len, sw1_pct, sw3_len, sw3_pct,
+        double sw6_pct = (in_len > 0) ? (100.0 * (double)sw6_len / (double)in_len) : 0.0;
+        std::printf("[PASS] %-28s [%s] | in=%5zu -> hw=%5zu (%5.1f%%) | sw1=%5zu (%5.1f%%) | sw3=%5zu (%5.1f%%) | sw6=%5zu (%5.1f%%) | %6llu cyc (%5.1f MB/s)\n",
+                    name, high_comp ? "HI" : "LO", in_len, out_len, hw_pct, sw1_len, sw1_pct, sw3_len, sw3_pct, sw6_len, sw6_pct,
                     (unsigned long long)cycles, mbps);
     }
     return true;
@@ -132,6 +162,7 @@ int main(int argc, char **argv) {
     dut->in_wr_addr  = 0;
     dut->in_wr_data  = 0;
     dut->start       = 0;
+    dut->high_comp   = 0;
     dut->in_len      = 0;
     dut->out_rd_addr = 0;
     for (int i = 0; i < 4; i++) tick(dut);
@@ -199,7 +230,8 @@ int main(int argc, char **argv) {
             }
             // Bytes 2064..2351 scrubbed zero (ECC cleared)
         }
-        if (!run_case(dut, "psx_mode1_scrubbed_18816B", iso)) return 1;
+        if (!run_case(dut, "psx_mode1_scrubbed_18816B", iso, false)) return 1;
+        if (!run_case(dut, "psx_mode1_scrubbed_18816B", iso, true))  return 1;
     }
 
     // 5. Realistic mixed binary + repeated blocks (similar to ~62% ratio PSX game hunk)
@@ -227,7 +259,37 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        if (!run_case(dut, "psx_mixed_assets_18816B", game)) return 1;
+        if (!run_case(dut, "psx_mixed_assets_18816B", game, false)) return 1;
+        if (!run_case(dut, "psx_mixed_assets_18816B", game, true))  return 1;
+    }
+
+    // 5b. Skewed binary (exercises FSE-64 weights >128 symbols + Huffman-only & 4-stream!)
+    {
+        std::vector<uint8_t> skewed(18816);
+        uint32_t rng = 0x77112233;
+        for (size_t i = 0; i < skewed.size(); i++) {
+            rng = rng * 1664525U + 1013904223U;
+            uint32_t r = (rng >> 24);
+            if (r < 90)       skewed[i] = 0x00;
+            else if (r < 140) skewed[i] = (uint8_t)((rng >> 16) & 0x0F);
+            else if (r < 210) skewed[i] = (uint8_t)(0x40 + ((rng >> 16) & 0x1F));
+            else              skewed[i] = (uint8_t)((rng >> 16) & 0xFF); // all 256 symbols!
+        }
+        if (!run_case(dut, "psx_skewed_256sym_18816B", skewed, false)) return 1;
+        if (!run_case(dut, "psx_skewed_256sym_18816B", skewed, true))  return 1;
+    }
+
+    // 5c. Small ASCII (<128 symbols, exercises Direct 4-bit weights & 1-stream Huffman)
+    {
+        std::vector<uint8_t> ascii(220);
+        uint32_t rng = 0x12344321;
+        const char *alpha = "eeeeeettttaaaaoooiiinnnssshhrrddllccuummwwffggyyppbb";
+        size_t alen = std::strlen(alpha);
+        for (size_t i = 0; i < ascii.size(); i++) {
+            rng = rng * 1664525U + 1013904223U;
+            ascii[i] = (uint8_t)alpha[(rng >> 16) % alen];
+        }
+        if (!run_case(dut, "ascii_1stream_220B", ascii, true)) return 1;
     }
 
     // 6. Stress test: >128 sequences, ll==0 consecutive rep matches, and >4095 match cap
@@ -240,7 +302,8 @@ int main(int argc, char **argv) {
             if (rem < 4) stress[i] = (uint8_t)(0x30 + rem + ((blk & 3) * 16));
             else         stress[i] = (uint8_t)(blk & 0xFF);
         }
-        if (!run_case(dut, "stress_high_nbseq_18816B", stress)) return 1;
+        if (!run_case(dut, "stress_high_nbseq_18816B", stress, false)) return 1;
+        if (!run_case(dut, "stress_high_nbseq_18816B", stress, true))  return 1;
     }
 
     // 7. Generation-tag wraparound test: 35 back-to-back hunks (exercises gen_tag 1..31 -> clear)
@@ -255,7 +318,7 @@ int main(int argc, char **argv) {
                 v[i] = (uint8_t)(rng >> 26);
             }
         }
-        if (!run_case(dut, "gentag_wrap", v, false)) return 1;
+        if (!run_case(dut, "gentag_wrap", v, (iter & 1) != 0, false)) return 1;
     }
     std::printf("[PASS] gentag_wrap_35_hunks         | 35 back-to-back hunks verified (gen_tag 1..31 wrap + clear)\n");
 

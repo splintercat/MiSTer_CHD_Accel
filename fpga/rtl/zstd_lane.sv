@@ -32,6 +32,7 @@ module zstd_lane #(
 
     // Control & status
     input  logic        start,
+    input  logic        high_comp,  // 0 = Fast greedy + Raw lits, 1 = High (Lazy + 3-rep + Huffman lits)
     input  logic [14:0] in_len,
     output logic        busy,
     output logic        done,
@@ -184,11 +185,23 @@ module zstd_lane #(
     logic [14:0] lit_rd_addr;
     logic [7:0]  lit_rd_q;
 
+    // Huffman literal encoder submodule signals (3 M10Ks per lane!)
+    logic        huf_start;
+    logic [14:0] huf_lit_rd_addr;
+    logic        huf_out_wr_en;
+    logic [14:0] huf_out_wr_addr;
+    logic [7:0]  huf_out_wr_data;
+    logic        huf_done;
+    logic        huf_ok;
+    logic [14:0] huf_out_end;
+
+    wire [14:0] lit_rd_addr_mux = (state == ST_HUF_RUN) ? huf_lit_rd_addr : lit_rd_addr;
+
     always_ff @(posedge clk) begin
         if (lit_wr_en) begin
             lit_mem[lit_wr_addr] <= lit_wr_data;
         end
-        lit_rd_q <= lit_mem[lit_rd_addr];
+        lit_rd_q <= lit_mem[lit_rd_addr_mux];
     end
 
     // 3. Output Zstd frame buffer (Port A internal write, Port B external read)
@@ -199,14 +212,34 @@ module zstd_lane #(
     logic [14:0] out_wr_addr;
     logic [7:0]  out_wr_data;
 
+    wire        out_wr_en_mux   = (state == ST_HUF_RUN) ? huf_out_wr_en   : out_wr_en;
+    wire [14:0] out_wr_addr_mux = (state == ST_HUF_RUN) ? huf_out_wr_addr : out_wr_addr;
+    wire [7:0]  out_wr_data_mux = (state == ST_HUF_RUN) ? huf_out_wr_data : out_wr_data;
+
     always_ff @(posedge clk) begin
-        if (out_wr_en) begin
-            out_mem[out_wr_addr] <= out_wr_data;
+        if (out_wr_en_mux) begin
+            out_mem[out_wr_addr_mux] <= out_wr_data_mux;
         end
     end
     always_ff @(posedge clk) begin
         out_rd_data <= out_mem[out_rd_addr];
     end
+
+    zstd_huf_enc u_huf (
+        .clk         (clk),
+        .rst_n       (rst_n),
+        .start       (huf_start),
+        .total_lits  (total_lits),
+        .out_base    (blk_body_start),
+        .lit_rd_addr (huf_lit_rd_addr),
+        .lit_rd_data (lit_rd_q),
+        .out_wr_en   (huf_out_wr_en),
+        .out_wr_addr (huf_out_wr_addr),
+        .out_wr_data (huf_out_wr_data),
+        .done        (huf_done),
+        .ok          (huf_ok),
+        .out_end     (huf_out_end)
+    );
 
     // 4. 2-Way Set-Associative MRU Hash Table (2 x 2048 x 20-bit = {gen[4:0], pos[14:0]})
     (* ramstyle = "M10K" *) logic [19:0] hash_mem0 [0:2047];
@@ -261,6 +294,7 @@ module zstd_lane #(
         ST_LZ_CAND_INIT   = 6'd7,
         ST_LZ_CAND_CMP    = 6'd8,
         ST_LZ_CAND_NEXT   = 6'd9,
+        ST_LZ_CAND_PICK   = 6'd39,
         ST_LZ_EMIT_SEQ    = 6'd10,
         ST_LZ_TAIL_RD     = 6'd11,
         ST_LZ_TAIL_CPY    = 6'd12,
@@ -272,6 +306,7 @@ module zstd_lane #(
         ST_RLE_BLK_BODY   = 6'd14,
 
         // Compressed Block: Literals Section
+        ST_HUF_RUN        = 6'd38,
         ST_LIT_HDR        = 6'd15,
         ST_LIT_CPY_RD     = 6'd16,
         ST_LIT_CPY        = 6'd17,
@@ -309,6 +344,7 @@ module zstd_lane #(
     // Working Registers
     // =========================================================================
     logic [14:0] len_reg;
+    logic        high_comp_reg;
     logic [4:0]  gen_tag;          // 1..31; 0 triggers one-time full hash_mem clear
     logic [10:0] clear_idx;
     logic        hash_inited;
@@ -329,18 +365,29 @@ module zstd_lane #(
     logic [7:0]  win0, win1, win2, win3;
     logic [2:0]  win_load_cnt;
 
-    // Repeat offsets
+    // Repeat offsets & pre-registered candidates (pipelined across ST_LZ_HASH_CALC -> ST_LZ_HASH_RD)
     logic [14:0] rep1, rep2, rep3;
+    logic [14:0] rep_a_off_r, rep_b_off_r, rep_c_off_r;
+    logic [14:0] rep_a_pos_r, rep_b_pos_r, rep_c_pos_r;
+    logic        rep_a_valid_r, rep_b_valid_r, rep_c_valid_r;
 
-    // Candidate matching (try up to 3 candidates: rep, hash way0, hash way1)
+    // Candidate matching (up to 5 candidates in High mode: rep_a, rep_b, rep_c, way0, way1)
     logic [10:0] cur_hash;
     logic [19:0] saved_q0, saved_q1;
-    logic [1:0]  cand_stage;       // 0=rep, 1=way0, 2=way1
+    logic [2:0]  cand_stage;       // 0=rep_a, 1=rep_b, 2=rep_c, 3=way0, 4=way1
     logic [14:0] cand_pos;
     logic [14:0] cand_len;
     logic [14:0] best_len;
     logic [14:0] best_offset;
+    logic        best_is_rep;
     logic        cand_is_rep;
+
+    // 1-step lazy matching lookahead (active only in high_comp_reg mode)
+    logic        lazy_active;
+    logic [14:0] lazy_len;
+    logic [14:0] lazy_off;
+    logic        lazy_is_rep;
+    logic [7:0]  lazy_lit;
 
     // Output assembly registers
     logic [14:0] out_pos;
@@ -455,18 +502,8 @@ module zstd_lane #(
     wire [15:0] cur_blk_bytes = {1'b0, out_pos} - {1'b0, blk_body_start};
     wire        comp_overflow = (cur_blk_bytes >= {1'b0, len_reg});
 
-    // Helper: next repeat-offset candidate for current ip & cur_lit_len
-    logic        rep_cand_valid;
-    logic [14:0] rep_cand_off;
-    always_comb begin
-        if (cur_lit_len > 15'd0) begin
-            rep_cand_off   = rep1;
-            rep_cand_valid = (rep1 >= 15'd1) && (ip >= rep1);
-        end else begin
-            rep_cand_off   = rep2;
-            rep_cand_valid = (rep2 >= 15'd1) && (ip >= rep2);
-        end
-    end
+    // Helper: effective litLength > 0 (evaluated in ST_LZ_HASH_CALC to register rep_*_off_r)
+    wire         eff_ll_gt0 = (cur_lit_len > 15'd0) || lazy_active;
 
     // Helper: calculate offBase and updated rep1/2/3 for (best_offset, cur_lit_len)
     logic [15:0] calc_off_base;
@@ -521,13 +558,20 @@ module zstd_lane #(
     end
 
     // Combinational helpers for Quartus 17.0.2 compatibility (no local decls in always_ff)
-    wire [15:0] fcs16_val    = {1'b0, len_reg} - 16'd256;
-    wire [1:0]  lit_blk_type = (total_lits >= 15'd2 && lit_all_same) ? 2'b01 : 2'b00;
+    wire [15:0] fcs16_val     = {1'b0, len_reg} - 16'd256;
+    wire [1:0]  lit_blk_type  = (total_lits >= 15'd2 && lit_all_same) ? 2'b01 : 2'b00;
+    wire        try_huf_lits  = high_comp_reg && (total_lits >= 15'd64) && !lit_all_same;
+    wire [14:0] early_cap     = high_comp_reg ? 15'd64 : 15'd16;
     wire        cand_beats_best =
-        (cand_is_rep  && cand_len >= 15'd3 && cand_len > best_len) ||
-        (!cand_is_rep && cand_len >= 15'd4 && cand_len > best_len);
-    wire [14:0] eff_best_len = cand_beats_best ? cand_len : best_len;
-    wire [4:0]  fse_of_nb    = fse_of_code[4:0];
+        (cand_is_rep  && cand_len >= 15'd3 &&
+         ((cand_len > best_len) || (high_comp_reg && cand_len == best_len && !best_is_rep))) ||
+        (!cand_is_rep && cand_len >= 15'd4 &&
+         (cand_len > (best_len + ((high_comp_reg && best_is_rep) ? 15'd1 : 15'd0))));
+    // Registered-input lazy check (evaluated in ST_LZ_CAND_PICK after best_len is registered!)
+    wire        new_beats_lazy  =
+        (best_len >= (lazy_len + 15'd2)) ||
+        (best_len >= (lazy_len + 15'd1) && best_is_rep && !lazy_is_rep);
+    wire [4:0]  fse_of_nb     = fse_of_code[4:0];
     state_t     next_after_of_st;
     assign      next_after_of_st = (fse_seq_idx == 12'd0) ? ST_FSE_FLUSH_ML : ST_FSE_RD;
 
@@ -541,6 +585,8 @@ module zstd_lane #(
             done            <= 1'b0;
             out_len         <= 16'd0;
             len_reg         <= 15'd0;
+            high_comp_reg   <= 1'b0;
+            huf_start       <= 1'b0;
             gen_tag         <= 5'd0;
             clear_idx       <= 11'd0;
             hash_inited     <= 1'b0;
@@ -562,15 +608,30 @@ module zstd_lane #(
             rep1            <= 15'd1;
             rep2            <= 15'd4;
             rep3            <= 15'd8;
+            rep_a_off_r     <= 15'd0;
+            rep_b_off_r     <= 15'd0;
+            rep_c_off_r     <= 15'd0;
+            rep_a_pos_r     <= 15'd0;
+            rep_b_pos_r     <= 15'd0;
+            rep_c_pos_r     <= 15'd0;
+            rep_a_valid_r   <= 1'b0;
+            rep_b_valid_r   <= 1'b0;
+            rep_c_valid_r   <= 1'b0;
             cur_hash        <= 11'd0;
             saved_q0        <= 20'd0;
             saved_q1        <= 20'd0;
-            cand_stage      <= 2'd0;
+            cand_stage      <= 3'd0;
             cand_pos        <= 15'd0;
             cand_len        <= 15'd0;
             best_len        <= 15'd0;
             best_offset     <= 15'd0;
+            best_is_rep     <= 1'b0;
             cand_is_rep     <= 1'b0;
+            lazy_active     <= 1'b0;
+            lazy_len        <= 15'd0;
+            lazy_off        <= 15'd0;
+            lazy_is_rep     <= 1'b0;
+            lazy_lit        <= 8'd0;
 
             out_pos         <= 15'd0;
             blk_hdr_pos     <= 15'd0;
@@ -616,6 +677,7 @@ module zstd_lane #(
             out_wr_en  <= 1'b0;
             hash_wr_en <= 1'b0;
             seq_wr_en  <= 1'b0;
+            huf_start  <= 1'b0;
 
             // -----------------------------------------------------------------
             // Shared 1-byte/cycle Bitstream Drainer (runs whenever draining==1)
@@ -652,6 +714,8 @@ module zstd_lane #(
                         if (start) begin
                             done          <= 1'b0;
                             len_reg       <= in_len;
+                            high_comp_reg <= high_comp;
+                            lazy_active   <= 1'b0;
                             scan_idx      <= 15'd0;
                             ip            <= 15'd0;
                             cur_lit_len   <= 15'd0;
@@ -746,6 +810,10 @@ module zstd_lane #(
                     // ---------------------------------------------------------
                     ST_LZ_WIN_LOAD: begin
                         if (win_load_cnt == 3'd5) begin
+                            // Perform 1-byte window shift here (breaks hash_mem -> win0..2 DSP path!)
+                            win0         <= win1;
+                            win1         <= win2;
+                            win2         <= win3;
                             win_load_cnt <= 3'd4;
                         end else begin
                             if (win_load_cnt == 3'd1) win0 <= in_a_q;
@@ -761,18 +829,37 @@ module zstd_lane #(
                     end
 
                     // ---------------------------------------------------------
-                    // Register 4-byte Knuth hash (breaks DSP -> M10K path!)
+                    // Register 4-byte Knuth hash & Stage-1 repeat-offset values
+                    // (breaks DSP -> M10K path and cur_lit_len -> win0 path!)
                     // ---------------------------------------------------------
                     ST_LZ_HASH_CALC: begin
                         cur_hash <= win_hash;
+                        if (eff_ll_gt0) begin
+                            rep_a_off_r <= rep1;
+                            rep_b_off_r <= rep2;
+                            rep_c_off_r <= rep3;
+                        end else begin
+                            rep_a_off_r <= rep2;
+                            rep_b_off_r <= rep3;
+                            rep_c_off_r <= (rep1 > 15'd1) ? (rep1 - 15'd1) : 15'd0;
+                        end
                         state    <= ST_LZ_HASH_RD;
                     end
 
                     // ---------------------------------------------------------
-                    // Issue hash lookup for registered cur_hash
+                    // Issue hash lookup for registered cur_hash & Stage-2 rep checks
                     // ---------------------------------------------------------
                     ST_LZ_HASH_RD: begin
-                        state    <= ST_LZ_HASH_DECIDE;
+                        rep_a_valid_r <= (rep_a_off_r >= 15'd1) && (ip >= rep_a_off_r);
+                        rep_b_valid_r <= high_comp_reg && (rep_b_off_r >= 15'd1) &&
+                                         (ip >= rep_b_off_r) && (rep_b_off_r != rep_a_off_r);
+                        rep_c_valid_r <= high_comp_reg && (rep_c_off_r >= 15'd1) &&
+                                         (ip >= rep_c_off_r) && (rep_c_off_r != rep_a_off_r) &&
+                                         (rep_c_off_r != rep_b_off_r);
+                        rep_a_pos_r   <= ip - rep_a_off_r;
+                        rep_b_pos_r   <= ip - rep_b_off_r;
+                        rep_c_pos_r   <= ip - rep_c_off_r;
+                        state         <= ST_LZ_HASH_DECIDE;
                     end
 
                     // ---------------------------------------------------------
@@ -789,26 +876,46 @@ module zstd_lane #(
 
                         best_len     <= 15'd0;
                         best_offset  <= 15'd0;
+                        best_is_rep  <= 1'b0;
 
-                        // Candidate 0: Repeat offset (rep1 if cur_lit_len>0 else rep2)
-                        if (rep_cand_valid) begin
-                            cand_stage  <= 2'd0;
-                            cand_pos    <= ip - rep_cand_off;
+                        // Candidate 0..4: rep_a, rep_b, rep_c (high_comp), hash way0, hash way1
+                        if (rep_a_valid_r) begin
+                            cand_stage  <= 3'd0;
+                            cand_pos    <= rep_a_pos_r;
+                            cand_len    <= 15'd0;
+                            cand_is_rep <= 1'b1;
+                            state       <= ST_LZ_CAND_INIT;
+                        end else if (rep_b_valid_r) begin
+                            cand_stage  <= 3'd1;
+                            cand_pos    <= rep_b_pos_r;
+                            cand_len    <= 15'd0;
+                            cand_is_rep <= 1'b1;
+                            state       <= ST_LZ_CAND_INIT;
+                        end else if (rep_c_valid_r) begin
+                            cand_stage  <= 3'd2;
+                            cand_pos    <= rep_c_pos_r;
                             cand_len    <= 15'd0;
                             cand_is_rep <= 1'b1;
                             state       <= ST_LZ_CAND_INIT;
                         end else if (hash_q0[19:15] == gen_tag && hash_q0[14:0] < ip) begin
-                            cand_stage  <= 2'd1;
+                            cand_stage  <= 3'd3;
                             cand_pos    <= hash_q0[14:0];
                             cand_len    <= 15'd0;
                             cand_is_rep <= 1'b0;
                             state       <= ST_LZ_CAND_INIT;
                         end else if (hash_q1[19:15] == gen_tag && hash_q1[14:0] < ip) begin
-                            cand_stage  <= 2'd2;
+                            cand_stage  <= 3'd4;
                             cand_pos    <= hash_q1[14:0];
                             cand_len    <= 15'd0;
                             cand_is_rep <= 1'b0;
                             state       <= ST_LZ_CAND_INIT;
+                        end else if (lazy_active) begin
+                            // Lazy probe at ip+1 found no candidates -> commit saved match at ip-1!
+                            ip          <= ip - 15'd1;
+                            best_len    <= lazy_len;
+                            best_offset <= lazy_off;
+                            lazy_active <= 1'b0;
+                            state       <= ST_LZ_EMIT_SEQ;
                         end else begin
                             // No candidates -> emit win0 as literal & advance ip by 1
                             lit_wr_en   <= 1'b1;
@@ -826,10 +933,7 @@ module zstd_lane #(
                             if (ip + 15'd5 <= len_reg) begin
                                 // Advance 1 byte using window shift + 1 BRAM read (load only win3!)
                                 ip           <= ip + 15'd1;
-                                win0         <= win1;
-                                win1         <= win2;
-                                win2         <= win3;
-                                win_load_cnt <= 3'd5; // reads ip_new + 3 into win3!
+                                win_load_cnt <= 3'd5; // shifts win0..2 & reads ip_new + 3 into win3!
                                 state        <= ST_LZ_WIN_LOAD;
                             end else begin
                                 ip    <= ip + 15'd1;
@@ -863,25 +967,77 @@ module zstd_lane #(
                         if (cand_beats_best) begin
                             best_len    <= cand_len;
                             best_offset <= ip - cand_pos;
+                            best_is_rep <= cand_is_rep;
                         end
+                        state <= ST_LZ_CAND_PICK;
+                    end
 
-                        if (cand_stage == 2'd0 && eff_best_len < 15'd16 &&
-                            saved_q0[19:15] == gen_tag && saved_q0[14:0] < ip) begin
-                            cand_stage  <= 2'd1;
+                    ST_LZ_CAND_PICK: begin
+                        if (cand_stage < 3'd1 && best_len < early_cap && rep_b_valid_r) begin
+                            cand_stage  <= 3'd1;
+                            cand_pos    <= rep_b_pos_r;
+                            cand_len    <= 15'd0;
+                            cand_is_rep <= 1'b1;
+                            state       <= ST_LZ_CAND_INIT;
+                        end else if (cand_stage < 3'd2 && best_len < early_cap && rep_c_valid_r) begin
+                            cand_stage  <= 3'd2;
+                            cand_pos    <= rep_c_pos_r;
+                            cand_len    <= 15'd0;
+                            cand_is_rep <= 1'b1;
+                            state       <= ST_LZ_CAND_INIT;
+                        end else if (cand_stage < 3'd3 && best_len < early_cap &&
+                                     saved_q0[19:15] == gen_tag && saved_q0[14:0] < ip) begin
+                            cand_stage  <= 3'd3;
                             cand_pos    <= saved_q0[14:0];
                             cand_len    <= 15'd0;
                             cand_is_rep <= 1'b0;
                             state       <= ST_LZ_CAND_INIT;
-                        end else if (cand_stage < 2'd2 && eff_best_len < 15'd16 &&
+                        end else if (cand_stage < 3'd4 && best_len < early_cap &&
                                      saved_q1[19:15] == gen_tag && saved_q1[14:0] < ip &&
                                      saved_q1[14:0] != saved_q0[14:0]) begin
-                            cand_stage  <= 2'd2;
+                            cand_stage  <= 3'd4;
                             cand_pos    <= saved_q1[14:0];
                             cand_len    <= 15'd0;
                             cand_is_rep <= 1'b0;
                             state       <= ST_LZ_CAND_INIT;
-                        end else if (eff_best_len >= 15'd3) begin
-                            state <= ST_LZ_EMIT_SEQ;
+                        end else if (lazy_active) begin
+                            if (best_len >= 15'd3 && new_beats_lazy) begin
+                                // Match at ip+1 beats saved match -> emit lazy_lit & take new match!
+                                lit_wr_en   <= 1'b1;
+                                lit_wr_addr <= total_lits;
+                                lit_wr_data <= lazy_lit;
+                                if (total_lits == 15'd0) begin
+                                    lit_first_byte <= lazy_lit;
+                                    lit_all_same   <= 1'b1;
+                                end else if (lazy_lit != lit_first_byte) begin
+                                    lit_all_same   <= 1'b0;
+                                end
+                                total_lits  <= total_lits + 15'd1;
+                                cur_lit_len <= cur_lit_len + 15'd1;
+                                lazy_active <= 1'b0;
+                                state       <= ST_LZ_EMIT_SEQ;
+                            end else begin
+                                // Saved match at ip-1 wins -> restore ip-1 & emit saved match!
+                                ip          <= ip - 15'd1;
+                                best_len    <= lazy_len;
+                                best_offset <= lazy_off;
+                                lazy_active <= 1'b0;
+                                state       <= ST_LZ_EMIT_SEQ;
+                            end
+                        end else if (best_len >= 15'd3) begin
+                            if (high_comp_reg && best_len < 15'd32 && (ip + 15'd5 <= len_reg)) begin
+                                // Lazy lookahead: save match at ip and check ip+1 for a longer match!
+                                lazy_active  <= 1'b1;
+                                lazy_len     <= best_len;
+                                lazy_off     <= best_offset;
+                                lazy_is_rep  <= best_is_rep;
+                                lazy_lit     <= win0;
+                                ip           <= ip + 15'd1;
+                                win_load_cnt <= 3'd5;
+                                state        <= ST_LZ_WIN_LOAD;
+                            end else begin
+                                state <= ST_LZ_EMIT_SEQ;
+                            end
                         end else begin
                             // No match found -> emit win0 as literal & advance 1 byte
                             lit_wr_en   <= 1'b1;
@@ -898,9 +1054,6 @@ module zstd_lane #(
 
                             if (ip + 15'd5 <= len_reg) begin
                                 ip           <= ip + 15'd1;
-                                win0         <= win1;
-                                win1         <= win2;
-                                win2         <= win3;
                                 win_load_cnt <= 3'd5;
                                 state        <= ST_LZ_WIN_LOAD;
                             end else begin
@@ -1000,7 +1153,7 @@ module zstd_lane #(
                                 // Block Header Byte 0: {blk_size[4:0], blk_type[1:0], last=1}
                                 if (use_rle_block) begin
                                     out_wr_data <= {len_reg[4:0], 2'b01, 1'b1};
-                                end else if (nb_seq == 12'd0) begin
+                                end else if (nb_seq == 12'd0 && !try_huf_lits) begin
                                     out_wr_data <= {len_reg[4:0], 2'b00, 1'b1};
                                 end else begin
                                     out_wr_data <= 8'h00; // placeholder; backpatched in ST_BLK_FINISH
@@ -1008,16 +1161,19 @@ module zstd_lane #(
                                 hdr_step <= 4'd8;
                             end
                             4'd8: begin
-                                out_wr_data <= (use_rle_block || nb_seq == 12'd0) ? len_reg[12:5] : 8'h00;
+                                out_wr_data <= (use_rle_block || (nb_seq == 12'd0 && !try_huf_lits)) ? len_reg[12:5] : 8'h00;
                                 hdr_step    <= 4'd9;
                             end
                             default: begin // 4'd9: Block Header Byte 2
-                                out_wr_data    <= (use_rle_block || nb_seq == 12'd0) ? {6'd0, len_reg[14:13]} : 8'h00;
+                                out_wr_data    <= (use_rle_block || (nb_seq == 12'd0 && !try_huf_lits)) ? {6'd0, len_reg[14:13]} : 8'h00;
                                 blk_body_start <= out_pos + 15'd1;
                                 hdr_step       <= 4'd0;
                                 cpy_idx        <= 15'd0;
                                 if (use_rle_block) begin
                                     state <= ST_RLE_BLK_BODY;
+                                end else if (try_huf_lits) begin
+                                    huf_start <= 1'b1;
+                                    state     <= ST_HUF_RUN;
                                 end else if (nb_seq == 12'd0) begin
                                     state <= (len_reg == 15'd0) ? ST_DONE : ST_RAW_CPY_RD;
                                 end else begin
@@ -1025,6 +1181,26 @@ module zstd_lane #(
                                 end
                             end
                         endcase
+                    end
+
+                    // ---------------------------------------------------------
+                    // Compressed Block: RFC 8878 Canonical Huffman Literals
+                    // ---------------------------------------------------------
+                    ST_HUF_RUN: begin
+                        if (huf_done) begin
+                            hdr_step <= 4'd0;
+                            if (huf_ok) begin
+                                out_pos <= huf_out_end;
+                                state   <= ST_SEQ_HDR;
+                            end else begin
+                                out_pos <= blk_body_start;
+                                if (nb_seq == 12'd0) begin
+                                    state <= ST_RAW_HDR;
+                                end else begin
+                                    state <= ST_LIT_HDR;
+                                end
+                            end
+                        end
                     end
 
                     // ---------------------------------------------------------
@@ -1127,7 +1303,12 @@ module zstd_lane #(
                             out_wr_addr <= out_pos;
                             out_pos     <= out_pos + 15'd1;
 
-                            if (nb_seq < 12'd128) begin
+                            if (nb_seq == 12'd0) begin
+                                // Huffman-only compressed block: 1 byte Number_of_Sequences = 0
+                                out_wr_data <= 8'h00;
+                                hdr_step    <= 4'd0;
+                                state       <= ST_BLK_FINISH;
+                            end else if (nb_seq < 12'd128) begin
                                 if (hdr_step == 4'd0) begin
                                     out_wr_data <= {1'b0, nb_seq[6:0]};
                                     hdr_step    <= 4'd1;

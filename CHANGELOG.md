@@ -4,6 +4,32 @@ All notable changes to `mister-chd-accel` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.8] - 2026-11-30
+
+### Added
+
+- **Cyclone V FPGA `v1.8` Huffman-coded Zstd literals, 1-step lazy matching, and High/Fast compression mode (`fpga/rtl/zstd_huf_enc.sv`, `fpga/rtl/zstd_lane.sv`, `fpga/rtl/chd_accel_dma.sv`, `fpga/chd_accel.sv`, `fpga/files.qip`, `sim/tb_zstd_lane.cpp`, `sim/tb_accel_dma.cpp`)**:
+  - Added `zstd_huf_enc.sv` (3 M10Ks/lane, instantiated across all 4 parallel Zstd lanes): full RFC 8878 canonical Huffman literal encoder with 4-pass 4-bit radix sort, 2-queue optimal tree construction, exact `maxBits <= 11` Kraft repair, both FSE-64 (`tableLog=6`) and Direct 4-bit weight headers, automatic 4-stream (for fast ARM 4X gameplay decode on SuperStation One) and 1-stream selection, and automatic Raw/RLE literal fallback whenever literals are incompressible.
+  - Upgraded `zstd_lane.sv` with a `high_comp` mode (`CAPS_ZSTD_HIGH_COMP = 0x40`, `CAPS_FLAGS = 0x7F`) adding 3-repeat-offset checking (`rep1`/`rep2`/`rep3` + `litLength == 0` RFC 8878 special rule), 1-step lazy match lookahead, and Huffman literal encoding while preserving the original fast path (`high_comp = 0`).
+  - Pipelined `zstd_huf_enc.sv`, `zstd_lane.sv`, and `flac_enc.sv` (`S_P2_DEC_MUX`) to close 100 MHz timing cleanly on Cyclone V SE (`5CSEBA6U23I7`): `33,474 / 41,910 ALMs (80%)`, `484 / 553 M10Ks (88%)`, `35 / 112 DSPs (31%)`, `+0.300 ns` setup slack (`TNS = 0.000`, `103.09 MHz` Fmax).
+  - Wired `high_comp` through `CMD_ZSTD_BATCH` (`arg1[4]`) and `CMD_ZSTD_SHA_BATCH` (`arg0[28]`), and added High (default) vs. Fast compression selection across CLI (`--high`, `--fast`, `--compression high|fast`), TUI (Ripper & Converter pages), and Core OSD (`O[15]`).
+- **Hardware-accelerated CHD decompression/extraction to `.cue`/`.bin` or `.iso` (`sw/src/chd_extract.h`, `sw/src/chd_extract.c`, `sw/src/accel_backend.h`, `sw/src/accel_backend.c`, `sw/src/tui.h`, `sw/src/tui.c`, `sw/src/main.c`, `sw/scripts/chd_converter.sh`, `sw/scripts/chd_ripper.sh`, `sw/CMakeLists.txt`)**:
+  - Added full CHD v3–v5 extraction (`cdzs`, `cdfl`, `cdzl`, `cdlz`, etc.) into per-disc sibling folders (`<chd_dir>/<disc_name>/`) supporting three output layouts: single `.bin` + `.cue` (default), split per-track Redump `.bin` + `.cue` (`split`), and 2048-byte `.iso` (`iso`, with automatic fallback to single `.bin` + `.cue` on multi-track or audio discs).
+  - Implemented a triple-overlapped extraction pipeline combining dual-core ARMv7 NEON hunk decoding + `chd_ecc_generate_fast()` + `chd_byteswap_cdda_sector()`, overlapped FPGA HW SHA-1 + 4× simultaneous HW CRC-16 (`accel_sha1_update_submit_crc()`/`collect_crc()`), and a 16 MiB async raw-FD output writer, with seamless `--sw` software fallback.
+  - Added atomic temp-file creation (`O_EXCL | O_NOFOLLOW` `.tmp.XXXXXXXX`), complete `.tmp.*` and empty-folder cleanup on error or live cancellation (`B`/`Esc`/`Q`, Core OSD cancel, or `SIGINT`/`SIGTERM`), and optional `--delete-chd` that deletes source `.chd` files only after verified `rawsha1` match.
+  - Expanded MiSTer Core OSD to 24-bit (`O[15]` Compression, `P3: Extract CHD -> CUE/ISO` sub-menu `P3O[17:16]` Source, `P3O[19:18]` Format, `P3O[20]` Delete Source CHD, `P3R[21]` Start Extract; sticky trigger bit `ACCEL_OSD_TRIG_EXTRACT = 0x08`, `CMD_WRITE_OSD` mask `0x00DFAEFE`), added `[3] CHD Extractor` (`TUI_PAGE_EXTRACT`) to the HDMI/TUI menu, and added CLI flags `--extract`, `--extract-format bin|split|iso`, `--delete-chd`, and `--ui-extract`.
+- **Extraction & ECC regression test coverage (`sw/tests/test_security.c`)**:
+  - Added `test_ecc_generate_fast_exact()` verifying NEON/SWAR Mode 1 & Mode 2 ECC generation byte-for-byte against `libchdr` across 64 randomized sectors.
+  - Added `test_chd_extract_roundtrip_and_safety()` covering mixed Mode 2+ECC+Audio FLAC CHD extraction (single, split, and ISO auto-fallback), single-track Mode 1 `.iso` extraction, symlink `.chd` rejection, mid-extraction cancel cleanup, corrupt `.chd` preservation, and verified-only `--delete-chd`.
+
+### Changed
+
+- **Accelerated post-conversion `VERIFYING` & DDR3 burst copy (`sw/src/chd_extract.c`, `sw/src/chd_writer.c`, `sw/src/accel_backend.c`)**:
+  - Replaced the single-threaded `libchdr` verification loop in `verify_chd_file()` with `chd_fast_verify_file()`, using `chd_set_cache_budget()` (2 MiB sequential read-ahead), direct v5 `cdzs` 4 MiB prefetch + dual-core ARM NEON Zstd/ECC verification, and overlapped FPGA HW SHA-1 + 4× HW CRC-16 validation.
+  - Added ARMv7 `pld [%[s], #64]` cache prefetching to `ddr_copy_to()` to reduce DDR3 write stall overhead during fused DMA batches.
+- **Version bump to `1.8` (`Makefile`, `fpga/chd_accel.sv`, `fpga/rtl/chd_accel_dma.sv`, `sw/src/main.c`, `sw/src/chd_probe.c`, `sw/scripts/chd_converter.sh`, `sw/scripts/chd_lookup.py`, `README.md`)**:
+  - Updated release version, FPGA hardware version (`v1.8`), `chd_probe` capability flags (`[FUSED]`, `[HIGH-COMP]`), `--version` banners, GnuDB/HTTP user-agent strings, and README documentation.
+
 ## [1.7] - 2026-11-29
 
 ### Added

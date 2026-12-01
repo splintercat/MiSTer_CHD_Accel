@@ -65,6 +65,7 @@ test_zstd_lane: $(ZSTD_LIB)
 		-CFLAGS "-O2 -I$(CURDIR)/$(ZSTD_DIR)" \
 		-LDFLAGS "$(CURDIR)/$(ZSTD_LIB)" \
 		$(RTL_DIR)/zstd_in_ram.sv \
+		$(RTL_DIR)/zstd_huf_enc.sv \
 		$(RTL_DIR)/zstd_lane.sv \
 		$(CURDIR)/tb_zstd_lane.cpp
 	$(MAKE) -C $(OBJ_DIR)/zstd_lane -f Vzstd_lane.mk Vzstd_lane
@@ -93,6 +94,7 @@ test_accel_dma: $(ZSTD_LIB)
 		-CFLAGS "-O2 -I$(CURDIR)/$(ZSTD_DIR) -I$(CURDIR)/$(SW_DIR)/third_party/libchdr/include" \
 		-LDFLAGS "$(CURDIR)/$(ZSTD_LIB)" \
 		$(RTL_DIR)/zstd_in_ram.sv \
+		$(RTL_DIR)/zstd_huf_enc.sv \
 		$(RTL_DIR)/zstd_lane.sv \
 		$(RTL_DIR)/flac_enc.sv \
 		$(RTL_DIR)/sha1_stream.sv \

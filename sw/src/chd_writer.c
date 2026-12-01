@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "chd_writer.h"
+#include "chd_extract.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -28,7 +29,9 @@
 // ============================================================================
 
 #define CHD_V5_HEADER_LEN    124U
+#ifndef CHD_MDFLAGS_CHECKSUM
 #define CHD_MDFLAGS_CHECKSUM 0x01U
+#endif
 
 enum {
 	COMP_TYPE_0     = 0,
@@ -1482,15 +1485,6 @@ static int compute_overall_sha1(const uint8_t rawsha1[20],
 // Full libchdr Read-Back Verification (overlapped with FPGA HW SHA-1!)
 // ============================================================================
 
-static int sha1_is_all_zero(const uint8_t h[20]) {
-	for (int i = 0; i < 20; i++) {
-		if (h[i] != 0) return 0;
-	}
-	return 1;
-}
-
-#define VERIFY_MAX_HUNKBYTES (1024U * 1024U) // 1 MiB cap to prevent OOM DoS on crafted CHDs
-
 static inline int check_cancelled(chd_cancel_cb cb, void *ud) {
 	return (cb && cb(ud)) ? 1 : 0;
 }
@@ -1505,201 +1499,9 @@ static int verify_chd_file(const char *chd_path,
                            chd_cancel_cb cancel_cb,
                            void *cancel_userdata,
                            char *errbuf, size_t errlen) {
-	uint64_t vt0 = telemetry_now_ns();
-	chd_file *chd = NULL;
-	chd_error err = chd_open(chd_path, CHD_OPEN_READ, NULL, &chd);
-	if (err != CHDERR_NONE) {
-		snprintf(errbuf, errlen, "Verify failed: chd_open returned %d (%s)", err, chd_error_string(err));
-		return -1;
-	}
-
-	const chd_header *hdr = chd_get_header(chd);
-	if (hdr->hunkcount == 0 || hdr->hunkbytes == 0 || hdr->logicalbytes == 0 ||
-	    hdr->hunkbytes > VERIFY_MAX_HUNKBYTES) {
-		snprintf(errbuf, errlen, "Verify failed: invalid CHD geometry (hunkbytes=%u)", hdr->hunkbytes);
-		chd_close(chd);
-		return -1;
-	}
-	uint64_t max_logical = (uint64_t)hdr->hunkcount * (uint64_t)hdr->hunkbytes;
-	uint64_t min_logical = (uint64_t)(hdr->hunkcount - 1U) * (uint64_t)hdr->hunkbytes;
-	if (hdr->logicalbytes > max_logical || hdr->logicalbytes <= min_logical) {
-		snprintf(errbuf, errlen, "Verify failed: inconsistent CHD logicalbytes vs hunk geometry");
-		chd_close(chd);
-		return -1;
-	}
-
-	const uint8_t *target_rawsha1 = expected_rawsha1;
-	if (expected_rawsha1 != NULL) {
-		if (memcmp(hdr->rawsha1, expected_rawsha1, 20) != 0 ||
-		    (expected_sha1 != NULL && memcmp(hdr->sha1, expected_sha1, 20) != 0)) {
-			snprintf(errbuf, errlen, "Verify failed: header SHA-1 mismatch");
-			chd_close(chd);
-			return -1;
-		}
-	} else {
-		// Self-verifying an existing CHD on disk: require v3+ and a non-zero header SHA-1
-		if (hdr->version < 3) {
-			snprintf(errbuf, errlen, "Verify failed: unsupported legacy CHD version %u", hdr->version);
-			chd_close(chd);
-			return -1;
-		}
-		target_rawsha1 = (hdr->version >= 4) ? hdr->rawsha1 : hdr->sha1;
-		if (sha1_is_all_zero(target_rawsha1)) {
-			snprintf(errbuf, errlen, "Verify failed: CHD header rawsha1 is empty/incomplete");
-			chd_close(chd);
-			return -1;
-		}
-		if (telem) {
-			telem->raw_bytes_in = hdr->logicalbytes;
-			telem->total_hunks  = hdr->hunkcount;
-		}
-	}
-
-	// Double-buffered batch buffers (32-byte aligned for ARM burst DDR3 copy)
-	const uint32_t batch_hunks = (hdr->hunkbytes <= 20480U) ? ACCEL_MAX_LANES : 1U;
-	size_t vbuf_sz = (size_t)batch_hunks * hdr->hunkbytes;
-	int use_hw_sha1 = 0;
-	if (accel && accel->fpga_has_sha1 && vbuf_sz <= ACCEL_MAX_SHA_CHUNK) {
-		int used = 0;
-		if (accel_sha1_init(accel, &used) == 0 && used) {
-			use_hw_sha1 = 1;
-		}
-	}
-
-	void *m0 = NULL, *m1 = NULL;
-	if (posix_memalign(&m0, 32, vbuf_sz) != 0 ||
-	    posix_memalign(&m1, 32, vbuf_sz) != 0 || !m0 || !m1) {
-		free(m0);
-		free(m1);
-		snprintf(errbuf, errlen, "Verify failed: out of memory");
-		chd_close(chd);
-		return -1;
-	}
-	uint8_t *vbuf[2] = { (uint8_t *)m0, (uint8_t *)m1 };
-
-	sha1_ctx_t sha;
-	if (!use_hw_sha1) sha1_init(&sha);
-
-	uint64_t remaining = hdr->logicalbytes;
-	uint64_t last_cb_ns = telemetry_now_ns();
-	uint8_t  actual_rawsha1[20];
-	int      cur = 0;
-	int      hw_inflight = 0;
-
-	for (uint32_t h = 0; h < hdr->hunkcount; ) {
-		uint32_t B = hdr->hunkcount - h;
-		if (B > batch_hunks) B = batch_hunks;
-
-		// Decompress B hunks into vbuf[cur] WHILE FPGA hashes previous batch!
-		size_t batch_bytes = 0;
-		for (uint32_t bi = 0; bi < B; bi++) {
-			err = chd_read(chd, h + bi, vbuf[cur] + batch_bytes);
-			if (err != CHDERR_NONE) {
-				if (hw_inflight) accel_sha1_update_collect(accel, 0, NULL);
-				snprintf(errbuf, errlen, "Verify failed at hunk %u/%u: %s",
-				         h + bi, hdr->hunkcount, chd_error_string(err));
-				free(vbuf[0]);
-				free(vbuf[1]);
-				chd_close(chd);
-				return -1;
-			}
-			uint64_t take = (remaining < hdr->hunkbytes) ? remaining : hdr->hunkbytes;
-			batch_bytes += (size_t)take;
-			remaining   -= take;
-		}
-
-		h += B;
-		int is_last = (h == hdr->hunkcount);
-
-		if (use_hw_sha1) {
-			if (hw_inflight) {
-				if (accel_sha1_update_collect(accel, 0, NULL) != 0) {
-					snprintf(errbuf, errlen, "Verify failed: FPGA SHA-1 collect error");
-					free(vbuf[0]);
-					free(vbuf[1]);
-					chd_close(chd);
-					return -1;
-				}
-				hw_inflight = 0;
-			}
-			// Safe window (mailbox idle): check cancel & update live HDMI/CLI verify progress
-			if (check_cancelled(cancel_cb, cancel_userdata)) {
-				free(vbuf[0]);
-				free(vbuf[1]);
-				chd_close(chd);
-				return 1;
-			}
-			{
-				uint64_t now = telemetry_now_ns();
-				if (progress_cb && (now - last_cb_ns > 200000000ULL)) {
-					if (telem) telem->verify_ns = now - vt0;
-					progress_cb("VERIFYING", h - B, hdr->hunkcount, telem, progress_userdata);
-					last_cb_ns = now;
-				}
-			}
-			if (accel_sha1_update_submit(accel, vbuf[cur], batch_bytes, 0) != 1) {
-				snprintf(errbuf, errlen, "Verify failed: FPGA SHA-1 submit error");
-				free(vbuf[0]);
-				free(vbuf[1]);
-				chd_close(chd);
-				return -1;
-			}
-			hw_inflight = 1;
-			cur ^= 1;
-		} else {
-			sha1_update(&sha, vbuf[cur], batch_bytes);
-			if (check_cancelled(cancel_cb, cancel_userdata)) {
-				free(vbuf[0]);
-				free(vbuf[1]);
-				chd_close(chd);
-				return 1;
-			}
-			uint64_t now = telemetry_now_ns();
-			if (progress_cb && (is_last || now - last_cb_ns > 150000000ULL)) {
-				if (telem) telem->verify_ns = now - vt0;
-				progress_cb("VERIFYING", h, hdr->hunkcount, telem, progress_userdata);
-				last_cb_ns = now;
-			}
-		}
-	}
-
-	if (use_hw_sha1) {
-		if (hw_inflight) {
-			if (accel_sha1_update_collect(accel, 0, NULL) != 0) {
-				snprintf(errbuf, errlen, "Verify failed: FPGA SHA-1 collect error");
-				free(vbuf[0]);
-				free(vbuf[1]);
-				chd_close(chd);
-				return -1;
-			}
-		}
-		int used = 0;
-		if (accel_sha1_final(accel, actual_rawsha1, &used) != 0) {
-			snprintf(errbuf, errlen, "Verify failed: FPGA SHA-1 final error");
-			free(vbuf[0]);
-			free(vbuf[1]);
-			chd_close(chd);
-			return -1;
-		}
-		if (progress_cb) {
-			if (telem) telem->verify_ns = telemetry_now_ns() - vt0;
-			progress_cb("VERIFYING", hdr->hunkcount, hdr->hunkcount, telem, progress_userdata);
-		}
-	} else {
-		sha1_final(&sha, actual_rawsha1);
-	}
-
-	free(vbuf[0]);
-	free(vbuf[1]);
-	chd_close(chd);
-
-	if (telem) telem->verify_ns = telemetry_now_ns() - vt0;
-
-	if (memcmp(actual_rawsha1, target_rawsha1, 20) != 0) {
-		snprintf(errbuf, errlen, "Verify failed: decompressed rawsha1 mismatch!");
-		return -1;
-	}
-	return 0;
+	return chd_fast_verify_file(chd_path, expected_rawsha1, expected_sha1,
+	                            accel, telem, progress_cb, progress_userdata,
+	                            cancel_cb, cancel_userdata, errbuf, errlen);
 }
 
 // Compute expected CHD rawsha1 directly from source .bin/.iso files so
@@ -2327,6 +2129,12 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
                                                       char *errbuf, size_t errlen) {
 	telemetry_reset(telem_out);
 	init_crc_tables();
+	if (accel && opts) {
+		accel->high_comp = opts->high_comp ? 1 : 0;
+		if (opts->zstd_level >= 1 && opts->zstd_level <= 9) {
+			accel->zstd_level = opts->zstd_level;
+		}
+	}
 
 	if (!disc || disc->num_tracks <= 0 || disc->num_tracks > CUE_MAX_TRACKS ||
 	    disc->total_frames == 0 || disc->total_frames > CUE_MAX_TOTAL_FRAMES) {

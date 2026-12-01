@@ -46,11 +46,12 @@
 //   0x0000_0022 : CMD_SHA1_FINAL -> finalizes SHA-1 -> Words 6..8=digest
 //   0x0000_0030 : CMD_VIDEO_WRITE-> arg0[15:0]=word_count (1..600 -> DMA +0x45000 to text_vram;
 //                                   0 -> return to built-in hardware splash screen)
-//   0x0000_0031 : CMD_READ_OSD   -> resp_val0 = {21'd0, trig_cancel, joy_edge[11:0], joy_live[11:0],
+//   0x0000_0031 : CMD_READ_OSD   -> resp_val0 = {12'd0, osd_status[23:16], trig_extract, trig_cancel,
+//                                                joy_edge[11:0], joy_live[11:0],
 //                                                trig_conv, trig_rip, osd_status[15:0]}
 //                                   (sticky rising-edge triggers & pad presses auto-cleared on read)
-//   0x0000_0032 : CMD_WRITE_OSD  -> arg0[15:0] pushed to MiSTer Core OSD via hps_io.status_set
-//                                   (masks out momentary reset/trigger bits [0],[8],[12],[14])
+//   0x0000_0032 : CMD_WRITE_OSD  -> arg0[23:0] pushed to MiSTer Core OSD via hps_io.status_set
+//                                   (masks out momentary reset/trigger bits [0],[8],[12],[14],[21])
 //   0x0000_0040 : CMD_FLAC_ENCODE-> arg0[15:0]=frames_per_hunk (1 or 2 x 2352 stereo samples),
 //                                   arg1[3:0]=slot_mask (1..4 audio hunks in slots 0..3)
 //                                   resp_val0={out_len3,out_len2,out_len1,out_len0}
@@ -60,9 +61,9 @@
 module chd_accel_dma #(
     parameter [28:0] MAILBOX_WORD_BASE = 29'h0600_0000, // 0x3000_0000 >> 3
     parameter  [7:0] VER_MAJ           = 8'd1,
-    parameter  [7:0] VER_MIN           = 8'd7,
+    parameter  [7:0] VER_MIN           = 8'd8,
     parameter int    NUM_LANES         = 4,             // 1..4 parallel Zstd lanes
-    parameter  [7:0] CAPS_FLAGS        = 8'h3F,         // b0=mbx,b1=zstd,b2=sha1,b3=hdmi,b4=flac,b5=fused_zstd_sha
+    parameter  [7:0] CAPS_FLAGS        = 8'h7F,         // b0..5 + b6=zstd_high_comp (Huffman+Lazy)
     parameter [15:0] POLL_INTERVAL     = 16'd128        // ~1.28 us @ 100 MHz
 ) (
     input  logic        clk,
@@ -80,9 +81,9 @@ module chd_accel_dma #(
     output logic        ddram_we,
 
     // MiSTer Core OSD switches, unified gamepad/PS2 state, OSD writeback & HDMI VRAM port
-    input  logic [15:0] osd_status,
+    input  logic [23:0] osd_status,
     input  logic [11:0] joy_state,
-    output logic [15:0] osd_set_val,
+    output logic [23:0] osd_set_val,
     output logic        osd_set_tgl,
     output logic        vram_wr_en,
     output logic [9:0]  vram_wr_addr,
@@ -143,6 +144,7 @@ module chd_accel_dma #(
     logic [14:0] lane_in_wr_addr;
     logic [7:0]  lane_in_wr_data;
     logic        lane_start      [0:3];
+    logic        z_high_comp;
     logic [14:0] lane_in_len     [0:3];
     /* verilator lint_off UNUSED */
     logic        lane_busy       [0:3];
@@ -165,6 +167,7 @@ module chd_accel_dma #(
                     .in_wr_addr  (lane_in_wr_addr),
                     .in_wr_data  (lane_in_wr_data),
                     .start       (lane_start[g]),
+                    .high_comp   (z_high_comp),
                     .in_len      (lane_in_len[g]),
                     .busy        (lane_busy[g]),
                     .done        (lane_done[g]),
@@ -379,9 +382,9 @@ module chd_accel_dma #(
     logic [9:0]  vid_words_rem;
     logic [9:0]  vid_wr_ptr;
     logic [3:0]  vid_bcnt;
-    logic [15:0] osd_sync1, osd_sync2;
-    logic        osd_prev_rip, osd_prev_conv, osd_prev_cancel;
-    logic        osd_trig_rip, osd_trig_conv, osd_trig_cancel;
+    logic [23:0] osd_sync1, osd_sync2;
+    logic        osd_prev_rip, osd_prev_conv, osd_prev_cancel, osd_prev_extract;
+    logic        osd_trig_rip, osd_trig_conv, osd_trig_cancel, osd_trig_extract;
     logic [11:0] joy_sync1, joy_sync2, joy_prev, joy_edge;
     assign vid_bcnt = (vid_words_rem >= 10'd8) ? 4'd8 : vid_words_rem[3:0];
 
@@ -627,20 +630,23 @@ module chd_accel_dma #(
             vram_wr_addr      <= 10'd0;
             vram_wr_data      <= 64'd0;
             video_active      <= 1'b0;
-            osd_sync1         <= 16'd0;
-            osd_sync2         <= 16'd0;
+            osd_sync1         <= 24'd0;
+            osd_sync2         <= 24'd0;
             osd_prev_rip      <= 1'b0;
             osd_prev_conv     <= 1'b0;
             osd_prev_cancel   <= 1'b0;
+            osd_prev_extract  <= 1'b0;
             osd_trig_rip      <= 1'b0;
             osd_trig_conv     <= 1'b0;
             osd_trig_cancel   <= 1'b0;
+            osd_trig_extract  <= 1'b0;
             joy_sync1         <= 12'd0;
             joy_sync2         <= 12'd0;
             joy_prev          <= 12'd0;
             joy_edge          <= 12'd0;
-            osd_set_val       <= 16'd0;
+            osd_set_val       <= 24'd0;
             osd_set_tgl       <= 1'b0;
+            z_high_comp       <= 1'b0;
             fl_in_wr_en       <= 1'b0;
             fl_in_wr_addr     <= 12'd0;
             fl_in_wr_data     <= 32'd0;
@@ -664,9 +670,11 @@ module chd_accel_dma #(
             osd_prev_rip      <= osd_sync2[8];
             osd_prev_conv     <= osd_sync2[12];
             osd_prev_cancel   <= osd_sync2[14];
-            if (osd_sync2[8]  && !osd_prev_rip)    osd_trig_rip    <= 1'b1;
-            if (osd_sync2[12] && !osd_prev_conv)   osd_trig_conv   <= 1'b1;
-            if (osd_sync2[14] && !osd_prev_cancel) osd_trig_cancel <= 1'b1;
+            osd_prev_extract  <= osd_sync2[21];
+            if (osd_sync2[8]  && !osd_prev_rip)     osd_trig_rip     <= 1'b1;
+            if (osd_sync2[12] && !osd_prev_conv)    osd_trig_conv    <= 1'b1;
+            if (osd_sync2[14] && !osd_prev_cancel)  osd_trig_cancel  <= 1'b1;
+            if (osd_sync2[21] && !osd_prev_extract) osd_trig_extract <= 1'b1;
             joy_sync1         <= joy_state;
             joy_sync2         <= joy_sync1;
             joy_prev          <= joy_sync2;
@@ -880,6 +888,7 @@ module chd_accel_dma #(
                                 state     <= S_WR_RESP;
                             end else begin
                                 z_lane_mask          <= disp_mask;
+                                z_high_comp          <= cur_arg1[4];
                                 lane_in_len[0]       <= cur_arg0[14:0];
                                 lane_in_len[1]       <= cur_arg0[30:16];
                                 lane_in_len[2]       <= cur_arg0[46:32];
@@ -903,6 +912,7 @@ module chd_accel_dma #(
                             end else begin
                                 zf_slot_count        <= cur_arg0[18:16];
                                 z_lane_mask          <= cur_arg0[23:20];
+                                z_high_comp          <= cur_arg0[28];
                                 lane_in_len[0]       <= cur_arg0[14:0];
                                 lane_in_len[1]       <= cur_arg0[14:0];
                                 lane_in_len[2]       <= cur_arg0[14:0];
@@ -989,18 +999,20 @@ module chd_accel_dma #(
                         end
 
                         CMD_READ_OSD: begin
-                            resp_val0       <= {21'd0, osd_trig_cancel, joy_edge, joy_sync2, osd_trig_conv, osd_trig_rip, osd_sync2};
-                            osd_trig_rip    <= 1'b0;
-                            osd_trig_conv   <= 1'b0;
-                            osd_trig_cancel <= 1'b0;
-                            joy_edge        <= (joy_sync2 & ~joy_prev);
-                            state           <= S_WR_RESP;
+                            resp_val0        <= {12'd0, osd_sync2[23:16], osd_trig_extract, osd_trig_cancel,
+                                                 joy_edge, joy_sync2, osd_trig_conv, osd_trig_rip, osd_sync2[15:0]};
+                            osd_trig_rip     <= 1'b0;
+                            osd_trig_conv    <= 1'b0;
+                            osd_trig_cancel  <= 1'b0;
+                            osd_trig_extract <= 1'b0;
+                            joy_edge         <= (joy_sync2 & ~joy_prev);
+                            state            <= S_WR_RESP;
                         end
 
                         CMD_WRITE_OSD: begin
-                            osd_set_val   <= cur_arg0[15:0] & 16'hAEFE;
+                            osd_set_val   <= cur_arg0[23:0] & 24'hDF_AEFE;
                             osd_set_tgl   <= ~osd_set_tgl;
-                            resp_val0     <= {48'd0, cur_arg0[15:0] & 16'hAEFE};
+                            resp_val0     <= {40'd0, cur_arg0[23:0] & 24'hDF_AEFE};
                             state         <= S_WR_RESP;
                         end
 

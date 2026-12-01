@@ -22,8 +22,9 @@
 #define CAPS_ZSTD_BATCH   0x02U
 #define CAPS_SHA1_CRC16   0x04U
 #define CAPS_HDMI_TEXT    0x08U
-#define CAPS_FLAC         0x10U
+#define CAPS_FLAC           0x10U
 #define CAPS_FUSED_ZSTD_SHA 0x20U
+#define CAPS_ZSTD_HIGH_COMP 0x40U
 
 #define CMD_NOP           0x00000000U
 #define CMD_PING_XOR      0x00000001U
@@ -69,10 +70,11 @@ static void ddr_copy_to(volatile uint8_t *dst_aligned, const uint8_t *src, size_
 
 	if (n32 > 0) {
 		if ((((uintptr_t)s) & 3U) == 0) {
-			// Fast path: 4-byte aligned ARM src -> 32B ldmia + 32B stmia burst!
+			// Fast path: 4-byte aligned ARM src -> prefetched 32B ldmia + 32B stmia burst!
 			size_t cnt = n32;
 			__asm__ volatile (
 				"1:\n\t"
+				"pld   [%[s], #64]\n\t"
 				"ldmia %[s]!, {r2, r3, r4, r5, r6, r8, r10, ip}\n\t"
 				"stmia %[d]!, {r2, r3, r4, r5, r6, r8, r10, ip}\n\t"
 				"subs  %[cnt], %[cnt], #1\n\t"
@@ -340,7 +342,8 @@ int accel_init_ex(accel_backend_t *b, int zstd_level, int force_sw) {
 	b->lock_fd    = -1;
 	b->mem_fd     = -1;
 	b->force_sw   = force_sw;
-	if (zstd_level < 1) zstd_level = 3;
+	b->high_comp  = 1; // Default: High Compression (FPGA Huff+Lazy / SW L6)
+	if (zstd_level < 1) zstd_level = 6;
 	if (zstd_level > 9) zstd_level = 9;
 	b->zstd_level = zstd_level;
 	b->zstd_cctx  = ZSTD_createCCtx();
@@ -358,16 +361,19 @@ void accel_set_force_sw(accel_backend_t *b, int force_sw) {
 	if (!b) return;
 	b->force_sw = force_sw ? 1 : 0;
 	if (!b->fpga_detected || b->force_sw) {
-		b->fpga_has_zstd  = 0;
-		b->fpga_has_sha1  = 0;
-		b->fpga_has_flac  = 0;
-		b->fpga_has_fused = 0;
+		b->fpga_has_zstd      = 0;
+		b->fpga_has_sha1      = 0;
+		b->fpga_has_flac      = 0;
+		b->fpga_has_fused     = 0;
+		b->fpga_has_high_comp = 0;
 	} else {
-		b->fpga_has_zstd  = (b->fpga_lanes > 0 && (b->fpga_flags & CAPS_ZSTD_BATCH)) ? 1 : 0;
-		b->fpga_has_sha1  = (b->fpga_flags & CAPS_SHA1_CRC16) ? 1 : 0;
-		b->fpga_has_flac  = (b->fpga_flags & CAPS_FLAC) ? 1 : 0;
-		b->fpga_has_fused = (b->fpga_has_zstd && b->fpga_has_sha1 &&
-		                     (b->fpga_flags & CAPS_FUSED_ZSTD_SHA)) ? 1 : 0;
+		b->fpga_has_zstd      = (b->fpga_lanes > 0 && (b->fpga_flags & CAPS_ZSTD_BATCH)) ? 1 : 0;
+		b->fpga_has_sha1      = (b->fpga_flags & CAPS_SHA1_CRC16) ? 1 : 0;
+		b->fpga_has_flac      = (b->fpga_flags & CAPS_FLAC) ? 1 : 0;
+		b->fpga_has_fused     = (b->fpga_has_zstd && b->fpga_has_sha1 &&
+		                         (b->fpga_flags & CAPS_FUSED_ZSTD_SHA)) ? 1 : 0;
+		b->fpga_has_high_comp = (b->fpga_has_zstd &&
+		                         (b->fpga_flags & CAPS_ZSTD_HIGH_COMP)) ? 1 : 0;
 	}
 }
 
@@ -513,6 +519,9 @@ int accel_zstd_batch_submit(accel_backend_t *b,
 		arg0 |= ((uint64_t)(src_lens[k] & 0xFFFFU)) << (k * 16);
 		mask |= (1ULL << k);
 	}
+	if (b->high_comp && b->fpga_has_high_comp) {
+		mask |= (1ULL << 4); // v1.8: Huffman literals + lazy matching
+	}
 	uint64_t t1 = accel_now_ns();
 
 	b->inflight_seq       = fpga_ring_doorbell(b, CMD_ZSTD_BATCH, arg0, mask);
@@ -598,7 +607,8 @@ int accel_zstd_sha_batch_submit(accel_backend_t *b,
 	uint64_t arg0 = (uint64_t)(base_len & 0xFFFFU) |
 	                ((uint64_t)(sha_count & 0xFU) << 16) |
 	                ((uint64_t)(zstd_mask & 0xFU) << 20) |
-	                ((uint64_t)(fph & 0xFU) << 24);
+	                ((uint64_t)(fph & 0xFU) << 24) |
+	                ((b->high_comp && b->fpga_has_high_comp) ? (1ULL << 28) : 0ULL);
 	uint64_t arg1 = (uint64_t)ecc_masks[0] |
 	                ((uint64_t)ecc_masks[1] << 8) |
 	                ((uint64_t)ecc_masks[2] << 16) |
@@ -900,36 +910,74 @@ int accel_sha1_update_crc(accel_backend_t *b,
 	return -1;
 }
 
-int accel_sha1_update_submit(accel_backend_t *b, const uint8_t *data, size_t len, int do_finish) {
+int accel_sha1_update_submit_crc(accel_backend_t *b, const uint8_t *data, size_t len,
+                                 int do_finish, int do_crc16, uint16_t crc_hunkbytes) {
+	if (b) {
+		b->last_ddr_wr_ns  = 0;
+		b->last_ddr_rd_ns  = 0;
+		b->last_hw_wait_ns = 0;
+	}
 #if defined(__arm__) || defined(__aarch64__)
-	if (!b->fpga_has_sha1 || !b->ddr_map || len > ACCEL_MAX_SHA_CHUNK) return 0;
+	if (!b || !b->fpga_has_sha1 || !b->ddr_map || len > ACCEL_MAX_SHA_CHUNK) return 0;
+	uint64_t t0 = accel_now_ns();
 	if (len > 0) {
 		ddr_copy_to(b->ddr_map + OFF_SHA_BASE, data, len);
 	}
+	uint64_t t1 = accel_now_ns();
 	uint64_t arg0 = (uint64_t)len;
 	if (do_finish) arg0 |= (1ULL << 32);
-	b->inflight_seq    = fpga_ring_doorbell(b, CMD_SHA1_UPDATE, arg0, 0);
+	if (do_crc16)  arg0 |= (1ULL << 33);
+	uint64_t arg1 = do_crc16 ? (uint64_t)crc_hunkbytes : 0ULL;
+	b->inflight_seq    = fpga_ring_doorbell(b, CMD_SHA1_UPDATE, arg0, arg1);
+	b->last_ddr_wr_ns  = t1 - t0;
+	b->last_hw_wait_ns = accel_now_ns() - t1;
 	b->inflight_active = 1;
 	return 1;
 #else
-	(void)b; (void)data; (void)len; (void)do_finish;
+	(void)b; (void)data; (void)len; (void)do_finish; (void)do_crc16; (void)crc_hunkbytes;
 	return 0;
 #endif
 }
 
-int accel_sha1_update_collect(accel_backend_t *b, int do_finish, uint8_t digest_out[20]) {
+int accel_sha1_update_collect_crc(accel_backend_t *b, int do_finish,
+                                  int do_crc16, uint16_t crcs_out[4], uint8_t digest_out[20]) {
+	if (b) {
+		b->last_ddr_wr_ns  = 0;
+		b->last_ddr_rd_ns  = 0;
+		b->last_hw_wait_ns = 0;
+	}
 #if defined(__arm__) || defined(__aarch64__)
-	if (!b->inflight_active) return -1;
+	if (!b || !b->inflight_active) return -1;
 	b->inflight_active = 0;
-	if (fpga_wait_seq(b, b->inflight_seq, NULL) != 0) return -1;
+	uint64_t t0 = accel_now_ns();
+	uint64_t resp = 0;
+	if (fpga_wait_seq(b, b->inflight_seq, &resp) != 0) {
+		b->last_hw_wait_ns = accel_now_ns() - t0;
+		return -1;
+	}
+	if (do_crc16 && crcs_out) {
+		crcs_out[0] = (uint16_t)((resp >>  0) & 0xFFFFU);
+		crcs_out[1] = (uint16_t)((resp >> 16) & 0xFFFFU);
+		crcs_out[2] = (uint16_t)((resp >> 32) & 0xFFFFU);
+		crcs_out[3] = (uint16_t)((resp >> 48) & 0xFFFFU);
+	}
 	if (do_finish && digest_out) {
 		fpga_read_digest(b, digest_out);
 	}
+	b->last_hw_wait_ns = accel_now_ns() - t0;
 	return 0;
 #else
-	(void)b; (void)do_finish; (void)digest_out;
+	(void)b; (void)do_finish; (void)do_crc16; (void)crcs_out; (void)digest_out;
 	return -1;
 #endif
+}
+
+int accel_sha1_update_submit(accel_backend_t *b, const uint8_t *data, size_t len, int do_finish) {
+	return accel_sha1_update_submit_crc(b, data, len, do_finish, 0, 0);
+}
+
+int accel_sha1_update_collect(accel_backend_t *b, int do_finish, uint8_t digest_out[20]) {
+	return accel_sha1_update_collect_crc(b, do_finish, 0, NULL, digest_out);
 }
 
 int accel_sha1_final(accel_backend_t *b, uint8_t digest_out[20], int *used_fpga_out) {
@@ -981,7 +1029,7 @@ int accel_video_reset_splash(accel_backend_t *b) {
 }
 
 int accel_read_osd_pad(accel_backend_t *b,
-                       uint16_t *osd_out, uint8_t *trigs_out,
+                       uint32_t *osd_out, uint8_t *trigs_out,
                        uint16_t *joy_live_out, uint16_t *joy_edge_out) {
 	if (osd_out)      *osd_out      = 0;
 	if (trigs_out)    *trigs_out    = 0;
@@ -992,10 +1040,15 @@ int accel_read_osd_pad(accel_backend_t *b,
 	if (b->inflight_active) return -1;
 	uint64_t resp = 0;
 	if (fpga_exec_cmd(b, CMD_READ_OSD, 0, 0, &resp) != 0) return -1;
-	if (osd_out)      *osd_out      = (uint16_t)(resp & 0xFFFFU);
+	if (osd_out) {
+		uint32_t lo = (uint32_t)(resp & 0xFFFFU);
+		uint32_t hi = (uint32_t)((resp >> 44) & 0xFFU);
+		*osd_out = lo | (hi << 16);
+	}
 	if (trigs_out) {
 		uint8_t t = (uint8_t)((resp >> 16) & 0x03U);
 		if ((resp >> 42) & 1ULL) t |= ACCEL_OSD_TRIG_CANCEL;
+		if ((resp >> 43) & 1ULL) t |= ACCEL_OSD_TRIG_EXTRACT;
 		*trigs_out = t;
 	}
 	if (joy_live_out) *joy_live_out = (uint16_t)((resp >> 18) & 0x0FFFU);
@@ -1007,16 +1060,16 @@ int accel_read_osd_pad(accel_backend_t *b,
 #endif
 }
 
-int accel_read_osd(accel_backend_t *b, uint16_t *osd_out, uint8_t *trigs_out) {
+int accel_read_osd(accel_backend_t *b, uint32_t *osd_out, uint8_t *trigs_out) {
 	return accel_read_osd_pad(b, osd_out, trigs_out, NULL, NULL);
 }
 
-int accel_write_osd(accel_backend_t *b, uint16_t osd_val) {
+int accel_write_osd(accel_backend_t *b, uint32_t osd_val) {
 #if defined(__arm__) || defined(__aarch64__)
 	if (!b || !b->fpga_has_video || !b->ddr_map) return -1;
 	if (b->fpga_ver_maj < 1 || (b->fpga_ver_maj == 1 && b->fpga_ver_min < 4)) return -1;
 	if (b->inflight_active) return -1;
-	uint64_t arg0 = (uint64_t)(osd_val & 0xAEFEU);
+	uint64_t arg0 = (uint64_t)(osd_val & 0x00DFAEFEU);
 	return fpga_exec_cmd(b, CMD_WRITE_OSD, arg0, 0, NULL);
 #else
 	(void)b; (void)osd_val;
