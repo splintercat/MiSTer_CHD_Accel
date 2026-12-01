@@ -27,7 +27,8 @@
 // ============================================================================
 
 #define EXTRACT_MAX_HUNKBYTES (1024U * 1024U)
-#define EXTRACT_RA_SIZE       (4U * 1024U * 1024U) // 4 MiB sequential CHD read-ahead window
+#define EXTRACT_RA_SIZE       (4U * 1024U * 1024U) // 2 x 4 MiB = 8 MiB async double-buffered CHD reader
+#define EXTRACT_MACRO_HUNKS   16U                  // 16 hunks/batch (~313 KiB) for dual-core work-stealing
 #define EXTRACT_AW_BUF_SIZE   (8U * 1024U * 1024U) // 2 x 8 MiB = 16 MiB async output writer
 #define EXTRACT_MAX_DEPTH     32
 
@@ -470,15 +471,29 @@ typedef struct {
 	int                fast_v5;
 	int                raw_fd;
 	uint64_t           file_size;
-	uint8_t           *ra_buf;
-	uint64_t           ra_off;
-	size_t             ra_valid;
-	uint8_t           *comp_slots[ACCEL_MAX_LANES];
+
+	// Double-buffered 2 x 4 MiB async sequential CHD reader (overlaps USB/SD I/O with decode)
+	pthread_mutex_t    ra_mu;
+	pthread_cond_t     ra_cv_req;
+	pthread_cond_t     ra_cv_rdy;
+	pthread_t          ra_tid;
+	int                ra_started;
+	int                ra_stop;
+	uint8_t           *ra_slot[2];
+	uint64_t           ra_slot_off[2];
+	size_t             ra_slot_len[2];
+	int                ra_slot_state[2]; // 0=NEED_FILL, 1=FILLING, 2=READY, 3=ERR
+	int                ra_cur;           // Active READY slot (0 or 1)
+	int                ra_cur_valid;     // 1 once Core 0 owns ra_slot[ra_cur] in READY state
+	uint64_t           ra_cur_off;       // Lock-free mirror of ra_slot_off[ra_cur]
+	size_t             ra_cur_len;       // Lock-free mirror of ra_slot_len[ra_cur]
+
+	uint8_t           *comp_slots[EXTRACT_MACRO_HUNKS];
 	size_t             comp_cap;
 
 	dec_core_ctx_t     core[2];
 
-	// Worker thread for Core 1 parallel decompression
+	// Worker thread for Core 1 parallel work-stealing decompression
 	pthread_mutex_t    mu;
 	pthread_cond_t     cv_work;
 	pthread_cond_t     cv_done;
@@ -487,20 +502,23 @@ typedef struct {
 	int                work_ready;
 	int                stop;
 
-	// Current batch dispatch state for Core 1
+	// Current macro-batch dispatch state (shared via atomic job_next_bi)
 	uint32_t           job_h_base;
-	uint32_t           job_start;
-	uint32_t           job_end;
+	uint32_t           job_B;
+	uint32_t           job_next_bi;
+	int                job_abort;
 	int                job_verify_crc_sw;
 	uint8_t           *job_dst_base;
-	int                job_fast[ACCEL_MAX_LANES];
-	uint32_t           job_complen[ACCEL_MAX_LANES];
-	uint16_t           job_crc16[ACCEL_MAX_LANES];
+	int                job_fast[EXTRACT_MACRO_HUNKS];
+	uint32_t           job_complen[EXTRACT_MACRO_HUNKS];
+	uint16_t           job_crc16[EXTRACT_MACRO_HUNKS];
 	int                job_err;
 	uint32_t           job_err_hunk;
 	char               job_err_msg[128];
+	int                batch_active;
 
 	uint64_t           disk_read_ns;
+	uint64_t           disk_read_bg_ns;
 	uint64_t           arm_decode_ns;
 } fast_chd_t;
 
@@ -518,46 +536,181 @@ static int pread_full(int fd, uint8_t *buf, size_t len, uint64_t off) {
 	return 0;
 }
 
+static void *fast_ra_thread_main(void *arg) {
+	fast_chd_t *fc = (fast_chd_t *)arg;
+	pthread_mutex_lock(&fc->ra_mu);
+	for (;;) {
+		if (fc->ra_stop) break;
+		int pick = -1;
+		if (fc->ra_slot_state[fc->ra_cur] == 0) {
+			pick = fc->ra_cur;
+		} else if (fc->ra_slot_state[fc->ra_cur ^ 1] == 0) {
+			pick = fc->ra_cur ^ 1;
+		} else {
+			pthread_cond_wait(&fc->ra_cv_req, &fc->ra_mu);
+			continue;
+		}
+
+		uint64_t off = fc->ra_slot_off[pick];
+		uint8_t *buf = fc->ra_slot[pick];
+		fc->ra_slot_state[pick] = 1; // FILLING
+		pthread_mutex_unlock(&fc->ra_mu);
+
+		uint64_t avail = (off < fc->file_size) ? (fc->file_size - off) : 0ULL;
+		if (avail > (uint64_t)EXTRACT_RA_SIZE) avail = (uint64_t)EXTRACT_RA_SIZE;
+
+		uint64_t rt0 = telemetry_now_ns();
+		int rc = 0;
+		if (avail > 0) {
+			rc = pread_full(fc->raw_fd, buf, (size_t)avail, off);
+		}
+		uint64_t dt = telemetry_now_ns() - rt0;
+
+		pthread_mutex_lock(&fc->ra_mu);
+		fc->disk_read_bg_ns += dt;
+		if (rc == 0) {
+			fc->ra_slot_len[pick]   = (size_t)avail;
+			fc->ra_slot_state[pick] = 2; // READY
+		} else {
+			fc->ra_slot_len[pick]   = 0;
+			fc->ra_slot_state[pick] = 3; // ERR
+		}
+		pthread_cond_broadcast(&fc->ra_cv_rdy);
+	}
+	pthread_mutex_unlock(&fc->ra_mu);
+	return NULL;
+}
+
 static int fast_chd_read_comp(fast_chd_t *fc, uint64_t off, uint32_t len, uint8_t *dst) {
 	if (len == 0 || len > fc->comp_cap || off > fc->file_size || len > fc->file_size - off) {
 		return -1;
 	}
-	if (off >= fc->ra_off && off + len <= fc->ra_off + fc->ra_valid) {
-		memcpy(dst, fc->ra_buf + (off - fc->ra_off), len);
+
+	// 99.9% lock-free fast path: completely inside currently owned READY slot
+	if (fc->ra_cur_valid &&
+	    off >= fc->ra_cur_off &&
+	    (off - fc->ra_cur_off) + (uint64_t)len <= (uint64_t)fc->ra_cur_len) {
+		memcpy(dst, fc->ra_slot[fc->ra_cur] + (off - fc->ra_cur_off), len);
 		return 0;
 	}
 
-	uint64_t rt0 = telemetry_now_ns();
-	if (len <= EXTRACT_RA_SIZE && off >= fc->ra_off) {
-		size_t keep = 0;
-		if (off < fc->ra_off + fc->ra_valid) {
-			keep = (size_t)(fc->ra_off + fc->ra_valid - off);
-			memmove(fc->ra_buf, fc->ra_buf + (off - fc->ra_off), keep);
-		}
-		uint64_t fill_at = off + keep;
-		size_t   want    = EXTRACT_RA_SIZE - keep;
-		uint64_t avail   = (fill_at < fc->file_size) ? (fc->file_size - fill_at) : 0ULL;
-		if (avail > (uint64_t)want) avail = (uint64_t)want;
-		if (avail > 0) {
-			if (pread_full(fc->raw_fd, fc->ra_buf + keep, (size_t)avail, fill_at) != 0) {
-				fc->ra_valid = 0;
-				fc->disk_read_ns += telemetry_now_ns() - rt0;
-				return -1;
-			}
-		}
-		fc->ra_off   = off;
-		fc->ra_valid = keep + (size_t)avail;
+	if (!fc->ra_started) {
+		uint64_t rt0 = telemetry_now_ns();
+		int rc = pread_full(fc->raw_fd, dst, len, off);
 		fc->disk_read_ns += telemetry_now_ns() - rt0;
-		if (len <= fc->ra_valid) {
-			memcpy(dst, fc->ra_buf, len);
-			return 0;
-		}
-		return -1;
+		return rc;
 	}
 
-	int rc = pread_full(fc->raw_fd, dst, len, off);
-	fc->disk_read_ns += telemetry_now_ns() - rt0;
-	return rc;
+	// Rare backward seek: serve directly via pread without disturbing sequential prefetch
+	if (fc->ra_cur_valid && off < fc->ra_cur_off) {
+		uint64_t rt0 = telemetry_now_ns();
+		int rc = pread_full(fc->raw_fd, dst, len, off);
+		fc->disk_read_ns += telemetry_now_ns() - rt0;
+		return rc;
+	}
+
+	uint64_t wt0 = telemetry_now_ns();
+	pthread_mutex_lock(&fc->ra_mu);
+
+	// First call: wait for initial active slot 0 to become READY
+	if (!fc->ra_cur_valid) {
+		int c = fc->ra_cur;
+		while (fc->ra_slot_state[c] == 0 || fc->ra_slot_state[c] == 1) {
+			pthread_cond_wait(&fc->ra_cv_rdy, &fc->ra_mu);
+		}
+		if (fc->ra_slot_state[c] == 2) {
+			fc->ra_cur_off   = fc->ra_slot_off[c];
+			fc->ra_cur_len   = fc->ra_slot_len[c];
+			fc->ra_cur_valid = 1;
+			if (off >= fc->ra_cur_off &&
+			    (off - fc->ra_cur_off) + (uint64_t)len <= (uint64_t)fc->ra_cur_len) {
+				memcpy(dst, fc->ra_slot[c] + (off - fc->ra_cur_off), len);
+				pthread_mutex_unlock(&fc->ra_mu);
+				fc->disk_read_ns += telemetry_now_ns() - wt0;
+				return 0;
+			}
+		} else {
+			pthread_mutex_unlock(&fc->ra_mu);
+			fc->disk_read_ns += telemetry_now_ns() - wt0;
+			return -1;
+		}
+	}
+
+	// Sequential wrap into next slot (either spanning boundary or starting inside next slot)
+	int cur  = fc->ra_cur;
+	int next = cur ^ 1;
+	while (fc->ra_slot_state[next] == 0 || fc->ra_slot_state[next] == 1) {
+		pthread_cond_wait(&fc->ra_cv_rdy, &fc->ra_mu);
+	}
+	if (fc->ra_slot_state[next] == 2) {
+		uint64_t cur_end  = fc->ra_cur_off + (uint64_t)fc->ra_cur_len;
+		uint64_t next_off = fc->ra_slot_off[next];
+		uint64_t next_end = next_off + (uint64_t)fc->ra_slot_len[next];
+
+		// Case 1: spans end of cur into start of next
+		if (off < cur_end && next_off == cur_end && off + (uint64_t)len <= next_end) {
+			size_t first = (size_t)(cur_end - off);
+			size_t rest  = (size_t)len - first;
+			memcpy(dst, fc->ra_slot[cur] + (off - fc->ra_cur_off), first);
+			memcpy(dst + first, fc->ra_slot[next], rest);
+
+			fc->ra_cur            = next;
+			fc->ra_cur_off        = next_off;
+			fc->ra_cur_len        = fc->ra_slot_len[next];
+			fc->ra_slot_off[cur]  = next_off + (uint64_t)EXTRACT_RA_SIZE;
+			fc->ra_slot_len[cur]  = 0;
+			fc->ra_slot_state[cur]= 0;
+			pthread_cond_signal(&fc->ra_cv_req);
+			pthread_mutex_unlock(&fc->ra_mu);
+			fc->disk_read_ns += telemetry_now_ns() - wt0;
+			return 0;
+		}
+
+		// Case 2: starts completely inside next slot (e.g., skipped small non-cdzs gap)
+		if (off >= next_off && (off - next_off) + (uint64_t)len <= (uint64_t)fc->ra_slot_len[next]) {
+			memcpy(dst, fc->ra_slot[next] + (off - next_off), len);
+
+			fc->ra_cur            = next;
+			fc->ra_cur_off        = next_off;
+			fc->ra_cur_len        = fc->ra_slot_len[next];
+			fc->ra_slot_off[cur]  = next_off + (uint64_t)EXTRACT_RA_SIZE;
+			fc->ra_slot_len[cur]  = 0;
+			fc->ra_slot_state[cur]= 0;
+			pthread_cond_signal(&fc->ra_cv_req);
+			pthread_mutex_unlock(&fc->ra_mu);
+			fc->disk_read_ns += telemetry_now_ns() - wt0;
+			return 0;
+		}
+	}
+
+	// Case 3: Large forward jump (> 4 MiB, e.g. past a big cdfl audio section): re-sync both slots
+	while (fc->ra_slot_state[0] == 1 || fc->ra_slot_state[1] == 1) {
+		pthread_cond_wait(&fc->ra_cv_rdy, &fc->ra_mu);
+	}
+	fc->ra_cur          = 0;
+	fc->ra_cur_valid    = 0;
+	fc->ra_slot_off[0]  = off;
+	fc->ra_slot_len[0]  = 0;
+	fc->ra_slot_state[0]= 0;
+	fc->ra_slot_off[1]  = off + (uint64_t)EXTRACT_RA_SIZE;
+	fc->ra_slot_len[1]  = 0;
+	fc->ra_slot_state[1]= 0;
+	pthread_cond_signal(&fc->ra_cv_req);
+
+	while (fc->ra_slot_state[0] == 0 || fc->ra_slot_state[0] == 1) {
+		pthread_cond_wait(&fc->ra_cv_rdy, &fc->ra_mu);
+	}
+	int ok = 0;
+	if (fc->ra_slot_state[0] == 2 && (size_t)len <= fc->ra_slot_len[0]) {
+		fc->ra_cur_off   = fc->ra_slot_off[0];
+		fc->ra_cur_len   = fc->ra_slot_len[0];
+		fc->ra_cur_valid = 1;
+		memcpy(dst, fc->ra_slot[0], len);
+		ok = 1;
+	}
+	pthread_mutex_unlock(&fc->ra_mu);
+	fc->disk_read_ns += telemetry_now_ns() - wt0;
+	return ok ? 0 : -1;
 }
 
 static int decode_cdzs_fast(dec_core_ctx_t *ctx,
@@ -600,19 +753,27 @@ static int decode_cdzs_fast(dec_core_ctx_t *ctx,
 			snprintf(emsg, elen, "cdzs subcode zstd decode failed");
 			return -1;
 		}
+		for (uint32_t f = 0; f < frames; f++) {
+			uint8_t *sec = dest + (size_t)f * CD_FRAME_SIZE;
+			memcpy(sec, ctx->base_scratch + (size_t)f * CD_MAX_SECTOR_DATA, CD_MAX_SECTOR_DATA);
+			memcpy(sec + CD_MAX_SECTOR_DATA,
+			       ctx->sub_scratch + (size_t)f * CD_MAX_SUBCODE_DATA,
+			       CD_MAX_SUBCODE_DATA);
+			if ((src[f >> 3] & (1U << (f & 7U))) != 0U) {
+				memcpy(sec, s_cd_sync, 12);
+				chd_ecc_generate_fast(sec);
+			}
+		}
 	} else {
-		memset(ctx->sub_scratch, 0, sub_out);
-	}
-
-	for (uint32_t f = 0; f < frames; f++) {
-		uint8_t *sec = dest + (size_t)f * CD_FRAME_SIZE;
-		memcpy(sec, ctx->base_scratch + (size_t)f * CD_MAX_SECTOR_DATA, CD_MAX_SECTOR_DATA);
-		memcpy(sec + CD_MAX_SECTOR_DATA,
-		       ctx->sub_scratch + (size_t)f * CD_MAX_SUBCODE_DATA,
-		       CD_MAX_SUBCODE_DATA);
-		if ((src[f >> 3] & (1U << (f & 7U))) != 0U) {
-			memcpy(sec, s_cd_sync, 12);
-			chd_ecc_generate_fast(sec);
+		// Fast path (99.9%+ of hunks): zero subcodes directly in dest without sub_scratch bounce
+		for (uint32_t f = 0; f < frames; f++) {
+			uint8_t *sec = dest + (size_t)f * CD_FRAME_SIZE;
+			memcpy(sec, ctx->base_scratch + (size_t)f * CD_MAX_SECTOR_DATA, CD_MAX_SECTOR_DATA);
+			memset(sec + CD_MAX_SECTOR_DATA, 0, CD_MAX_SUBCODE_DATA);
+			if ((src[f >> 3] & (1U << (f & 7U))) != 0U) {
+				memcpy(sec, s_cd_sync, 12);
+				chd_ecc_generate_fast(sec);
+			}
 		}
 	}
 
@@ -625,18 +786,25 @@ static int decode_cdzs_fast(dec_core_ctx_t *ctx,
 	return 0;
 }
 
-static int decode_range(fast_chd_t *fc, int core_id,
-                        uint32_t h_base, uint32_t start_bi, uint32_t end_bi,
-                        int verify_crc_sw, uint8_t *dst_base,
-                        uint32_t *err_hunk_out, char *emsg, size_t elen) {
+static int decode_steal_loop(fast_chd_t *fc, int core_id,
+                             uint32_t h_base, uint32_t B,
+                             int verify_crc_sw, uint8_t *dst_base,
+                             uint32_t *err_hunk_out, char *emsg, size_t elen) {
 	dec_core_ctx_t *ctx = &fc->core[core_id];
-	for (uint32_t bi = start_bi; bi < end_bi; bi++) {
+	for (;;) {
+		if (__atomic_load_n(&fc->job_abort, __ATOMIC_RELAXED)) {
+			return 0;
+		}
+		uint32_t bi = __atomic_fetch_add(&fc->job_next_bi, 1U, __ATOMIC_RELAXED);
+		if (bi >= B) break;
+
 		uint32_t h   = h_base + bi;
 		uint8_t *dst = dst_base + (size_t)bi * fc->hdr->hunkbytes;
 		if (fc->job_fast[bi]) {
 			if (decode_cdzs_fast(ctx, fc->comp_slots[bi], fc->job_complen[bi],
 			                     fc->job_crc16[bi], verify_crc_sw, dst, emsg, elen) != 0) {
 				*err_hunk_out = h;
+				__atomic_store_n(&fc->job_abort, 1, __ATOMIC_RELAXED);
 				return -1;
 			}
 		} else {
@@ -644,6 +812,7 @@ static int decode_range(fast_chd_t *fc, int core_id,
 			if (cerr != CHDERR_NONE) {
 				snprintf(emsg, elen, "%s", chd_error_string(cerr));
 				*err_hunk_out = h;
+				__atomic_store_n(&fc->job_abort, 1, __ATOMIC_RELAXED);
 				return -1;
 			}
 		}
@@ -661,15 +830,14 @@ static void *fast_chd_worker_main(void *arg) {
 		if (!fc->work_ready && fc->stop) break;
 
 		uint32_t h_base   = fc->job_h_base;
-		uint32_t start_bi = fc->job_start;
-		uint32_t end_bi   = fc->job_end;
+		uint32_t B        = fc->job_B;
 		int      vcrc     = fc->job_verify_crc_sw;
 		uint8_t *dst_base = fc->job_dst_base;
 		pthread_mutex_unlock(&fc->mu);
 
 		uint32_t eh = 0;
 		char emsg[128] = {0};
-		int rc = decode_range(fc, 1, h_base, start_bi, end_bi, vcrc, dst_base, &eh, emsg, sizeof(emsg));
+		int rc = decode_steal_loop(fc, 1, h_base, B, vcrc, dst_base, &eh, emsg, sizeof(emsg));
 
 		pthread_mutex_lock(&fc->mu);
 		fc->job_err      = rc;
@@ -682,8 +850,22 @@ static void *fast_chd_worker_main(void *arg) {
 	return NULL;
 }
 
+static void fast_chd_decode_abort(fast_chd_t *fc) {
+	if (!fc || !fc->batch_active) return;
+	__atomic_store_n(&fc->job_abort, 1, __ATOMIC_RELAXED);
+	if (fc->worker_started) {
+		pthread_mutex_lock(&fc->mu);
+		while (fc->work_ready) {
+			pthread_cond_wait(&fc->cv_done, &fc->mu);
+		}
+		pthread_mutex_unlock(&fc->mu);
+	}
+	fc->batch_active = 0;
+}
+
 static void fast_chd_close(fast_chd_t *fc) {
 	if (!fc) return;
+	fast_chd_decode_abort(fc);
 	if (fc->worker_started) {
 		pthread_mutex_lock(&fc->mu);
 		fc->stop = 1;
@@ -695,16 +877,27 @@ static void fast_chd_close(fast_chd_t *fc) {
 		pthread_mutex_destroy(&fc->mu);
 		fc->worker_started = 0;
 	}
+	if (fc->ra_started) {
+		pthread_mutex_lock(&fc->ra_mu);
+		fc->ra_stop = 1;
+		pthread_cond_broadcast(&fc->ra_cv_req);
+		pthread_mutex_unlock(&fc->ra_mu);
+		pthread_join(fc->ra_tid, NULL);
+		pthread_cond_destroy(&fc->ra_cv_rdy);
+		pthread_cond_destroy(&fc->ra_cv_req);
+		pthread_mutex_destroy(&fc->ra_mu);
+		fc->ra_started = 0;
+	}
 	for (int i = 0; i < 2; i++) {
 		if (fc->core[i].dctx) ZSTD_freeDCtx(fc->core[i].dctx);
 		free(fc->core[i].base_scratch);
 		free(fc->core[i].sub_scratch);
 		if (fc->chd[i]) chd_close(fc->chd[i]);
+		free(fc->ra_slot[i]);
 	}
-	for (int k = 0; k < ACCEL_MAX_LANES; k++) {
+	for (uint32_t k = 0; k < EXTRACT_MACRO_HUNKS; k++) {
 		free(fc->comp_slots[k]);
 	}
-	free(fc->ra_buf);
 	if (fc->raw_fd >= 0) close(fc->raw_fd);
 	memset(fc, 0, sizeof(*fc));
 	fc->raw_fd = -1;
@@ -753,10 +946,10 @@ static int fast_chd_open(fast_chd_t *fc, const char *chd_path, char *errbuf, siz
 
 	// Open second independent handle for Core 1 parallel decode (non-fatal if OOM)
 	if (chd_open(chd_path, CHD_OPEN_READ, NULL, &fc->chd[1]) == CHDERR_NONE) {
-		chd_set_cache_budget(fc->chd[1], 2U * 1024U * 1024U);
+		chd_set_cache_budget(fc->chd[1], 1U * 1024U * 1024U);
 	}
 
-	// Enable direct v5 cdzs + NEON ECC fast-path when applicable
+	// Enable direct v5 cdzs + NEON ECC fast-path with double-buffered async reader
 	if (fc->hdr->version == 5 &&
 	    fc->hdr->rawmap != NULL &&
 	    fc->hdr->mapentrybytes == 12 &&
@@ -769,11 +962,15 @@ static int fast_chd_open(fast_chd_t *fc, const char *chd_path, char *errbuf, siz
 		if (has_cdzs) {
 			int rfd = open(chd_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
 			if (rfd >= 0) {
-				uint8_t *ra = (uint8_t *)malloc(EXTRACT_RA_SIZE);
+#if defined(POSIX_FADV_SEQUENTIAL)
+				(void)posix_fadvise(rfd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+				uint8_t *ra0 = (uint8_t *)malloc(EXTRACT_RA_SIZE);
+				uint8_t *ra1 = (uint8_t *)malloc(EXTRACT_RA_SIZE);
 				uint32_t frames = fc->hdr->hunkbytes / CD_FRAME_SIZE;
-				int ok = (ra != NULL);
+				int ok = (ra0 != NULL && ra1 != NULL);
 				fc->comp_cap = fc->hdr->hunkbytes;
-				for (int k = 0; k < ACCEL_MAX_LANES && ok; k++) {
+				for (uint32_t k = 0; k < EXTRACT_MACRO_HUNKS && ok; k++) {
 					fc->comp_slots[k] = (uint8_t *)malloc(fc->comp_cap);
 					if (!fc->comp_slots[k]) ok = 0;
 				}
@@ -788,13 +985,49 @@ static int fast_chd_open(fast_chd_t *fc, const char *chd_path, char *errbuf, siz
 					}
 				}
 				if (ok) {
-					fc->raw_fd  = rfd;
-					fc->ra_buf  = ra;
-					fc->fast_v5 = 1;
+					fc->raw_fd     = rfd;
+					fc->ra_slot[0] = ra0;
+					fc->ra_slot[1] = ra1;
+					fc->fast_v5    = 1;
+
+					// Find starting offset of first cdzs hunk and launch async reader thread
+					uint64_t start_off = 0;
+					int found_cdzs_off = 0;
+					for (uint32_t hi = 0; hi < fc->hdr->hunkcount; hi++) {
+						const uint8_t *rm = fc->hdr->rawmap + (size_t)hi * 12U;
+						uint8_t ctype = rm[0];
+						if (ctype < 4U && fc->hdr->compression[ctype] == CHD_CODEC_CD_ZSTD) {
+							uint32_t blen = get_be24(rm + 1);
+							if (blen > 0 && blen <= fc->comp_cap) {
+								start_off      = get_be48(rm + 4);
+								found_cdzs_off = 1;
+								break;
+							}
+						}
+					}
+					if (found_cdzs_off) {
+						fc->ra_slot_off[0]   = start_off;
+						fc->ra_slot_off[1]   = start_off + (uint64_t)EXTRACT_RA_SIZE;
+						fc->ra_slot_state[0] = 0; // NEED_FILL
+						fc->ra_slot_state[1] = 0; // NEED_FILL
+						fc->ra_cur           = 0;
+						fc->ra_cur_valid     = 0;
+						pthread_mutex_init(&fc->ra_mu, NULL);
+						pthread_cond_init(&fc->ra_cv_req, NULL);
+						pthread_cond_init(&fc->ra_cv_rdy, NULL);
+						if (pthread_create(&fc->ra_tid, NULL, fast_ra_thread_main, fc) == 0) {
+							fc->ra_started = 1;
+						} else {
+							pthread_cond_destroy(&fc->ra_cv_rdy);
+							pthread_cond_destroy(&fc->ra_cv_req);
+							pthread_mutex_destroy(&fc->ra_mu);
+						}
+					}
 				} else {
-					free(ra);
+					free(ra0);
+					free(ra1);
 					close(rfd);
-					for (int k = 0; k < ACCEL_MAX_LANES; k++) {
+					for (uint32_t k = 0; k < EXTRACT_MACRO_HUNKS; k++) {
 						free(fc->comp_slots[k]);
 						fc->comp_slots[k] = NULL;
 					}
@@ -827,12 +1060,13 @@ static int fast_chd_open(fast_chd_t *fc, const char *chd_path, char *errbuf, siz
 	return 0;
 }
 
-static int fast_chd_decode_batch(fast_chd_t *fc, uint32_t h_base, uint32_t B,
-                                 int verify_crc_sw, uint8_t *dst_base,
-                                 int out_fast_flags[ACCEL_MAX_LANES],
-                                 uint16_t out_exp_crcs[ACCEL_MAX_LANES],
-                                 char *errbuf, size_t errlen) {
-	// Stage 1: Prefetch compressed bytes on Core 0 from sequential 4 MiB RA buffer
+// Prefetch compressed bytes for B hunks (1..EXTRACT_MACRO_HUNKS) and wake Core 1
+// immediately so Core 1 decodes in parallel while Core 0 submits the prior batch
+// to FPGA HW SHA-1/CRC-16 (and async extract writer).
+static void fast_chd_decode_start(fast_chd_t *fc, uint32_t h_base, uint32_t B,
+                                  int verify_crc_sw, uint8_t *dst_base,
+                                  int out_fast_flags[EXTRACT_MACRO_HUNKS],
+                                  uint16_t out_exp_crcs[EXTRACT_MACRO_HUNKS]) {
 	for (uint32_t bi = 0; bi < B; bi++) {
 		fc->job_fast[bi]    = 0;
 		fc->job_complen[bi] = 0;
@@ -856,28 +1090,41 @@ static int fast_chd_decode_batch(fast_chd_t *fc, uint32_t h_base, uint32_t B,
 		if (out_exp_crcs)   out_exp_crcs[bi]   = fc->job_crc16[bi];
 	}
 
-	// Stage 2: Parallel dual-core decompression (Core 0 + Core 1)
-	uint64_t dt0 = telemetry_now_ns();
-	int rc0 = 0, rc1 = 0;
-	uint32_t eh0 = 0, eh1 = 0;
-	char emsg0[128] = {0}, emsg1[128] = {0};
+	fc->job_h_base        = h_base;
+	fc->job_B             = B;
+	fc->job_verify_crc_sw = verify_crc_sw;
+	fc->job_dst_base      = dst_base;
+	fc->job_err           = 0;
+	fc->job_err_hunk      = 0;
+	fc->job_err_msg[0]    = '\0';
+	__atomic_store_n(&fc->job_next_bi, 0U, __ATOMIC_RELEASE);
+	__atomic_store_n(&fc->job_abort, 0, __ATOMIC_RELEASE);
+	fc->batch_active = 1;
 
 	if (fc->worker_started && B >= 2U) {
-		uint32_t mid = B / 2U;
 		pthread_mutex_lock(&fc->mu);
-		fc->job_h_base        = h_base;
-		fc->job_start         = mid;
-		fc->job_end           = B;
-		fc->job_verify_crc_sw = verify_crc_sw;
-		fc->job_dst_base      = dst_base;
-		fc->job_err           = 0;
-		fc->work_ready        = 1;
+		fc->work_ready = 1;
 		pthread_cond_signal(&fc->cv_work);
 		pthread_mutex_unlock(&fc->mu);
+	}
+}
 
-		rc0 = decode_range(fc, 0, h_base, 0, mid, verify_crc_sw, dst_base,
-		                   &eh0, emsg0, sizeof(emsg0));
+// Core 0 joins Core 1's atomic work-stealing loop to finish all remaining hunks
+// in the active macro-batch, then synchronizes with Core 1.
+static int fast_chd_decode_finish(fast_chd_t *fc, char *errbuf, size_t errlen) {
+	if (!fc->batch_active) return 0;
 
+	uint64_t dt0 = telemetry_now_ns();
+	uint32_t eh0 = 0;
+	char emsg0[128] = {0};
+	int rc0 = decode_steal_loop(fc, 0, fc->job_h_base, fc->job_B,
+	                            fc->job_verify_crc_sw, fc->job_dst_base,
+	                            &eh0, emsg0, sizeof(emsg0));
+
+	int rc1 = 0;
+	uint32_t eh1 = 0;
+	char emsg1[128] = {0};
+	if (fc->worker_started) {
 		pthread_mutex_lock(&fc->mu);
 		while (fc->work_ready) {
 			pthread_cond_wait(&fc->cv_done, &fc->mu);
@@ -886,10 +1133,8 @@ static int fast_chd_decode_batch(fast_chd_t *fc, uint32_t h_base, uint32_t B,
 		eh1 = fc->job_err_hunk;
 		snprintf(emsg1, sizeof(emsg1), "%s", fc->job_err_msg);
 		pthread_mutex_unlock(&fc->mu);
-	} else {
-		rc0 = decode_range(fc, 0, h_base, 0, B, verify_crc_sw, dst_base,
-		                   &eh0, emsg0, sizeof(emsg0));
 	}
+	fc->batch_active = 0;
 	fc->arm_decode_ns += telemetry_now_ns() - dt0;
 
 	if (rc0 != 0) {
@@ -905,6 +1150,125 @@ static int fast_chd_decode_batch(fast_chd_t *fc, uint32_t h_base, uint32_t B,
 	return 0;
 }
 
+static inline int check_cancelled(chd_cancel_cb cb, void *ud) {
+	return (cb && cb(ud)) ? 1 : 0;
+}
+
+// Pipelined 4-hunk FPGA HW SHA-1 + 4x HW CRC-16 feeder for macro-batches (up to 16 hunks).
+// Leaves the final 4-hunk sub-batch in-flight on the FPGA so hardware hashing overlaps
+// with dual-core ARM decoding of the next macro-batch.
+typedef struct {
+	uint32_t h_base;
+	uint32_t B;
+	size_t   batch_bytes;
+	int      can_hw_crc16;
+	int      fast[EXTRACT_MACRO_HUNKS];
+	uint16_t crcs[EXTRACT_MACRO_HUNKS];
+} macro_meta_t;
+
+typedef struct {
+	int      inflight;
+	int      hw_crc;
+	uint32_t sub_B;
+	uint32_t sub_h_base;
+	int      fast[ACCEL_MAX_LANES];
+	uint16_t crcs[ACCEL_MAX_LANES];
+} sha_pipe_t;
+
+static int sha_pipe_collect(sha_pipe_t *sp, accel_backend_t *accel,
+                            chd_telemetry_t *telem, char *errbuf, size_t errlen) {
+	if (!sp->inflight) return 0;
+	uint16_t hw_crcs[ACCEL_MAX_LANES] = {0};
+	if (accel_sha1_update_collect_crc(accel, 0, sp->hw_crc, hw_crcs, NULL) != 0) {
+		sp->inflight = 0;
+		snprintf(errbuf, errlen, "FPGA HW SHA-1 collect failed");
+		return -1;
+	}
+	if (telem) {
+		telem->fpga_sha1_ns += accel->last_hw_wait_ns;
+		telem->fpga_wait_ns += accel->last_hw_wait_ns;
+	}
+	sp->inflight = 0;
+	if (sp->hw_crc) {
+		for (uint32_t bi = 0; bi < sp->sub_B; bi++) {
+			if (sp->fast[bi] && hw_crcs[bi] != sp->crcs[bi]) {
+				snprintf(errbuf, errlen, "Corrupt CHD: hunk %u HW CRC-16 mismatch",
+				         sp->sub_h_base + bi);
+				return -1;
+			}
+		}
+	}
+	return 0;
+}
+
+static int sha_pipe_feed_macro(sha_pipe_t *sp, accel_backend_t *accel,
+                               const uint8_t *buf, const macro_meta_t *m,
+                               uint32_t hunkbytes, chd_telemetry_t *telem,
+                               chd_cancel_cb cancel_cb, void *cancel_userdata,
+                               int *cancelled_out,
+                               char *errbuf, size_t errlen) {
+	size_t off = 0;
+	for (uint32_t s = 0; s < m->B; s += ACCEL_MAX_LANES) {
+		uint32_t sub_B = m->B - s;
+		if (sub_B > ACCEL_MAX_LANES) sub_B = ACCEL_MAX_LANES;
+
+		size_t sub_bytes = m->batch_bytes - off;
+		size_t max_sub   = (size_t)sub_B * hunkbytes;
+		if (sub_bytes > max_sub) sub_bytes = max_sub;
+
+		// Collect previous in-flight FPGA SHA-1/CRC-16 first so mailbox is idle
+		if (sha_pipe_collect(sp, accel, telem, errbuf, errlen) != 0) {
+			return -1;
+		}
+		// Safe idle-mailbox window: check live cancellation (including OSD trigger)
+		if (s == 0 && check_cancelled(cancel_cb, cancel_userdata)) {
+			if (cancelled_out) *cancelled_out = 1;
+			return 1;
+		}
+
+		int sub_hw_crc = (m->can_hw_crc16 && sub_bytes == max_sub);
+		if (accel_sha1_update_submit_crc(accel, buf + off, sub_bytes, 0,
+		                                 sub_hw_crc, (uint16_t)hunkbytes) != 1) {
+			snprintf(errbuf, errlen, "FPGA HW SHA-1 submit failed");
+			return -1;
+		}
+		if (telem) {
+			telem->fpga_ddr_wr_ns += accel->last_ddr_wr_ns;
+			telem->fpga_sha1_ns   += accel->last_hw_wait_ns;
+			telem->fpga_wait_ns   += accel->last_ddr_wr_ns + accel->last_hw_wait_ns;
+		}
+		sp->inflight   = 1;
+		sp->hw_crc     = sub_hw_crc;
+		sp->sub_B      = sub_B;
+		sp->sub_h_base = m->h_base + s;
+		for (uint32_t bi = 0; bi < sub_B; bi++) {
+			sp->fast[bi] = m->fast[s + bi];
+			sp->crcs[bi] = m->crcs[s + bi];
+		}
+		off += sub_bytes;
+	}
+	return 0;
+}
+
+static void prepare_macro_meta(macro_meta_t *m, uint32_t h_base, uint32_t B,
+                               uint32_t hunkbytes, uint64_t *remaining_io,
+                               int use_hw_sha1) {
+	uint64_t batch_bytes64 = 0;
+	uint64_t rem = *remaining_io;
+	for (uint32_t bi = 0; bi < B; bi++) {
+		uint64_t take = (rem < hunkbytes) ? rem : hunkbytes;
+		batch_bytes64 += take;
+		rem           -= take;
+	}
+	*remaining_io   = rem;
+	m->h_base       = h_base;
+	m->B            = B;
+	m->batch_bytes  = (size_t)batch_bytes64;
+	m->can_hw_crc16 = (use_hw_sha1 &&
+	                   m->batch_bytes == (size_t)B * hunkbytes &&
+	                   hunkbytes <= 65535U);
+}
+
 // ============================================================================
 // High-Speed Dual-Core NEON + FPGA HW SHA-1/CRC-16 CHD Verifier
 // ============================================================================
@@ -914,10 +1278,6 @@ static int sha1_is_all_zero(const uint8_t h[20]) {
 		if (h[i] != 0) return 0;
 	}
 	return 1;
-}
-
-static inline int check_cancelled(chd_cancel_cb cb, void *ud) {
-	return (cb && cb(ud)) ? 1 : 0;
 }
 
 int chd_fast_verify_file(const char *chd_path,
@@ -963,11 +1323,12 @@ int chd_fast_verify_file(const char *chd_path,
 		}
 	}
 
-	const uint32_t batch_hunks = (hdr->hunkbytes <= 20480U) ? ACCEL_MAX_LANES : 1U;
+	const uint32_t batch_hunks = (hdr->hunkbytes <= 20480U) ? EXTRACT_MACRO_HUNKS : 1U;
 	const size_t   vbuf_sz     = (size_t)batch_hunks * hdr->hunkbytes;
+	const size_t   sub_max_sz  = (size_t)((batch_hunks < ACCEL_MAX_LANES) ? batch_hunks : ACCEL_MAX_LANES) * hdr->hunkbytes;
 
 	int use_hw_sha1 = 0;
-	if (accel && accel->fpga_has_sha1 && vbuf_sz <= ACCEL_MAX_SHA_CHUNK) {
+	if (accel && accel->fpga_has_sha1 && sub_max_sz <= ACCEL_MAX_SHA_CHUNK) {
 		int used = 0;
 		if (accel_sha1_init(accel, &used) == 0 && used) {
 			use_hw_sha1 = 1;
@@ -985,143 +1346,100 @@ int chd_fast_verify_file(const char *chd_path,
 	}
 	uint8_t *vbuf[2] = { (uint8_t *)m0, (uint8_t *)m1 };
 
-	sha1_ctx_t sha;
+	sha1_ctx_t   sha;
+	sha_pipe_t   sp;
+	macro_meta_t meta[2];
+	memset(&sp, 0, sizeof(sp));
 	if (!use_hw_sha1) sha1_init(&sha);
 
-	uint64_t remaining     = hdr->logicalbytes;
-	uint64_t last_cb_ns    = telemetry_now_ns();
+	uint64_t remaining  = hdr->logicalbytes;
+	uint64_t last_cb_ns = telemetry_now_ns();
 	uint8_t  actual_rawsha1[20];
-	int      cur           = 0;
-	int      hw_inflight   = 0;
-	int      prev_hw_crc   = 0;
-	uint32_t prev_B        = 0;
-	uint32_t prev_h_base   = 0;
-	int      prev_fast[ACCEL_MAX_LANES] = {0};
-	uint16_t prev_crcs[ACCEL_MAX_LANES] = {0};
+	uint32_t h_next     = 0;
+	int      cur        = 0;
+	int      ret_code   = -1;
 
-	for (uint32_t h = 0; h < hdr->hunkcount; ) {
-		uint32_t B = hdr->hunkcount - h;
-		if (B > batch_hunks) B = batch_hunks;
-
-		uint64_t batch_bytes64 = 0;
-		uint64_t rem_tmp = remaining;
-		for (uint32_t bi = 0; bi < B; bi++) {
-			uint64_t take = (rem_tmp < hdr->hunkbytes) ? rem_tmp : hdr->hunkbytes;
-			batch_bytes64 += take;
-			rem_tmp       -= take;
+	// Prologue: decode first macro-batch (0..B0) across both ARM cores
+	{
+		uint32_t B0 = hdr->hunkcount;
+		if (B0 > batch_hunks) B0 = batch_hunks;
+		prepare_macro_meta(&meta[0], 0, B0, hdr->hunkbytes, &remaining, use_hw_sha1);
+		fast_chd_decode_start(&fc, 0, B0, !meta[0].can_hw_crc16, vbuf[0],
+		                      meta[0].fast, meta[0].crcs);
+		if (fast_chd_decode_finish(&fc, errbuf, errlen) != 0) {
+			goto verify_cleanup;
 		}
-		size_t batch_bytes = (size_t)batch_bytes64;
-		int can_hw_crc16 = (use_hw_sha1 &&
-		                    batch_bytes == (size_t)B * hdr->hunkbytes &&
-		                    hdr->hunkbytes <= 65535U);
+		h_next = B0;
+	}
 
-		int      cur_fast[ACCEL_MAX_LANES] = {0};
-		uint16_t cur_crcs[ACCEL_MAX_LANES] = {0};
-		if (fast_chd_decode_batch(&fc, h, B, !can_hw_crc16, vbuf[cur],
-		                          cur_fast, cur_crcs, errbuf, errlen) != 0) {
-			if (hw_inflight) accel_sha1_update_collect_crc(accel, 0, 0, NULL, NULL);
-			free(vbuf[0]); free(vbuf[1]);
-			fast_chd_close(&fc);
-			return -1;
+	// Main overlapped pipeline:
+	//   Async Reader Thread (2x4 MiB) || Core 1 decoding Batch N+1 || Core 0 feeding Batch N to FPGA SHA-1
+	for (;;) {
+		int next_slot    = cur ^ 1;
+		int next_started = 0;
+
+		if (h_next < hdr->hunkcount) {
+			uint32_t Bn = hdr->hunkcount - h_next;
+			if (Bn > batch_hunks) Bn = batch_hunks;
+			prepare_macro_meta(&meta[next_slot], h_next, Bn, hdr->hunkbytes, &remaining, use_hw_sha1);
+			fast_chd_decode_start(&fc, h_next, Bn, !meta[next_slot].can_hw_crc16,
+			                      vbuf[next_slot], meta[next_slot].fast, meta[next_slot].crcs);
+			h_next      += Bn;
+			next_started = 1;
 		}
-		remaining -= batch_bytes64;
 
-		uint32_t cur_h_base = h;
-		h += B;
-		int is_last = (h == hdr->hunkcount);
-
+		// Process already-decoded macro-batch in vbuf[cur] while Core 1 decodes vbuf[next_slot]
 		if (use_hw_sha1) {
-			if (hw_inflight) {
-				uint16_t hw_crcs[4] = {0};
-				if (accel_sha1_update_collect_crc(accel, 0, prev_hw_crc, hw_crcs, NULL) != 0) {
-					snprintf(errbuf, errlen, "Verify failed: FPGA SHA-1 collect error");
-					free(vbuf[0]); free(vbuf[1]);
-					fast_chd_close(&fc);
-					return -1;
-				}
-				hw_inflight = 0;
-				if (prev_hw_crc) {
-					for (uint32_t bi = 0; bi < prev_B; bi++) {
-						if (prev_fast[bi] && hw_crcs[bi] != prev_crcs[bi]) {
-							snprintf(errbuf, errlen, "Verify failed: hunk %u HW CRC-16 mismatch",
-							         prev_h_base + bi);
-							free(vbuf[0]); free(vbuf[1]);
-							fast_chd_close(&fc);
-							return -1;
-						}
-					}
-				}
+			int cancelled = 0;
+			int frc = sha_pipe_feed_macro(&sp, accel, vbuf[cur], &meta[cur], hdr->hunkbytes,
+			                              NULL, cancel_cb, cancel_userdata, &cancelled,
+			                              errbuf, errlen);
+			if (frc == 1 || cancelled) {
+				ret_code = 1;
+				goto verify_cleanup;
 			}
-
-			if (check_cancelled(cancel_cb, cancel_userdata)) {
-				free(vbuf[0]); free(vbuf[1]);
-				fast_chd_close(&fc);
-				return 1;
+			if (frc != 0) {
+				goto verify_cleanup;
 			}
 			uint64_t now = telemetry_now_ns();
 			if (progress_cb && (now - last_cb_ns > 180000000ULL)) {
 				if (telem) telem->verify_ns = now - vt0;
-				progress_cb("VERIFYING", cur_h_base, hdr->hunkcount, telem, progress_userdata);
+				progress_cb("VERIFYING", meta[cur].h_base + meta[cur].B,
+				            hdr->hunkcount, telem, progress_userdata);
 				last_cb_ns = now;
 			}
-
-			if (accel_sha1_update_submit_crc(accel, vbuf[cur], batch_bytes, 0,
-			                                 can_hw_crc16, (uint16_t)hdr->hunkbytes) != 1) {
-				snprintf(errbuf, errlen, "Verify failed: FPGA SHA-1 submit error");
-				free(vbuf[0]); free(vbuf[1]);
-				fast_chd_close(&fc);
-				return -1;
-			}
-			hw_inflight = 1;
-			prev_hw_crc = can_hw_crc16;
-			prev_B      = B;
-			prev_h_base = cur_h_base;
-			memcpy(prev_fast, cur_fast, sizeof(prev_fast));
-			memcpy(prev_crcs, cur_crcs, sizeof(prev_crcs));
-			cur ^= 1;
 		} else {
-			sha1_update(&sha, vbuf[cur], batch_bytes);
+			sha1_update(&sha, vbuf[cur], meta[cur].batch_bytes);
 			if (check_cancelled(cancel_cb, cancel_userdata)) {
-				free(vbuf[0]); free(vbuf[1]);
-				fast_chd_close(&fc);
-				return 1;
+				ret_code = 1;
+				goto verify_cleanup;
 			}
 			uint64_t now = telemetry_now_ns();
-			if (progress_cb && (is_last || now - last_cb_ns > 150000000ULL)) {
+			if (progress_cb && (!next_started || now - last_cb_ns > 150000000ULL)) {
 				if (telem) telem->verify_ns = now - vt0;
-				progress_cb("VERIFYING", h, hdr->hunkcount, telem, progress_userdata);
+				progress_cb("VERIFYING", meta[cur].h_base + meta[cur].B,
+				            hdr->hunkcount, telem, progress_userdata);
 				last_cb_ns = now;
 			}
 		}
+
+		if (!next_started) break;
+
+		// Core 0 joins Core 1 work-stealing loop to finish Batch N+1 while FPGA hashes trailing sub-batch of N
+		if (fast_chd_decode_finish(&fc, errbuf, errlen) != 0) {
+			goto verify_cleanup;
+		}
+		cur = next_slot;
 	}
 
 	if (use_hw_sha1) {
-		if (hw_inflight) {
-			uint16_t hw_crcs[4] = {0};
-			if (accel_sha1_update_collect_crc(accel, 0, prev_hw_crc, hw_crcs, NULL) != 0) {
-				snprintf(errbuf, errlen, "Verify failed: FPGA SHA-1 collect error");
-				free(vbuf[0]); free(vbuf[1]);
-				fast_chd_close(&fc);
-				return -1;
-			}
-			if (prev_hw_crc) {
-				for (uint32_t bi = 0; bi < prev_B; bi++) {
-					if (prev_fast[bi] && hw_crcs[bi] != prev_crcs[bi]) {
-						snprintf(errbuf, errlen, "Verify failed: hunk %u HW CRC-16 mismatch",
-						         prev_h_base + bi);
-						free(vbuf[0]); free(vbuf[1]);
-						fast_chd_close(&fc);
-						return -1;
-					}
-				}
-			}
+		if (sha_pipe_collect(&sp, accel, NULL, errbuf, errlen) != 0) {
+			goto verify_cleanup;
 		}
 		int used = 0;
 		if (accel_sha1_final(accel, actual_rawsha1, &used) != 0) {
 			snprintf(errbuf, errlen, "Verify failed: FPGA SHA-1 final error");
-			free(vbuf[0]); free(vbuf[1]);
-			fast_chd_close(&fc);
-			return -1;
+			goto verify_cleanup;
 		}
 		if (progress_cb) {
 			if (telem) telem->verify_ns = telemetry_now_ns() - vt0;
@@ -1142,6 +1460,16 @@ int chd_fast_verify_file(const char *chd_path,
 		return -1;
 	}
 	return 0;
+
+verify_cleanup:
+	fast_chd_decode_abort(&fc);
+	if (sp.inflight) {
+		accel_sha1_update_collect_crc(accel, 0, 0, NULL, NULL);
+	}
+	free(vbuf[0]);
+	free(vbuf[1]);
+	fast_chd_close(&fc);
+	return ret_code;
 }
 
 // ============================================================================
@@ -1778,7 +2106,8 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 	ext_writer_t ew;
 	int ew_alloc_ok = 0;
 	uint8_t *vbuf[2] = { NULL, NULL };
-	int hw_inflight = 0;
+	sha_pipe_t sp;
+	memset(&sp, 0, sizeof(sp));
 	chd_extract_result_t ret = EXTRACT_ERROR;
 
 	if (!data_final || !data_tmp || !bin_rel) {
@@ -1823,12 +2152,13 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 		}
 	}
 
-	// Setup double-buffered 32B-aligned batch buffers + FPGA HW SHA-1/CRC-16
-	const uint32_t batch_hunks = (hdr->hunkbytes <= 20480U) ? ACCEL_MAX_LANES : 1U;
+	// Setup double-buffered 32B-aligned macro-batch buffers (16 hunks = ~313 KiB) + FPGA HW SHA-1/CRC-16
+	const uint32_t batch_hunks = (hdr->hunkbytes <= 20480U) ? EXTRACT_MACRO_HUNKS : 1U;
 	const size_t   vbuf_sz     = (size_t)batch_hunks * hdr->hunkbytes;
+	const size_t   sub_max_sz  = (size_t)((batch_hunks < ACCEL_MAX_LANES) ? batch_hunks : ACCEL_MAX_LANES) * hdr->hunkbytes;
 
 	int use_hw_sha1 = 0;
-	if (accel && accel->fpga_has_sha1 && vbuf_sz <= ACCEL_MAX_SHA_CHUNK) {
+	if (accel && accel->fpga_has_sha1 && sub_max_sz <= ACCEL_MAX_SHA_CHUNK) {
 		int used = 0;
 		if (accel_sha1_init(accel, &used) == 0 && used) {
 			use_hw_sha1 = 1;
@@ -1849,109 +2179,75 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 		vbuf[1] = (uint8_t *)m1;
 	}
 
-	sha1_ctx_t sha;
+	sha1_ctx_t   sha;
+	macro_meta_t meta[2];
 	if (!use_hw_sha1) sha1_init(&sha);
 
-	// Main triple-overlapped extraction loop:
-	//   Core 0+1 NEON decode Batch N  ||  FPGA HW SHA-1/CRC-16 Batch N-1  ||  Async Writer Thread
+	// Quad-overlapped extraction loop:
+	//   Async Reader (2x4 MiB) || Core 1 decoding Batch N+1 || Core 0 FPGA SHA-1 + Async Writer (Batch N)
 	uint64_t remaining     = hdr->logicalbytes;
 	uint64_t total_written = 0;
 	uint64_t last_cb_ns    = telemetry_now_ns();
+	uint32_t h_next        = 0;
 	int      cur           = 0;
-	int      prev_hw_crc   = 0;
-	uint32_t prev_B        = 0;
-	uint32_t prev_h_base   = 0;
-	int      prev_fast[ACCEL_MAX_LANES] = {0};
-	uint16_t prev_crcs[ACCEL_MAX_LANES] = {0};
 
 	int      cur_track     = 0;
 	uint32_t track_frame   = 0;
 	uint8_t  swap_sec[2352];
 
-	for (uint32_t h = 0; h < hdr->hunkcount; ) {
-		uint32_t B = hdr->hunkcount - h;
-		if (B > batch_hunks) B = batch_hunks;
-
-		uint64_t batch_bytes64 = 0;
-		uint64_t rem_tmp = remaining;
-		for (uint32_t bi = 0; bi < B; bi++) {
-			uint64_t take = (rem_tmp < hdr->hunkbytes) ? rem_tmp : hdr->hunkbytes;
-			batch_bytes64 += take;
-			rem_tmp       -= take;
-		}
-		size_t batch_bytes = (size_t)batch_bytes64;
-		int can_hw_crc16 = (use_hw_sha1 &&
-		                    batch_bytes == (size_t)B * hdr->hunkbytes &&
-		                    hdr->hunkbytes <= 65535U);
-
-		int      cur_fast[ACCEL_MAX_LANES] = {0};
-		uint16_t cur_crcs[ACCEL_MAX_LANES] = {0};
-		if (fast_chd_decode_batch(&fc, h, B, !can_hw_crc16, vbuf[cur],
-		                          cur_fast, cur_crcs, errbuf, errlen) != 0) {
+	// Prologue: decode first macro-batch (0..B0) across both ARM cores
+	{
+		uint32_t B0 = hdr->hunkcount;
+		if (B0 > batch_hunks) B0 = batch_hunks;
+		prepare_macro_meta(&meta[0], 0, B0, hdr->hunkbytes, &remaining, use_hw_sha1);
+		fast_chd_decode_start(&fc, 0, B0, !meta[0].can_hw_crc16, vbuf[0],
+		                      meta[0].fast, meta[0].crcs);
+		if (fast_chd_decode_finish(&fc, errbuf, errlen) != 0) {
 			goto cleanup;
 		}
-		remaining -= batch_bytes64;
+		h_next = B0;
+	}
 
-		uint32_t cur_h_base = h;
-		h += B;
+	for (;;) {
+		int next_slot    = cur ^ 1;
+		int next_started = 0;
 
-		// Collect previous FPGA SHA-1 + verify 4x HW CRC-16
+		if (h_next < hdr->hunkcount) {
+			uint32_t Bn = hdr->hunkcount - h_next;
+			if (Bn > batch_hunks) Bn = batch_hunks;
+			prepare_macro_meta(&meta[next_slot], h_next, Bn, hdr->hunkbytes, &remaining, use_hw_sha1);
+			fast_chd_decode_start(&fc, h_next, Bn, !meta[next_slot].can_hw_crc16,
+			                      vbuf[next_slot], meta[next_slot].fast, meta[next_slot].crcs);
+			h_next      += Bn;
+			next_started = 1;
+		}
+
+		// Hash & verify already-decoded Batch N in vbuf[cur] while Core 1 decodes Batch N+1
 		if (use_hw_sha1) {
-			if (hw_inflight) {
-				uint16_t hw_crcs[4] = {0};
-				if (accel_sha1_update_collect_crc(accel, 0, prev_hw_crc, hw_crcs, NULL) != 0) {
-					snprintf(errbuf, errlen, "FPGA HW SHA-1 collect failed");
-					hw_inflight = 0;
-					goto cleanup;
-				}
-				telem_out->fpga_sha1_ns += accel->last_hw_wait_ns;
-				telem_out->fpga_wait_ns += accel->last_hw_wait_ns;
-				hw_inflight = 0;
-				if (prev_hw_crc) {
-					for (uint32_t bi = 0; bi < prev_B; bi++) {
-						if (prev_fast[bi] && hw_crcs[bi] != prev_crcs[bi]) {
-							snprintf(errbuf, errlen, "Corrupt CHD: hunk %u HW CRC-16 mismatch",
-							         prev_h_base + bi);
-							goto cleanup;
-						}
-					}
-				}
-			}
-
-			// Safe window (mailbox idle): check cancellation & report live progress
-			if (check_cancelled(opts->cancel_cb, opts->cancel_userdata)) {
+			int cancelled = 0;
+			int frc = sha_pipe_feed_macro(&sp, accel, vbuf[cur], &meta[cur], hdr->hunkbytes,
+			                              telem_out, opts->cancel_cb, opts->cancel_userdata,
+			                              &cancelled, errbuf, errlen);
+			if (frc == 1 || cancelled) {
 				ret = EXTRACT_CANCELLED;
 				goto cleanup;
 			}
-			{
-				uint64_t now = telemetry_now_ns();
-				if (progress_cb && (now - last_cb_ns > 150000000ULL)) {
-					telem_out->disk_read_ns     = fc.disk_read_ns;
-					telem_out->zstd_arm_ns      = fc.arm_decode_ns;
-					telem_out->disk_write_bg_ns = ew.bg_write_ns;
-					progress_cb("EXTRACTING", cur_h_base, hdr->hunkcount, telem_out, progress_userdata);
-					last_cb_ns = now;
-				}
-			}
-
-			// Submit current batch to FPGA HW SHA-1 + 4x HW CRC-16
-			if (accel_sha1_update_submit_crc(accel, vbuf[cur], batch_bytes, 0,
-			                                 can_hw_crc16, (uint16_t)hdr->hunkbytes) != 1) {
-				snprintf(errbuf, errlen, "FPGA HW SHA-1 submit failed");
+			if (frc != 0) {
 				goto cleanup;
 			}
-			telem_out->fpga_ddr_wr_ns += accel->last_ddr_wr_ns;
-			telem_out->fpga_sha1_ns   += accel->last_hw_wait_ns;
-			telem_out->fpga_wait_ns   += accel->last_ddr_wr_ns + accel->last_hw_wait_ns;
-			hw_inflight = 1;
-			prev_hw_crc = can_hw_crc16;
-			prev_B      = B;
-			prev_h_base = cur_h_base;
-			memcpy(prev_fast, cur_fast, sizeof(prev_fast));
-			memcpy(prev_crcs, cur_crcs, sizeof(prev_crcs));
+			uint64_t now = telemetry_now_ns();
+			if (progress_cb && (now - last_cb_ns > 150000000ULL)) {
+				telem_out->disk_read_ns     = fc.disk_read_ns;
+				telem_out->disk_read_bg_ns  = fc.disk_read_bg_ns;
+				telem_out->zstd_arm_ns      = fc.arm_decode_ns;
+				telem_out->disk_write_bg_ns = ew.bg_write_ns;
+				progress_cb("EXTRACTING", meta[cur].h_base + meta[cur].B,
+				            hdr->hunkcount, telem_out, progress_userdata);
+				last_cb_ns = now;
+			}
 		} else {
 			uint64_t st0 = telemetry_now_ns();
-			sha1_update(&sha, vbuf[cur], batch_bytes);
+			sha1_update(&sha, vbuf[cur], meta[cur].batch_bytes);
 			telem_out->sha1_arm_ns += telemetry_now_ns() - st0;
 
 			if (check_cancelled(opts->cancel_cb, opts->cancel_userdata)) {
@@ -1959,17 +2255,19 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 				goto cleanup;
 			}
 			uint64_t now = telemetry_now_ns();
-			if (progress_cb && (h == hdr->hunkcount || now - last_cb_ns > 150000000ULL)) {
+			if (progress_cb && (!next_started || now - last_cb_ns > 150000000ULL)) {
 				telem_out->disk_read_ns     = fc.disk_read_ns;
+				telem_out->disk_read_bg_ns  = fc.disk_read_bg_ns;
 				telem_out->zstd_arm_ns      = fc.arm_decode_ns;
 				telem_out->disk_write_bg_ns = ew.bg_write_ns;
-				progress_cb("EXTRACTING", h, hdr->hunkcount, telem_out, progress_userdata);
+				progress_cb("EXTRACTING", meta[cur].h_base + meta[cur].B,
+				            hdr->hunkcount, telem_out, progress_userdata);
 				last_cb_ns = now;
 			}
 		}
 
 		// Write decoded CD frames from vbuf[cur] to active .bin/.iso file(s)
-		size_t n_frames = batch_bytes / CD_FRAME_SIZE;
+		size_t n_frames = meta[cur].batch_bytes / CD_FRAME_SIZE;
 		for (size_t fi = 0; fi < n_frames && cur_track < num_tracks; fi++) {
 			const uint8_t *frame = vbuf[cur] + fi * CD_FRAME_SIZE;
 			const chd_track_info_t *tr = &tracks[cur_track];
@@ -2022,31 +2320,20 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 			}
 		}
 
-		if (use_hw_sha1) cur ^= 1;
+		if (!next_started) break;
+
+		// Core 0 joins Core 1 work-stealing loop to finish Batch N+1
+		if (fast_chd_decode_finish(&fc, errbuf, errlen) != 0) {
+			goto cleanup;
+		}
+		cur = next_slot;
 	}
 
 	// Collect final FPGA SHA-1 + verify 4x HW CRC-16 + finalize full-disc rawsha1
 	uint8_t actual_rawsha1[20];
 	if (use_hw_sha1) {
-		if (hw_inflight) {
-			uint16_t hw_crcs[4] = {0};
-			if (accel_sha1_update_collect_crc(accel, 0, prev_hw_crc, hw_crcs, NULL) != 0) {
-				snprintf(errbuf, errlen, "FPGA HW SHA-1 final collect failed");
-				hw_inflight = 0;
-				goto cleanup;
-			}
-			telem_out->fpga_sha1_ns += accel->last_hw_wait_ns;
-			telem_out->fpga_wait_ns += accel->last_hw_wait_ns;
-			hw_inflight = 0;
-			if (prev_hw_crc) {
-				for (uint32_t bi = 0; bi < prev_B; bi++) {
-					if (prev_fast[bi] && hw_crcs[bi] != prev_crcs[bi]) {
-						snprintf(errbuf, errlen, "Corrupt CHD: hunk %u HW CRC-16 mismatch",
-						         prev_h_base + bi);
-						goto cleanup;
-					}
-				}
-			}
+		if (sha_pipe_collect(&sp, accel, telem_out, errbuf, errlen) != 0) {
+			goto cleanup;
 		}
 		int used = 0;
 		if (accel_sha1_final(accel, actual_rawsha1, &used) != 0) {
@@ -2172,7 +2459,7 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 
 	// Update final telemetry
 	telem_out->disk_read_ns     = fc.disk_read_ns;
-	telem_out->disk_read_bg_ns  = fc.disk_read_ns;
+	telem_out->disk_read_bg_ns  = fc.disk_read_bg_ns;
 	telem_out->zstd_arm_ns      = fc.arm_decode_ns;
 	telem_out->chd_bytes_out    = total_written;
 	telem_out->hunks_cdzs       = hdr->hunkcount;
@@ -2204,7 +2491,8 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 	return EXTRACT_OK;
 
 cleanup:
-	if (hw_inflight) {
+	fast_chd_decode_abort(&fc);
+	if (sp.inflight) {
 		accel_sha1_update_collect_crc(accel, 0, 0, NULL, NULL);
 	}
 	if (ew_alloc_ok) {

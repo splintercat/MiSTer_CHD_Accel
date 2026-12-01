@@ -2,7 +2,9 @@
 
 ## 1. Platform Constraints: SuperStationᵒⁿᵉ (Cyclone V SE + 128 MB FPGA SDRAM)
 
-This project targets the **Retro Remake SuperStationᵒⁿᵉ** (and remains pin-compatible with standard DE10-Nano / MiSTer Pi boards equipped with a 128 MB SDRAM module), built around the **Intel Cyclone V SE `5CSEBA6U23I7`** SoC:
+This project targets the **Retro Remake SuperStationᵒⁿᵉ** and remains compatible with **any standard DE10-Nano / MiSTer Pi board (with or without an SDRAM module installed)**, built around the **Intel Cyclone V SE `5CSEBA6U23I7`** SoC:
+
+> **Current SDRAM Status (`v1.8`):** The shipped FPGA core (`chd_accel.rbf`) does **not** require an external SDRAM module — all `SDRAM_*` pins are currently tri-stated (`'Z'`), and all 4 Zstd lanes (including Huffman literal encoders), hardware FLAC, and streaming SHA-1/CRC-16 run purely on on-chip Cyclone V M10K BRAM (`484 / 553` blocks) plus the shared 1 GB HPS DDR3 (`0x3000_0000`). The SDRAM notes below reflect hardware capability available for optional future deep hash-chain offload.
 
 | Resource | Available on SuperStationᵒⁿᵉ | Notes |
 | :--- | :--- | :--- |
@@ -189,7 +191,7 @@ In Zstandard, the FSE sequence bitstream is decoded **backwards** (from the end 
 | Memory | Role in `mister-chd-accel` | Why |
 | :--- | :--- | :--- |
 | **HPS DDR3 (1 GB, `0x3000_0000` window)** | Host↔FPGA zero-copy descriptor ring, raw hunk input buffers, finalized CHD hunk output buffers | Directly accessible by ARM Linux (`mmap`) with zero extra copy; FPGA masters it over `f2h_sdram` |
-| **FPGA BGA SDRAM (128 MB, `SDRAM_*` pins)** | Dedicated FPGA-side scratchpad (offloaded per-lane Literal/Sequence buffers, deeper hash tables, or large burst staging cache) | 100% isolated from ARM Linux and HDMI `/dev/fb0` DDR3 traffic; frees scarce M10K BRAM for more Zstd lanes or higher-ratio encoding |
+| **FPGA BGA SDRAM (128 MB, `SDRAM_*` pins)** | **Currently unused in `v1.8`** (tri-stated `'Z'`; no SDRAM module required to run). Reserved for optional future deep hash-chain offload | 100% isolated from ARM Linux and HDMI `/dev/fb0` DDR3 traffic if enabled in a future revision |
 
 ---
 

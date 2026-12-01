@@ -25,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - **Accelerated post-conversion `VERIFYING` & DDR3 burst copy (`sw/src/chd_extract.c`, `sw/src/chd_writer.c`, `sw/src/accel_backend.c`)**:
-  - Replaced the single-threaded `libchdr` verification loop in `verify_chd_file()` with `chd_fast_verify_file()`, using `chd_set_cache_budget()` (2 MiB sequential read-ahead), direct v5 `cdzs` 4 MiB prefetch + dual-core ARM NEON Zstd/ECC verification, and overlapped FPGA HW SHA-1 + 4× HW CRC-16 validation.
+  - Replaced the single-threaded `libchdr` verification loop in `verify_chd_file()` with `chd_fast_verify_file()`, using a double-buffered `2 × 4 MiB` async background `.chd` reader thread (`POSIX_FADV_SEQUENTIAL`), 16-hunk atomic work-stealing dual-core ARM NEON Zstd/ECC decoding (shared by both `VERIFYING` and `--extract`), zero-copy zero-subcode fast path, and overlapped FPGA HW SHA-1 + 4× HW CRC-16 validation.
   - Added ARMv7 `pld [%[s], #64]` cache prefetching to `ddr_copy_to()` to reduce DDR3 write stall overhead during fused DMA batches.
 - **Version bump to `1.8` (`Makefile`, `fpga/chd_accel.sv`, `fpga/rtl/chd_accel_dma.sv`, `sw/src/main.c`, `sw/src/chd_probe.c`, `sw/scripts/chd_converter.sh`, `sw/scripts/chd_lookup.py`, `README.md`)**:
   - Updated release version, FPGA hardware version (`v1.8`), `chd_probe` capability flags (`[FUSED]`, `[HIGH-COMP]`), `--version` banners, GnuDB/HTTP user-agent strings, and README documentation.
