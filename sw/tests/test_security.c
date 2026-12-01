@@ -17,6 +17,7 @@
 #include "disc_id.h"
 #include "fpga_fb.h"
 #include "libchdr/cdrom.h"
+#include "sha1.h"
 #include "telemetry.h"
 
 static int g_failures = 0;
@@ -660,9 +661,231 @@ static void test_chd_extract_roundtrip_and_safety(const char *tmp) {
 	      "chd_scan_dir must find regular .chd file");
 	cue_list_free(&clist);
 
+	// 2f. Pre-existing .bin overwrite protection when overwrite == 0 (even if .cue is absent!)
+	{
+		char mix_cue_out[640];
+		snprintf(mix_cue_out, sizeof(mix_cue_out), "%s/mix_disc/mix_disc.cue", dir_mix);
+		REQUIRE(unlink(mix_cue_out) == 0);
+		// Put a sentinel string into mix_disc.bin so we can verify it is not clobbered
+		const char *sentinel = "KEEP_EXISTING_BIN_SENTINEL";
+		write_file_bytes(ext_bin_p, sentinel, strlen(sentinel));
+
+		eopts.format     = EXTRACT_FMT_CUE_SINGLE;
+		eopts.overwrite  = 0;
+		eopts.delete_chd = 0;
+		eopts.cancel_cb  = NULL;
+		CHECK(chd_extract_disc(mix_chd, &eopts, &accel, &telem, NULL, NULL,
+		                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_SKIPPED_EXISTS,
+		      "extract with overwrite=0 must skip when target .bin already exists even without .cue");
+		size_t slen = 0;
+		uint8_t *sbuf = read_entire_file(ext_bin_p, &slen);
+		CHECK(sbuf != NULL && slen == strlen(sentinel) && memcmp(sbuf, sentinel, slen) == 0,
+		      "existing .bin must remain untouched when overwrite=0");
+		free(sbuf);
+	}
+
+	// 2g. FAT/exFAT illegal character & leading-dot sanitization during extraction
+	{
+		char dir_san[512], weird_chd[640];
+		snprintf(dir_san, sizeof(dir_san), "%s/ext_san", tmp);
+		REQUIRE(mkdir(dir_san, 0755) == 0);
+		snprintf(weird_chd, sizeof(weird_chd), "%s/.Bad:Name?Test.chd", dir_san);
+		size_t msz = 0;
+		uint8_t *mbytes = read_entire_file(mix_chd, &msz);
+		REQUIRE(mbytes != NULL);
+		write_file_bytes(weird_chd, mbytes, msz);
+		free(mbytes);
+
+		eopts.format     = EXTRACT_FMT_CUE_SINGLE;
+		eopts.overwrite  = 0;
+		eopts.delete_chd = 0;
+		CHECK(chd_extract_disc(weird_chd, &eopts, &accel, &telem, NULL, NULL,
+		                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_OK,
+		      "extraction of .chd with leading dot and FAT-illegal chars must succeed via sanitization");
+		char expected_cue[640];
+		snprintf(expected_cue, sizeof(expected_cue), "%s/Bad_Name_Test/Bad_Name_Test.cue", dir_san);
+		CHECK(strcmp(out_pri, expected_cue) == 0,
+		      "sanitized extraction path must strip leading dot and replace : and ? with _");
+		CHECK(stat(expected_cue, &st) == 0,
+		      "sanitized .cue output file must exist on disk");
+	}
+
 	free(orig_mix);
 	free(orig_m1);
 	free(disc);
+	accel_free(&accel);
+}
+
+static void put_be16_t(uint8_t *p, uint16_t v) {
+	p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v;
+}
+static void put_be32_t(uint8_t *p, uint32_t v) {
+	p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+	p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
+}
+static void put_be64_t(uint8_t *p, uint64_t v) {
+	put_be32_t(p, (uint32_t)(v >> 32));
+	put_be32_t(p + 4, (uint32_t)v);
+}
+
+// Writes a minimal uncompressed CHD v5 file with 1 hunk of zeroed payload + custom CHT2 metadata entries
+static void write_synthetic_v5_chd(const char *path,
+                                   uint32_t unitbytes, uint32_t hunkbytes, uint64_t logicalbytes,
+                                   const char *const metas[], int num_metas) {
+	uint8_t *payload = (uint8_t *)calloc(1, hunkbytes);
+	REQUIRE(payload != NULL);
+	uint8_t digest[20];
+	sha1_ctx_t sc;
+	sha1_init(&sc);
+	sha1_update(&sc, payload, (size_t)logicalbytes);
+	sha1_final(&sc, digest);
+
+	const uint64_t map_off  = 124ULL;
+	const uint64_t data_off = (uint64_t)hunkbytes; // block index 1 -> offset = 1 * hunkbytes
+	const uint64_t meta_off = data_off + (uint64_t)hunkbytes;
+
+	uint8_t hdr[124];
+	memset(hdr, 0, sizeof(hdr));
+	memcpy(hdr, "MComprHD", 8);
+	put_be32_t(hdr + 8,  124U);
+	put_be32_t(hdr + 12, 5U);
+	put_be64_t(hdr + 32, logicalbytes);
+	put_be64_t(hdr + 40, map_off);
+	put_be64_t(hdr + 48, (num_metas > 0) ? meta_off : 0ULL);
+	put_be32_t(hdr + 56, hunkbytes);
+	put_be32_t(hdr + 60, unitbytes);
+	memcpy(hdr + 64, digest, 20);
+	memcpy(hdr + 84, digest, 20);
+
+	FILE *f = fopen(path, "wb");
+	REQUIRE(f != NULL);
+	REQUIRE(fwrite(hdr, 1, sizeof(hdr), f) == sizeof(hdr));
+	// Uncompressed v5 map: 1 BE32 block index = 1 (offset = hunkbytes)
+	uint8_t map_entry[4];
+	put_be32_t(map_entry, 1U);
+	REQUIRE(fwrite(map_entry, 1, 4, f) == 4);
+	// Pad up to data_off
+	uint64_t cur = 128ULL;
+	while (cur < data_off) {
+		fputc(0, f);
+		cur++;
+	}
+	REQUIRE(fwrite(payload, 1, hunkbytes, f) == hunkbytes);
+	free(payload);
+
+	// Write CHT2 metadata chain
+	uint64_t mcur = meta_off;
+	for (int i = 0; i < num_metas; i++) {
+		uint32_t mlen = (uint32_t)strlen(metas[i]) + 1U;
+		uint64_t next = (i + 1 < num_metas) ? (mcur + 16ULL + mlen) : 0ULL;
+		uint8_t mhdr[16];
+		put_be32_t(mhdr + 0, 0x43485432U); // 'CHT2'
+		mhdr[4] = 0x01;                    // CHD_MDFLAGS_CHECKSUM
+		mhdr[5] = (uint8_t)((mlen >> 16) & 0xFFU);
+		put_be16_t(mhdr + 6, (uint16_t)(mlen & 0xFFFFU));
+		put_be64_t(mhdr + 8, next);
+		REQUIRE(fwrite(mhdr, 1, 16, f) == 16);
+		REQUIRE(fwrite(metas[i], 1, mlen, f) == mlen);
+		mcur = next;
+	}
+	fclose(f);
+}
+
+static void test_chd_extract_malformed_and_paths(const char *tmp) {
+	printf("[TEST] Malformed CHD geometry/metadata defense & rip path truncation safety...\n");
+
+	char dir_bad[512];
+	snprintf(dir_bad, sizeof(dir_bad), "%s/ext_malformed", tmp);
+	REQUIRE(mkdir(dir_bad, 0755) == 0);
+
+	accel_backend_t accel;
+	REQUIRE(accel_init_ex(&accel, 3, 1) == 0);
+
+	chd_extract_opts_t eopts;
+	memset(&eopts, 0, sizeof(eopts));
+	eopts.format     = EXTRACT_FMT_CUE_SPLIT;
+	eopts.overwrite  = 1;
+	eopts.delete_chd = 1; // Ensure rejected CHDs are NEVER deleted!
+
+	chd_telemetry_t telem;
+	char out_pri[CUE_PATH_MAX] = {0}, err[256] = {0};
+	chd_extract_fmt_t act_fmt = EXTRACT_FMT_CUE_SPLIT;
+	struct stat st;
+
+	// 1. Non-CD geometry (unitbytes=512, hunkbytes=1024 < 2448) with CHT2 metadata
+	{
+		char p[640];
+		snprintf(p, sizeof(p), "%s/non_cd_geom.chd", dir_bad);
+		const char *m[] = { "TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:1 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0" };
+		write_synthetic_v5_chd(p, 512U, 1024U, 1024ULL, m, 1);
+		CHECK(chd_extract_disc(p, &eopts, &accel, &telem, NULL, NULL,
+		                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_ERROR,
+		      "chd_extract_disc must reject non-CD unitbytes/hunkbytes geometry");
+		CHECK(stat(p, &st) == 0, "rejected non-CD CHD must not be deleted");
+	}
+
+	// 2. Duplicate track numbers (would collide on split .bin output filenames)
+	{
+		char p[640];
+		snprintf(p, sizeof(p), "%s/dup_track.chd", dir_bad);
+		const char *m[] = {
+			"TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:4 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0",
+			"TRACK:1 TYPE:AUDIO SUBTYPE:NONE FRAMES:4 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0"
+		};
+		write_synthetic_v5_chd(p, 2448U, 8U * 2448U, 8ULL * 2448ULL, m, 2);
+		CHECK(chd_extract_disc(p, &eopts, &accel, &telem, NULL, NULL,
+		                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_ERROR,
+		      "chd_extract_disc must reject duplicate CHD track numbers");
+		CHECK(stat(p, &st) == 0, "rejected duplicate-track CHD must not be deleted");
+	}
+
+	// 3. 32-bit frames + pad_frames overflow (FRAMES=4294967295 -> pad_frames=1 -> wraps to 0)
+	{
+		char p[640];
+		snprintf(p, sizeof(p), "%s/overflow_frames.chd", dir_bad);
+		const char *m[] = {
+			"TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:4294967295 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0"
+		};
+		write_synthetic_v5_chd(p, 2448U, 4U * 2448U, 4ULL * 2448ULL, m, 1);
+		CHECK(chd_extract_disc(p, &eopts, &accel, &telem, NULL, NULL,
+		                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_ERROR,
+		      "chd_extract_disc must reject overflowing track frame counts");
+		CHECK(stat(p, &st) == 0, "rejected overflowing-frames CHD must not be deleted");
+	}
+
+	// 4. Truncated logicalbytes shorter than track metadata (20 frames claimed, 4 frames present)
+	{
+		char p[640];
+		snprintf(p, sizeof(p), "%s/short_logical.chd", dir_bad);
+		const char *m[] = {
+			"TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:12 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0",
+			"TRACK:2 TYPE:AUDIO SUBTYPE:NONE FRAMES:8 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0"
+		};
+		write_synthetic_v5_chd(p, 2448U, 4U * 2448U, 4ULL * 2448ULL, m, 2);
+		CHECK(chd_extract_disc(p, &eopts, &accel, &telem, NULL, NULL,
+		                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_ERROR,
+		      "chd_extract_disc must reject CHD whose logicalbytes is shorter than track metadata");
+		CHECK(stat(p, &st) == 0, "rejected short-logicalbytes CHD must not be deleted");
+	}
+
+	// 5. Rip destination path truncation defense (overlong --drive root must clear out_dir rather than truncate)
+	{
+		disc_identity_t id;
+		memset(&id, 0, sizeof(id));
+		snprintf(id.mister_folder, sizeof(id.mister_folder), "PSX");
+		snprintf(id.folder_name, sizeof(id.folder_name), "LongGameTitle");
+		char huge_root[CUE_PATH_MAX];
+		memset(huge_root, 'a', sizeof(huge_root) - 1);
+		huge_root[0] = '/';
+		huge_root[sizeof(huge_root) - 1] = '\0';
+		char out_dir[CUE_PATH_MAX];
+		char mode_desc[192];
+		disc_resolve_rip_dir(&id, RIP_DEST_DRIVE, huge_root, NULL,
+		                     out_dir, sizeof(out_dir), mode_desc, sizeof(mode_desc));
+		CHECK(out_dir[0] == '\0',
+		      "disc_resolve_rip_dir must refuse overlong drive root instead of silently truncating");
+	}
+
 	accel_free(&accel);
 }
 
@@ -679,6 +902,7 @@ int main(void) {
 	test_ansi_parser_safety();
 	test_ecc_generate_fast_exact();
 	test_chd_extract_roundtrip_and_safety(tmp);
+	test_chd_extract_malformed_and_paths(tmp);
 
 	if (g_failures == 0) {
 		printf("\nALL C SECURITY REGRESSION TESTS PASSED!\n");

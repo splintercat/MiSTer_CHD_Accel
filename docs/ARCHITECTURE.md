@@ -1,208 +1,188 @@
 # System & FPGA Architecture (`mister-chd-accel`)
 
-## 1. Platform Constraints: SuperStationᵒⁿᵉ (Cyclone V SE + 128 MB FPGA SDRAM)
+## 1. Platform Constraints: SuperStationᵒⁿᵉ / DE10-Nano (Cyclone V SE)
 
-This project targets the **Retro Remake SuperStationᵒⁿᵉ** and remains compatible with **any standard DE10-Nano / MiSTer Pi board (with or without an SDRAM module installed)**, built around the **Intel Cyclone V SE `5CSEBA6U23I7`** SoC:
+This project targets the **Retro Remake SuperStationᵒⁿᵉ + SuperDock** and remains compatible with **any standard DE10-Nano / MiSTer Pi board (with or without an SDRAM module installed)**, built around the **Intel Cyclone V SE `5CSEBA6U23I7`** SoC:
 
-> **Current SDRAM Status (`v1.8`):** The shipped FPGA core (`chd_accel.rbf`) does **not** require an external SDRAM module — all `SDRAM_*` pins are currently tri-stated (`'Z'`), and all 4 Zstd lanes (including Huffman literal encoders), hardware FLAC, and streaming SHA-1/CRC-16 run purely on on-chip Cyclone V M10K BRAM (`484 / 553` blocks) plus the shared 1 GB HPS DDR3 (`0x3000_0000`). The SDRAM notes below reflect hardware capability available for optional future deep hash-chain offload.
+> **Current SDRAM Status (`v1.8`):** The shipped FPGA core (`chd_accel.rbf`) does **not** require an external SDRAM module — all `SDRAM_*` pins are currently tri-stated (`'Z'`), and all 4 Zstd lanes (including Huffman literal encoders), hardware FLAC, streaming SHA-1/CRC-16, and the 80×30 HDMI/CRT text framebuffer run purely on on-chip Cyclone V M10K BRAM (`484 / 553` blocks) plus the shared 1 GB HPS DDR3 (`0x3000_0000`). The SDRAM notes below reflect hardware capability available for optional future deep hash-chain offload.
 
 | Resource | Available on SuperStationᵒⁿᵉ | Notes |
 | :--- | :--- | :--- |
-| **Logic Elements (LEs)** | ~110,000 (~41,910 ALMs) | Shared with MiSTer `sys/` HDMI/analog framebuffer shell |
-| **Embedded RAM (M10K)** | 553 blocks (5,530 Kbits / ~691 KB) | Fast on-chip BRAM for active LZ77 windows & low-latency FIFOs |
-| **MLAB (Distributed RAM)** | ~621 Kbits | Good for small FIFOs, FSE tables, and pipeline stages |
-| **Variable-Precision DSPs** | 112 blocks | Useful for hashing/multiplies if needed |
-| **FPGA-Local SDRAM** | **128 MB built-in BGA SDRAM** (16-bit, up to ~133–143 MHz, ~266–286 MB/s peak) | **Guaranteed on every SuperStationᵒⁿᵉ!** Zero ARM/HDMI bus contention; ideal for offloading large scratch buffers, deeper hash tables, and MicroSD write-burst staging |
-| **HPS CPU** | Dual-core ARM Cortex-A9 @ 800 MHz | Runs MiSTer Linux (ARMv7 hard-float) |
-| **HPS DDR3** | 1 GB DDR3-800 (shared) | Accessible by FPGA at high speed via `f2h_sdram` AXI ports for zero-copy ARM↔FPGA I/O |
-| **Video Output** | HDMI + 24-bit ADV7125 Analog DAC (VGA/DIN10/Component/Composite) | **Critical:** Both HDMI and analog DAC are driven by the **FPGA**, so our `.rbf` must retain the MiSTer `sys/` framebuffer passthrough |
-| **Networking** | Built-in Wi-Fi + Ethernet | Enables direct `./scripts/build.sh deploy <ip>` over SSH |
+| **Logic Elements (LEs)** | ~110,000 (41,910 ALMs) | Shared with MiSTer `sys/` HDMI/analog video shell |
+| **Embedded RAM (M10K)** | 553 blocks (5,530 Kbits / ~691 KB) | On-chip BRAM for LZ77 windows, Huffman encoders, FLAC, hash tables, and text VRAM |
+| **MLAB (Distributed RAM)** | ~621 Kbits | Small FIFOs, FSE tables, and pipeline stages |
+| **Variable-Precision DSPs** | 112 blocks | Used for Knuth hash multiplies (35 / 112 DSPs in `v1.8`) |
+| **FPGA-Local SDRAM** | **128 MB built-in BGA SDRAM** (16-bit, up to ~133–143 MHz) | Currently unused (tri-stated `'Z'`); available for optional future deep hash-chain offload |
+| **HPS CPU** | Dual-core ARM Cortex-A9 @ 800 MHz | Runs MiSTer Linux (ARMv7 hard-float + NEON SIMD) |
+| **HPS DDR3** | 1 GB DDR3-800 (shared) | Accessed by FPGA over `f2h_sdram1` (`DDRAM_*`, 64-bit @ 100 MHz) at `0x3000_0000` |
+| **Video Output** | HDMI + 24-bit ADV7125 Analog DAC (VGA/DIN10/Component/Composite) | Driven by the FPGA's built-in 80×30 hardware text renderer (`status_video.sv`) via MiSTer `sys/` |
+| **Networking** | Built-in Wi-Fi + Ethernet | Enables `./scripts/build.sh deploy <ip>` over SSH and online Redump/MusicBrainz/GnuDB lookups |
 
 ---
 
-## 2. Why a MiSTer Script + Custom `.rbf` (with `sys/` Framebuffer)
+## 2. Why a Hybrid ARM + Custom `.rbf` Co-Design
 
-Standard MiSTer `.rbf` cores cannot directly traverse directories, create new `.chd` files, or delete `.bin`/`.cue` files on `/media/fat` or `/media/usb*`—those operations live on the ARM Linux side (HPS).
+Standard MiSTer `.rbf` cores cannot directly traverse directories, read `/dev/sr0` optical drives, create `.chd` files, or safely delete `.bin`/`.cue`/`.iso` files on `/media/fat` or `/media/usb*` — those operations live on the ARM Linux side (HPS).
 
-Conversely, the DE10-Nano's HDMI transmitter (ADV7513) is physically wired to the **FPGA**, not the ARM HPS. When you open MiSTer's **Scripts** menu, `Main_MiSTer` suspends its OSD and displays the Linux framebuffer (`/dev/fb0` / `/dev/tty1`) through the currently loaded `menu.rbf` core's `sys/` video pipeline.
-
-Therefore, the system uses a **hybrid co-design**:
+Conversely, the DE10-Nano's HDMI transmitter (ADV7513) and analog video DAC are physically wired to the **FPGA**, not the ARM HPS. When `chd_accel.rbf` is loaded (either by `Scripts -> chd_converter` / `chd_ripper` or directly via `_Utility -> chd_accel`), the FPGA renders its own **80×30 hardware text framebuffer** (`status_video.sv` + `text_vram.sv` + `font8x16_rom.sv`), showing an idle splash screen on boot and live ANSI-parsed TUI/progress frames pushed from ARM via `CMD_VIDEO_WRITE`.
 
 ```mermaid
 flowchart LR
-    subgraph HPS["ARM Cortex-A9 (MiSTer Linux)"]
-        TUI["Scripts TUI\n(Controller + Keyboard\non /dev/fb0)"]
-        FS["CUE/BIN Scanner\n& Safe Deleter"]
-        MUX["CHD v5 Muxer\n+ Subcode Zlib\n+ Optional FLAC (cdfl)"]
-        DRV["Accelerator Driver\n(/dev/mem LW-AXI +\nCMA/Reserved DDR3)"]
+    subgraph HPS["ARM Cortex-A9 (MiSTer Linux, Dual-Core NEON)"]
+        TUI["TUI / CLI / Watcher\n(ANSI -> 80x30 Cells,\nevdev + hps_io Pad/OSD)"]
+        IO["CUE/ISO Scanner,\nOptical Ripper (/dev/sr0),\nCHD Writer & Extractor"]
+        DRV["accel_backend.c\n(/dev/mem O_SYNC + flock\n320 KiB @ 0x3000_0000)"]
     end
 
-    subgraph DDR["Shared HPS DDR3 (1 GB)"]
-        RING["Descriptor Ring +\nHost I/O Hunk Buffers"]
+    subgraph DDR["Shared HPS DDR3 (320 KiB Window @ 0x3000_0000)"]
+        MBX["Mailbox Words 0..10\n+ 4x 24 KiB In/Out Slots\n+ 80 KiB SHA-1 Buffer\n+ 4.8 KiB Text VRAM"]
     end
 
-    subgraph SDRAM["Built-In FPGA SDRAM (128 MB)"]
-        STG["Offloaded Lane Scratch /\nDeep Hash & Burst Staging"]
+    subgraph FPGA["Cyclone V FPGA (chd_accel.rbf @ 100 MHz)"]
+        DMA["chd_accel_dma.sv\n(DDRAM 64-bit Burst Master)"]
+        Z["4x zstd_lane.sv\n(+ zstd_huf_enc.sv)"]
+        FLAC["flac_enc.sv\n(RFC 9639, 0 DSP)"]
+        SHA["sha1_stream.sv +\ncrc16_ccitt.sv"]
+        VID["status_video.sv +\ntext_vram.sv (80x30)\n-> MiSTer sys/ HDMI+CRT"]
+        OSD["hps_io 24-bit OSD\n& Unified Gamepad/PS2"]
     end
 
-    subgraph FPGA["Cyclone V FPGA (chd_accel.rbf)"]
-        SYS["Minimal MiSTer sys/\n(HDMI + Analog FB\nfb_en = 1)"]
-        CSR["CSR Regs\n(lwhps2fpga)"]
-        DMA["Scatter-Gather DMA\n(f2h_sdram 64/128-bit)"]
-        SDRCTRL["SDRAM Controller\n(16-bit @ 133 MHz)"]
-        SHA["Streaming SHA-1\nHardware Engine"]
-        Z0["Zstd Lane 0"]
-        Z1["Zstd Lane 1"]
-        Z2["Zstd Lane 2..N"]
-    end
-
-    TUI --> FS --> MUX --> DRV
-    DRV <-->|"Registers / IRQ"| CSR
-    DRV <-->|"Zero-Copy Buffers"| RING
-    RING <-->|"f2h_sdram AXI"| DMA
+    TUI --> IO --> DRV
+    DRV <-->|"ARMv7 32B ldmia/stmia Bursts"| MBX
+    MBX <-->|"f2h_sdram1 64-bit AXI"| DMA
+    DMA <--> Z
+    DMA <--> FLAC
     DMA --> SHA
-    DMA <--> Z0
-    DMA <--> Z1
-    DMA <--> Z2
-    Z0 <--> SDRCTRL
-    Z1 <--> SDRCTRL
-    Z2 <--> SDRCTRL
-    SDRCTRL <-->|"Dedicated 16-bit Bus"| STG
-    TUI -.->|"Linux /dev/fb0"| SYS
+    DMA --> VID
+    OSD <--> DMA
 ```
 
-### Bitstream Lifecycle (Script Entry & Exit)
+### Bitstream Lifecycle (Scripts Menu, Direct Core Launch & SSH CLI)
 
-1. User launches **`chd_converter.sh`** from MiSTer's **Scripts** menu.
-2. The script displays a brief startup status, then invokes the ARM binary (`mister-chd-accel`), which:
-   - Loads `chd_accel.rbf` into the FPGA (following MiSTer's `Main_MiSTer` `fpga_load_rbf` bridge-teardown/re-enable sequence, or via `/sys/class/fpga_manager/fpga0`).
-   - Because `chd_accel.rbf` keeps the minimal MiSTer `sys/` Linux framebuffer (`fb_en = 1`, `ascal` disabled or passthrough), **HDMI immediately resumes showing `/dev/fb0`** so the TUI remains visible on TV/monitor.
-   - Maps the Lightweight HPS-to-FPGA bridge (`0xFF200000`) for control/status registers and allocates contiguous DMA buffers in HPS DDR3 (using a reserved high-memory window, e.g., the top 32–64 MB above Linux or CMA/udmabuf, coordinated safely with MiSTer's kernel `mem=` bootargs—see Section 4).
-3. User picks target folder, recursive toggle, audio codec (`cdfl` FLAC vs `cdzs` Zstd), hunk size (4 or 8 frames), and "Delete originals on verified success".
-4. On exit (or `SIGINT`/`SIGTERM` via a `trap` handler), the script cleanly quiesces the DMA engine and reloads `/media/fat/menu.rbf` so MiSTer returns seamlessly to its normal menu.
+1. **Scripts Menu (`chd_converter.sh` / `chd_ripper.sh`) or SSH CLI:**
+   - Loads `_Utility/chd_accel.rbf` into the FPGA (via `/dev/MiSTer_cmd` `load_core` when `Main_MiSTer` is running, or `/sys/class/fpga_manager/fpga0`), then launches `mister-chd-accel`.
+   - `mister-chd-accel` acquires an exclusive `flock()` lock on `/var/run/chd_accel_hw.lock`, maps the 320 KiB DDR3 shared window at `0x3000_0000` (`O_SYNC`), verifies `MAGIC = "CHDZ"` and live heartbeat, and renders the interactive 80×30 TUI (Home, Ripper, Batch Converter, CHD Extractor) directly to `text_vram` via `CMD_VIDEO_WRITE` (while also mirroring ANSI output to the terminal).
+   - On exit (or `SIGINT`/`SIGTERM`), the wrapper script restores `/media/fat/menu.rbf` (unless `--keep-core` is specified).
+2. **Direct Core Launch (`_Utility -> chd_accel`):**
+   - `status_video.sv` immediately displays the built-in idle splash screen on HDMI/CRT.
+   - If the optional background watcher (`chd_watcher.sh`) is installed, it detects `CHDAccel` in `/tmp/CORENAME` and launches `mister-chd-accel --core-daemon --ui-home`, which live-syncs bidirectionally with the 24-bit MiSTer Core OSD (`P1` Rip, `P2` Convert, `P3` Extract, and top-level Engine/Compression/Codec/Hunk/Cancel switches) and yields automatically on core switch.
 
 ---
 
 ## 3. Hardware/Software Work Partition
 
-A critical engineering rule for `chdman createcd` is **not wasting FPGA gates on low-CPU control logic**:
-
 | Task | Owner | Rationale |
 | :--- | :--- | :--- |
-| Recursive folder scan, `.cue` parsing, multi-track `.bin` mapping | **ARM (HPS)** | Complex string/filesystem logic; negligible CPU cost |
-| CD frame assembly (2352-byte sector + 96-byte subcode, ECC/sync strip) | **ARM (HPS)** (or lightweight FPGA pre-filter) | Simple memcpy/table work; easy to verify against `chdman` |
-| **Zstd block compression (`cdzs` main data)** | **FPGA (Parallel Lanes)** | Highest CPU hotspot (~70–85% of conversion time) |
-| **Subcode compression (96 B × frames, Zlib)** | **ARM (HPS)** | Tiny payload (384–768 B/hunk, usually all zeros → compresses in microseconds) |
-| **CD Audio FLAC (`cdfl`)** (when selected) | **ARM (2× Cortex-A9 NEON)** | Runs concurrently on ARM cores while FPGA compresses data hunks; keeps FPGA BRAM free for more Zstd lanes |
-| **CD Audio Zstd (`cdzs`)** (when selected) | **FPGA (Parallel Lanes)** | Byte-swapped PCM streamed straight into the same Zstd lanes |
-| **SHA-1 (`rawsha1` + `sha1`)** | **FPGA (Streaming SHA-1)** | Eliminates ARM memory-bandwidth + CPU hashing overhead (~10–15% speedup) |
-| **CHD v5 header, hunk map, metadata (`CHT2`), verify & safe delete** | **ARM (HPS)** | Needs POSIX filesystem semantics (`fsync`, atomic `rename`, `unlink`) |
+| Recursive folder scan, `.cue`/`.iso`/`.chd` parsing, optical `/dev/sr0` SG_IO ripping | **ARM (HPS)** | Complex POSIX/filesystem/MMC-SCSI logic; negligible CPU cost |
+| CD-ROM ECC verification & on-the-fly ECC/sync zeroing | **ARM NEON/SWAR + FPGA DMA** | ARM verifies Mode 1/2 P/Q ECC in parallel across both cores (`ecc_verify_fast()`); in fused `CMD_ZSTD_SHA_BATCH` mode, FPGA DMA zeroes verified sync/ECC bytes on the fly while feeding Zstd |
+| **Zstd block compression (`cdzs` main data)** | **FPGA (4 Parallel Lanes)** *(dual-core ARM `libzstd` fallback in `--sw` mode)* | Highest CPU hotspot; 4 parallel lanes with High (Huffman + lazy) / Fast modes |
+| **Subcode compression (`cdzs` Zstd / `cdfl` raw Deflate)** | **ARM (HPS)** | Tiny payload (384–768 B/hunk, typically all zeros → pre-compressed once and cached) |
+| **CD Audio FLAC (`cdfl`)** (default for audio) | **FPGA (`flac_enc.sv`)** *(dual-core ARM NEON `libFLAC` fallback in `--sw` mode)* | Dedicated 0-DSP hardware RFC 9639 FLAC encoder (`CMD_FLAC_ENCODE`, 1–4 hunks/batch) evaluates all 4 stereo modes + orders 0–4 + Rice/Rice2 in hardware |
+| **CD Audio Zstd (`cdzs`)** (when selected) | **FPGA (4 Parallel Lanes)** | Byte-swapped PCM streamed into the same 4 Zstd lanes |
+| **Streaming SHA-1 (`rawsha1`) + per-hunk CCITT CRC-16** | **FPGA (`sha1_stream.sv` + `crc16_ccitt.sv`)** | Computed simultaneously in hardware during fused conversion (`CMD_ZSTD_SHA_BATCH`) and overlapped verify/extract (`CMD_SHA1_UPDATE`) |
+| **CHD v5 header, hunk map, `CHT2` metadata, CHD decompression/extraction & safe delete** | **ARM (HPS, Dual-Core NEON)** | Requires POSIX filesystem semantics (`O_EXCL`, `fsync`, atomic commit, `unlink`) and `libchdr`/NEON decoding |
+| **80×30 HDMI/CRT UI, 24-bit Core OSD & Gamepad/PS2 Input** | **FPGA (`status_video.sv`, `hps_io`) + ARM (`fpga_fb.c`, `tui.c`)** | Hardware character-cell display + `hps_io` joystick/PS2/OSD bridged through the DDR3 mailbox |
 
 ---
 
-## 4. HPS-to-FPGA Interface & DMA Memory Map
+## 4. HPS-to-FPGA Interface & Shared DDR3 Mailbox (`0x3000_0000`)
 
-### 4.1 Control Plane: Lightweight HPS-to-FPGA Bridge (`lwhps2fpga`)
-Base address on Cyclone V HPS: `0xFF20_0000` (mapped via `/dev/mem` or a small UIO driver).
+Instead of using the slow Lightweight HPS-to-FPGA bridge (`lwhps2fpga`) or requiring a custom Linux kernel module, **both control and data share a single 320 KiB slice of MiSTer's reserved upper HPS DDR3** (`0x3000_0000`–`0x3004_FFFF`, accessed by the FPGA as a 64-bit Avalon-MM burst master on `DDRAM_*` / `f2h_sdram1` at 100 MHz, and by ARM user-space via `/dev/mem` `mmap(..., O_SYNC)` with ARMv7 32-byte `ldmia`/`stmia` bursts and `/var/run/chd_accel_hw.lock` mutual exclusion).
 
-Suggested register block (offset `0x0000_0000` – `0x0000_03FF`):
+### 4.1 Mailbox Header Words (`0x3000_0000` – `0x3000_0057`)
 
-| Offset | Register | Access | Description |
-| :--- | :--- | :--- | :--- |
-| `0x00` | `MAGIC_VER` | R | Fixed signature `0x4348445A` (`"CHDZ"`) + version + `NUM_LANES` |
-| `0x04` | `CTRL` | R/W | `[0]` Enable, `[1]` Soft Reset, `[2]` IRQ Enable, `[3]` SHA-1 Enable |
-| `0x08` | `STATUS` | R | Lane busy bitmask, DMA error flags, ring occupancy |
-| `0x10` | `DESC_RING_BASE` | R/W | Physical DDR3 address of descriptor ring (64-byte aligned) |
-| `0x14` | `DESC_RING_SIZE` | R/W | Ring depth (power of 2, e.g., 64 descriptors) |
-| `0x18` | `DESC_TAIL` | R/W | Producer pointer written by ARM when queuing hunks |
-| `0x1C` | `DESC_HEAD` | R | Consumer pointer updated by FPGA on hunk completion |
-| `0x20..0x34` | `SHA1_DIGEST[0..4]` | R | Live / finalized 160-bit SHA-1 digest (5 × 32-bit words) |
-| `0x38` | `SHA1_CTRL` | W | `[0]` Init new SHA-1 stream, `[1]` Finalize with total bit length |
-| `0x40..0x44` | `SHA1_LEN_LO/HI` | R/W | Total hashed byte/bit count for hardware SHA-1 padding |
-| `0x50` | `PERF_CYCLES` | R | Free-running cycle counter for throughput benchmarking |
+| Offset | Word | Direction | Contents |
+| :--- | :---: | :---: | :--- |
+| `+0x00000` | Word 0 | FPGA → ARM | `{VER_MAJ[7:0], VER_MIN[7:0], NUM_LANES[7:0], CAPS_FLAGS[7:0], MAGIC="CHDZ" (0x4348445A)}` (`v1.8`: `CAPS_FLAGS = 0x7F`) |
+| `+0x00008` | Word 1 | FPGA → ARM | `heartbeat_cnt[63:0]` (live counter incremented at 100 MHz) |
+| `+0x00010` | Word 2 | ARM → FPGA | `{cmd_seq[31:0], cmd_opcode[31:0]}` (doorbell; polled every 128 cycles ≈ 1.28 µs) |
+| `+0x00018` | Word 3 | ARM → FPGA | `cmd_arg0[63:0]` |
+| `+0x00020` | Word 4 | FPGA → ARM | `{ack_seq[31:0], status_code[31:0]}` (`0` = OK, non-zero = `STATUS_BAD_ARG` / `STATUS_BAD_OP`) |
+| `+0x00028` | Word 5 | FPGA → ARM | `resp_val0[63:0]` |
+| `+0x00030` | Word 6 | FPGA → ARM | `sha1_digest_w0 = {h0[31:0], h1[31:0]}` |
+| `+0x00038` | Word 7 | FPGA → ARM | `sha1_digest_w1 = {h2[31:0], h3[31:0]}` |
+| `+0x00040` | Word 8 | FPGA → ARM | `sha1_digest_w2 = {h4[31:0], 32'd0}` |
+| `+0x00048` | Word 9 | ARM → FPGA | `cmd_arg1[63:0]` |
+| `+0x00050` | Word 10 | FPGA → ARM | `resp_val1[63:0]` (per-hunk CRC-16 results `{crc3, crc2, crc1, crc0}` for `CMD_ZSTD_SHA_BATCH`) |
 
-### 4.2 Data Plane: FPGA-to-HPS SDRAM Bridge (`f2h_sdram`)
-Instead of pushing data byte-by-byte through the slow LW bridge (~10–20 MB/s), the FPGA acts as a **bus master** on `f2h_sdram0` (64-bit or 128-bit Avalon-MM / AXI port running at 100–133 MHz):
-- **MiSTer DDR3 Convention**: MiSTer's Linux kernel reserves upper DDR3 memory (`0x2000_0000`–`0x3FFF_FFFF`, 512 MB) outside the Linux kernel heap specifically for FPGA cores (`DDRAM` in `sys_top.sv`!).
-- This is a massive advantage: **we do not need a custom Linux kernel module or CMA patch**! The ARM user-space binary can `mmap()` a slice of the MiSTer-reserved DDR3 region (e.g., `0x3000_0000`, 32 MB) with `O_SYNC` (or cache-flushed bounce buffers), write up to 1,000+ uncompressed hunks into ring slots, and ring `DESC_TAIL`.
-- **Descriptor Format (32 bytes each)**:
-  - `src_addr` (32-bit physical DDR3 address of raw hunk data, e.g. `8 * 2352 = 18,816 B`)
-  - `dst_addr` (32-bit physical DDR3 address for compressed Zstd frame output, max `20,480 B`)
-  - `src_len` (16-bit input length) | `flags` (16-bit: `cd_ecc_strip`, `audio_byteswap`, `feed_sha1`, `zstd_compress`)
-  - `dst_len` (16-bit written by FPGA) | `status` (16-bit: `DONE`, `INCOMPRESSIBLE_RAW`, `ERR`)
-  - `hunk_id` (32-bit sequence tag for out-of-order multi-lane completion)
-  - `crc_or_reserved` (12 bytes padding/alignment)
+### 4.2 DDR3 Data Buffers (`0x3000_1000` – `0x3004_FFFF`)
+
+| Offset | Size | Purpose |
+| :--- | :---: | :--- |
+| `+0x01000` + `k * 0x6000` (`k = 0..3`) | 4 × 24 KiB | Lane `k` input slot (Zstd up to `20,480 B`, fused CD base hunks `9,408`/`18,816 B`, or FLAC audio hunks) |
+| `+0x19000` + `k * 0x6000` (`k = 0..3`) | 4 × 24 KiB | Lane `k` output slot (compressed Zstd or FLAC frames) |
+| `+0x31000` | 80 KiB (`81,920 B`) | Streaming SHA-1 + simultaneous 4× per-hunk CRC-16 buffer (`CMD_SHA1_UPDATE`) |
+| `+0x45000` | 4,800 B (600 words) | 80×30 HDMI/CRT text framebuffer cells (`CMD_VIDEO_WRITE`) |
+
+### 4.3 Supported Mailbox Opcodes (`chd_accel_dma.sv`)
+
+| Opcode | Name | Function |
+| :---: | :--- | :--- |
+| `0x00` / `0x01` / `0x02` | `CMD_NOP` / `CMD_PING_XOR` / `CMD_ADD_ONE` | Mailbox liveness & self-test (`chd_probe`) |
+| `0x10` | `CMD_ZSTD_BATCH` | Parallel 1–4 lane Zstd (`arg1[3:0]` lane mask, `arg1[4]` `high_comp`) |
+| `0x11` | `CMD_ZSTD_SHA_BATCH` | Fused single-copy pass: hashes raw hunks + synthesized 96 B zero subcodes in `sha1_stream`, computes 4× CRC-16 (`Word 10`), zeroes ECC/sync per `arg1` bitmasks on the fly, and launches parallel Zstd lanes (`arg0[28]` `high_comp`) |
+| `0x20` / `0x21` / `0x22` | `CMD_SHA1_INIT` / `UPDATE` / `FINAL` | Streaming SHA-1 + optional 4× per-hunk CRC-16 (up to 80 KiB/call; used for overlapped `VERIFYING` and `--extract`) |
+| `0x30` | `CMD_VIDEO_WRITE` | Burst-DMAs 1–600 words from `+0x45000` into `text_vram` (`0` restores hardware splash screen) |
+| `0x31` / `0x32` | `CMD_READ_OSD` / `CMD_WRITE_OSD` | Reads 24-bit OSD switches + sticky triggers (`rip`/`conv`/`cancel`/`extract`) + live/edge gamepad state; writes back 24-bit OSD options (`0x00DFAEFE` mask) |
+| `0x40` | `CMD_FLAC_ENCODE` | Hardware FLAC batch encode for 1–4 audio hunks (`arg0` = 1 or 2 frames/hunk, `arg1[3:0]` = slot mask) |
 
 ---
 
-## 5. Parallel Fast-Zstd FPGA Engine Microarchitecture
+## 5. Parallel Zstd (`v1.8` Huffman + Lazy) & FLAC FPGA Microarchitecture
 
-### 5.1 Why "Fast-Zstd" (Levels 1–3 Equivalent) Fits Cyclone V
-Full software Zstd (RFC 8878) supports dynamic FSE tables, Huffman-compressed literals, repeat offsets, and multi-MB windows. Implementing *every* optional Zstd mode in hardware consumes enormous BRAM and LUTs.
+### 5.1 RFC 8878 Compliant Single-Block Zstd Lanes (`zstd_lane.sv` + `zstd_huf_enc.sv`)
+Each CD hunk (`9,408 B` for 4 frames or `18,816 B` for 8 frames, up to `MAX_IN_BYTES = 20,480 B`) fits inside **a single RFC 8878 Zstd block** and is compressed independently (so dictionary offsets never exceed the hunk size):
 
-Fortunately, **RFC 8878 explicitly supports compliant, fast-to-encode Zstd frames** that decompress at full speed in standard `libchdr` / `zstd` / `chdman`:
-- **Single-block or multi-block frame** (a CD hunk is only **9,408 B** for 4 frames or **18,816 B** for 8 frames — which fits inside **a single Zstd block** since max Zstd block size is 128 KB!).
-- **Window Size**: Because each CHD hunk is compressed **independently** (for random-access seeking), the LZ77 dictionary window never exceeds the hunk size (**≤ 32 KB**)! That eliminates megabyte-scale history buffers!
-- **Predefined FSE Tables** (`Sequences_Section` compression mode = `Predefined_Mode`, value `0`): RFC 8878 defines built-in static FSE probability tables for Literal Lengths (`LL`), Match Lengths (`ML`), and Offsets (`OF`). Using predefined FSE tables avoids building histograms and normalizing dynamic FSE distributions per hunk while still achieving strong compression ratios (comparable to Zstd level 1–2).
-- **Phase-2 Optional Upgrade (Dynamic Huffman Literals)**: Phase 1 outputs `Raw_Literals_Block` (or `RLE_Literals_Block` for all-zero sectors) + Predefined FSE sequences. Once functional, a lightweight 8-bit static/semi-dynamic Huffman literal encoder can be added to gain another ~5–10% compression ratio.
+- **Fast Mode (`high_comp = 0`):** Greedy 2-way MRU 4-byte Knuth-hash LZ77 matching + repeat-offset tracking (`rep1=1, rep2=4, rep3=8`), Raw or RLE literals, Predefined FSE sequences (`LL`/`ML`/`OF`), and automatic RLE-block / Raw-block fallback whenever compression does not shrink the block.
+- **High Compression Mode (`high_comp = 1`, `v1.8` default, `CAPS_ZSTD_HIGH_COMP = 0x40`):**
+  - Adds full 3-repeat-offset checking (including the RFC 8878 `litLength == 0` special repeat rule) and **1-step lazy match lookahead**.
+  - Adds **`zstd_huf_enc.sv`** (3 M10Ks/lane): a full RFC 8878 canonical Huffman literal encoder featuring a 4-pass 4-bit radix sort, 2-queue optimal tree construction, exact `maxBits <= 11` Kraft repair, both FSE-64 (`tableLog = 6`) and Direct 4-bit weight headers, automatic **4-stream** emission (when `total_lits >= 256`, preserving full-speed 4× ARM decompression during gameplay on SuperStationᵒⁿᵉ) or 1-stream emission, and automatic Raw/RLE literal fallback whenever literals are incompressible.
 
-### 5.2 Per-Lane Pipeline Stages (Target Clock: 100–125 MHz)
+### 5.2 Per-Lane Pipeline Stages (`100 MHz`)
 
 ```mermaid
 flowchart LR
-    IN["DMA Burst In\n(64-bit -> 1 B/clk\nor 4 B/clk)"] --> WIN["History RAM\n(32 KB M10K\nDual-Port)"]
-    IN --> HASH["4-Byte Hash\n(Knuth mult /\nXOR-shift)"]
-    HASH --> HT["Hash Table\n(4K x 16b M10K\nDirect or 2-Way)"]
-    HT --> MATCH["Match Verifier\n(Min match = 3/4 B,\nRepeat-Offset Cache)"]
+    IN["DDR3 Burst In\n(64-bit -> 1 B/clk\n+ optional ECC-zero)"] --> WIN["zstd_in_ram\n(20 KB True Dual-Port\nM10K)"]
+    IN --> HASH["4-Byte Knuth Hash\n(DSP mult)"]
+    HASH --> HT["2-Way MRU Hash Table\n(2 x 2048 x 20b M10K\n+ 5b Gen Tag)"]
+    HT --> MATCH["Match Verifier\n(3-Rep Offsets +\n1-Step Lazy Lookahead)"]
     WIN --> MATCH
-    MATCH --> LIT["Literal FIFO\n(M10K, up to 20 KB)"]
-    MATCH --> SEQ["Sequence FIFO\n(LL, ML, OF tuples)"]
+    MATCH --> LIT["lit_mem\n(20 KB M10K)"]
+    MATCH --> SEQ["seq_mem\n(4096 x 46b M10K)"]
+    LIT --> HUF["zstd_huf_enc.sv\n(3 M10Ks: Radix Sort,\nKraft<=11, FSE-64/Dir,\n4-Stream Huffman)"]
     SEQ --> FSE["Reverse-Order\nPredefined FSE\nBitstream Encoder"]
-    LIT --> PACK["Zstd Frame Packer\n(Magic + Header +\nBlock Header +\nLit + Seq)"]
+    HUF --> PACK["out_mem Packer\n(20 KB + 16 B M10K,\nRaw/RLE Fallback)"]
     FSE --> PACK
-    PACK --> OUT["DMA Burst Out\nto DDR3"]
+    PACK --> OUT["DDR3 Burst Out\n(+0x19000 + k*24 KiB)"]
 ```
 
-**Important RFC 8878 Hardware Detail — Reverse Sequence Encoding:**
-In Zstandard, the FSE sequence bitstream is decoded **backwards** (from the end of the bitstream to the start), which means the encoder must consume sequences in **reverse order** (last sequence first) and pack bits forward into a buffer, then emit the final bytes in reverse (or write the output buffer from high address down to low address).
-- Because a single 18,816 B CD hunk generates at most ~4,700 sequences (worst case 1 sequence per 4 bytes), storing all `(LL, ML, OF)` tuples in a small per-lane M10K LIFO stack (`4096 × 48-bit` ≈ 192 Kbits) lets the FSE encoder pop them cleanly in reverse order with zero stalls!
+### 5.3 Measured Cyclone V Resource Utilization (`v1.8`, Quartus Prime Lite 17.0.2)
 
-### 5.3 Cyclone V Resource Budget Estimate
+Actual post-fit results on **`5CSEBA6U23I7`** (MiSTer `sys/` shell + `chd_accel_dma` + 4× `zstd_lane` with `zstd_huf_enc` + `flac_enc` + `sha1_stream` + `crc16_ccitt` + `status_video`):
 
-| Module | ALMs (of 41,910) | M10K Blocks (of 553) | Notes |
-| :--- | :---: | :---: | :--- |
-| **MiSTer `sys/` shell (HDMI + `fb_en`, no audio/OSD scaler)** | ~5,500 | ~65 | Can be stripped down further by disabling `ascal` polyphase filters |
-| **DMA Arbiter + `f2h_sdram` + LW-AXI CSR** | ~1,800 | ~24 | Dual read/write burst FIFOs |
-| **Streaming SHA-1 Engine** | ~950 | ~4 | 80-round iterative or 2x unrolled (~40–80 cycles per 64-byte block → ~80–160 MB/s @ 100 MHz) |
-| **1× Fast-Zstd Lane** (32 KB window + 4K hash table + 20 KB Lit FIFO + 4K Seq LIFO + FSE) | ~4,200 | ~92 | 32 KB (32 M10K) + 8 KB HT (8) + 20 KB Lit (20) + 24 KB Seq (24) + Out/FSE (8) |
-| **4× Parallel Zstd Lanes (Total)** | **~25,050 (~60%)** | **~461 (~83%)** | **Sweet spot** for `5CSEBA6U23I7` with comfortable timing closure! |
-
-> **Key Bottleneck Insight & Leveraging the SuperStationᵒⁿᵉ's 128 MB FPGA SDRAM:**
-> M10K BRAM (not logic ALMs) is normally the limiting factor on Cyclone V:
-> - **Pure-BRAM baseline (8-frame hunks, 18,816 B):** Each lane needs ~92 M10K blocks → **4 parallel lanes fit comfortably** (~83% BRAM).
-> - **Pure-BRAM (4-frame hunks, 9,408 B):** Window and FIFOs halve (~52 M10K/lane) → **6 parallel lanes** fit.
-> - **Using the SuperStationᵒⁿᵉ's 128 MB FPGA SDRAM:** Because every SuperStationᵒⁿᵉ has 128 MB of dedicated 16-bit BGA SDRAM (~266 MB/s sequential, zero contention with ARM or HDMI `/dev/fb0`), we have two compelling architectural wins:
->   1. **M10K Offload for More Lanes or Better Compression Ratio:** Offloading the large per-lane Literal FIFO (~20 KB) and/or Sequence LIFO (~24 KB) into banked FPGA SDRAM bursts cuts per-lane M10K usage nearly in half (~48 M10K/lane), freeing BRAM for either **5–6 parallel lanes** (for 8-frame hunks) OR a **Huffman literal encoder + 2-way/4-way hash chains** for stronger Zstd compression ratios!
->   2. **Decoupled Burst Staging & MicroSD Thrash Reduction:** When converting `.bin`/`.cue` → `.chd` in-place on the same MicroSD card, interleaved small reads and writes kill MicroSD performance. Keeping a deep **64–128 MB FPGA/DDR3 staging window** lets the ARM read a large contiguous chunk of `.bin` data, feed it rapidly through the FPGA, and flush compressed `.chd` output in large multi-megabyte sequential bursts!
-> - **Throughput Estimate:** At 100 MHz and ~1 byte/cycle average per lane, 1 lane ≈ **80–100 MB/s**, so 2–4 parallel lanes ≈ **160–400 MB/s** of raw Zstd throughput — completely saturating MicroSD / USB storage I/O (~20–40 MB/s).
+| Resource | `v1.8` Measured Usage | Available (`5CSEBA6U23I7`) | Utilization |
+| :--- | :---: | :---: | :---: |
+| **Logic (ALMs)** | **33,474** | 41,910 | **80%** |
+| **Embedded RAM (M10K Blocks)** | **484** | 553 | **88%** |
+| **DSP Blocks** | **35** | 112 | **31%** |
+| **Timing (`clk_accel` = 100 MHz)** | **103.09 MHz Fmax** (`+0.300 ns` setup slack, `TNS = 0.000`) | 100.00 MHz target | **Timing-clean** |
 
 ### 5.4 Memory Architecture Split: HPS DDR3 vs. 128 MB FPGA SDRAM
 
 | Memory | Role in `mister-chd-accel` | Why |
 | :--- | :--- | :--- |
-| **HPS DDR3 (1 GB, `0x3000_0000` window)** | Host↔FPGA zero-copy descriptor ring, raw hunk input buffers, finalized CHD hunk output buffers | Directly accessible by ARM Linux (`mmap`) with zero extra copy; FPGA masters it over `f2h_sdram` |
-| **FPGA BGA SDRAM (128 MB, `SDRAM_*` pins)** | **Currently unused in `v1.8`** (tri-stated `'Z'`; no SDRAM module required to run). Reserved for optional future deep hash-chain offload | 100% isolated from ARM Linux and HDMI `/dev/fb0` DDR3 traffic if enabled in a future revision |
+| **HPS DDR3 (320 KiB @ `0x3000_0000`)** | Mailbox registers, 4× 24 KiB lane input/output slots, 80 KiB SHA-1/CRC-16 buffer, 4.8 KiB 80×30 text VRAM | Directly accessible by ARM Linux (`mmap`) with 32-byte burst copies; FPGA masters it over `DDRAM_*` (`f2h_sdram1`) |
+| **FPGA BGA SDRAM (128 MB, `SDRAM_*` pins)** | **Currently unused in `v1.8`** (tri-stated `'Z'`; no SDRAM module required to run). Reserved for optional future deep hash-chain offload | 100% isolated from ARM Linux and HDMI traffic if enabled in a future revision |
 
 ---
 
-## 6. Hardware SHA-1 Engine Design
+## 6. Hardware SHA-1 & CCITT CRC-16 Engine (`sha1_stream.sv` + `crc16_ccitt.sv`)
 
-CHD v5 requires two SHA-1 digests:
-1. **`rawsha1`**: SHA-1 of the raw uncompressed disc data (all sectors, sequential).
-2. **`sha1`**: SHA-1 of the compressed-equivalence logical stream: `rawsha1` combined with sorted metadata entries (`CHT2` track tags, etc.) per MAME's `chd_file::compute_overall_sha1()`.
+CHD v5 requires two SHA-1 digests plus per-hunk CCITT CRC-16 checksums:
+1. **`rawsha1`**: SHA-1 of the raw uncompressed disc data (`logicalbytes` = total frames × 2,448 B, strictly in logical sector order).
+2. **`sha1`**: Overall CHD SHA-1 combining `rawsha1` with all sorted `CHT2` metadata entries (computed by ARM at finalization — only a few hundred bytes).
 
-**FPGA SHA-1 Architecture:**
-- Standard FIPS 180-4 64-byte block core running at 100 MHz (1 round/cycle = 80 cycles/block = **80 MB/s**; 2 rounds/cycle = 40 cycles/block = **160 MB/s**).
-- Note: Because Zstd lanes process hunks **in parallel (and potentially out of order)**, SHA-1 MUST hash hunks **strictly in logical sector order** (`hunk 0, 1, 2, ...`).
-- Therefore, the DMA engine feeds the SHA-1 block directly from the **in-order input stream** as descriptors are dispatched (not on completion), ensuring exact sequential hashing with zero extra DDR3 reads!
-- The ARM CPU only computes the final metadata SHA-1 combination (a few hundred bytes) at the very end of the disc.
+**FPGA Streaming Implementation:**
+- `sha1_stream.sv` implements a FIPS 180-4 64-byte block core running at 100 MHz alongside `crc16_ccitt.sv`.
+- During **fused conversion** (`CMD_ZSTD_SHA_BATCH`), `chd_accel_dma.sv` streams raw 2,352-byte sector hunks in strict hunk order (`0..sha_count-1`), synthesizes the 96-byte zero subcodes per frame on the fly for both SHA-1 and per-hunk CRC-16, and simultaneously zeroes verified sync/ECC bytes as it loads the parallel Zstd lanes — eliminating redundant DDR3 copies.
+- During **verification and extraction** (`CMD_SHA1_UPDATE` with `do_crc16 = 1`), ARM pipelines 4-hunk (up to 80 KiB) non-blocking batches into `+0x31000` so the FPGA computes full-disc `rawsha1` and 4× simultaneous per-hunk CRC-16 in hardware while both ARM Cortex-A9 cores decode the next macro-batch in parallel.

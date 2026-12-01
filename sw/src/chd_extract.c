@@ -26,11 +26,12 @@
 // Constants & Little/Big Endian Helpers
 // ============================================================================
 
-#define EXTRACT_MAX_HUNKBYTES (1024U * 1024U)
-#define EXTRACT_RA_SIZE       (4U * 1024U * 1024U) // 2 x 4 MiB = 8 MiB async double-buffered CHD reader
-#define EXTRACT_MACRO_HUNKS   16U                  // 16 hunks/batch (~313 KiB) for dual-core work-stealing
-#define EXTRACT_AW_BUF_SIZE   (8U * 1024U * 1024U) // 2 x 8 MiB = 16 MiB async output writer
-#define EXTRACT_MAX_DEPTH     32
+#define EXTRACT_MAX_HUNKBYTES    (1024U * 1024U)
+#define EXTRACT_MAX_TOTAL_FRAMES 1000000U          // ~2.3 GB CD/GD-ROM upper bound (prevents 32-bit wrap)
+#define EXTRACT_RA_SIZE          (4U * 1024U * 1024U) // 2 x 4 MiB = 8 MiB async double-buffered CHD reader
+#define EXTRACT_MACRO_HUNKS      16U                  // 16 hunks/batch (~313 KiB) for dual-core work-stealing
+#define EXTRACT_AW_BUF_SIZE      (8U * 1024U * 1024U) // 2 x 8 MiB = 16 MiB async output writer
+#define EXTRACT_MAX_DEPTH        32
 
 static const uint8_t s_cd_sync[12] = {
 	0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00
@@ -850,6 +851,14 @@ static void *fast_chd_worker_main(void *arg) {
 	return NULL;
 }
 
+static uint64_t fast_chd_get_bg_read_ns(fast_chd_t *fc) {
+	if (!fc->ra_started) return fc->disk_read_bg_ns;
+	pthread_mutex_lock(&fc->ra_mu);
+	uint64_t v = fc->disk_read_bg_ns;
+	pthread_mutex_unlock(&fc->ra_mu);
+	return v;
+}
+
 static void fast_chd_decode_abort(fast_chd_t *fc) {
 	if (!fc || !fc->batch_active) return;
 	__atomic_store_n(&fc->job_abort, 1, __ATOMIC_RELAXED);
@@ -961,6 +970,15 @@ static int fast_chd_open(fast_chd_t *fc, const char *chd_path, char *errbuf, siz
 		}
 		if (has_cdzs) {
 			int rfd = open(chd_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+			if (rfd >= 0) {
+				struct stat rst;
+				if (fstat(rfd, &rst) != 0 || !S_ISREG(rst.st_mode)) {
+					close(rfd);
+					rfd = -1;
+				} else {
+					fc->file_size = (uint64_t)rst.st_size;
+				}
+			}
 			if (rfd >= 0) {
 #if defined(POSIX_FADV_SEQUENTIAL)
 				(void)posix_fadvise(rfd, 0, 0, POSIX_FADV_SEQUENTIAL);
@@ -1201,10 +1219,13 @@ static int sha_pipe_collect(sha_pipe_t *sp, accel_backend_t *accel,
 	return 0;
 }
 
+typedef void (*sha_idle_prog_cb)(uint32_t done_hunks, void *userdata);
+
 static int sha_pipe_feed_macro(sha_pipe_t *sp, accel_backend_t *accel,
                                const uint8_t *buf, const macro_meta_t *m,
                                uint32_t hunkbytes, chd_telemetry_t *telem,
                                chd_cancel_cb cancel_cb, void *cancel_userdata,
+                               sha_idle_prog_cb idle_prog_cb, void *idle_prog_ud,
                                int *cancelled_out,
                                char *errbuf, size_t errlen) {
 	size_t off = 0;
@@ -1220,10 +1241,15 @@ static int sha_pipe_feed_macro(sha_pipe_t *sp, accel_backend_t *accel,
 		if (sha_pipe_collect(sp, accel, telem, errbuf, errlen) != 0) {
 			return -1;
 		}
-		// Safe idle-mailbox window: check live cancellation (including OSD trigger)
-		if (s == 0 && check_cancelled(cancel_cb, cancel_userdata)) {
-			if (cancelled_out) *cancelled_out = 1;
-			return 1;
+		// Safe idle-mailbox window: check live cancellation & update HDMI progress
+		if (s == 0) {
+			if (check_cancelled(cancel_cb, cancel_userdata)) {
+				if (cancelled_out) *cancelled_out = 1;
+				return 1;
+			}
+			if (idle_prog_cb) {
+				idle_prog_cb(m->h_base, idle_prog_ud);
+			}
 		}
 
 		int sub_hw_crc = (m->can_hw_crc16 && sub_bytes == max_sub);
@@ -1278,6 +1304,26 @@ static int sha1_is_all_zero(const uint8_t h[20]) {
 		if (h[i] != 0) return 0;
 	}
 	return 1;
+}
+
+typedef struct {
+	chd_progress_cb  progress_cb;
+	void            *progress_userdata;
+	chd_telemetry_t *telem;
+	uint32_t         total_hunks;
+	uint64_t         vt0;
+	uint64_t         last_cb_ns;
+} verify_idle_prog_t;
+
+static void verify_on_idle_prog(uint32_t done_hunks, void *ud) {
+	verify_idle_prog_t *vp = (verify_idle_prog_t *)ud;
+	if (!vp->progress_cb) return;
+	uint64_t now = telemetry_now_ns();
+	if (now - vp->last_cb_ns > 180000000ULL) {
+		if (vp->telem) vp->telem->verify_ns = now - vp->vt0;
+		vp->progress_cb("VERIFYING", done_hunks, vp->total_hunks, vp->telem, vp->progress_userdata);
+		vp->last_cb_ns = now;
+	}
 }
 
 int chd_fast_verify_file(const char *chd_path,
@@ -1354,6 +1400,7 @@ int chd_fast_verify_file(const char *chd_path,
 
 	uint64_t remaining  = hdr->logicalbytes;
 	uint64_t last_cb_ns = telemetry_now_ns();
+	verify_idle_prog_t vprog = { progress_cb, progress_userdata, telem, hdr->hunkcount, vt0, last_cb_ns };
 	uint8_t  actual_rawsha1[20];
 	uint32_t h_next     = 0;
 	int      cur        = 0;
@@ -1392,21 +1439,15 @@ int chd_fast_verify_file(const char *chd_path,
 		if (use_hw_sha1) {
 			int cancelled = 0;
 			int frc = sha_pipe_feed_macro(&sp, accel, vbuf[cur], &meta[cur], hdr->hunkbytes,
-			                              NULL, cancel_cb, cancel_userdata, &cancelled,
-			                              errbuf, errlen);
+			                              NULL, cancel_cb, cancel_userdata,
+			                              verify_on_idle_prog, &vprog,
+			                              &cancelled, errbuf, errlen);
 			if (frc == 1 || cancelled) {
 				ret_code = 1;
 				goto verify_cleanup;
 			}
 			if (frc != 0) {
 				goto verify_cleanup;
-			}
-			uint64_t now = telemetry_now_ns();
-			if (progress_cb && (now - last_cb_ns > 180000000ULL)) {
-				if (telem) telem->verify_ns = now - vt0;
-				progress_cb("VERIFYING", meta[cur].h_base + meta[cur].B,
-				            hdr->hunkcount, telem, progress_userdata);
-				last_cb_ns = now;
 			}
 		} else {
 			sha1_update(&sha, vbuf[cur], meta[cur].batch_bytes);
@@ -1660,6 +1701,14 @@ static int ext_writer_finish(ext_writer_t *ew, uint64_t *wait_ns, uint64_t *sync
 	return (frc == 0) ? 0 : -1;
 }
 
+static uint64_t ext_writer_get_bg_write_ns(ext_writer_t *ew) {
+	if (!ew->started) return ew->bg_write_ns;
+	pthread_mutex_lock(&ew->mu);
+	uint64_t v = ew->bg_write_ns;
+	pthread_mutex_unlock(&ew->mu);
+	return v;
+}
+
 static void ext_writer_abort(ext_writer_t *ew) {
 	if (ew->started) {
 		pthread_mutex_lock(&ew->mu);
@@ -1750,7 +1799,8 @@ static int cmp_track_num(const void *a, const void *b) {
 	return (ta->track_num < tb->track_num) ? -1 : (ta->track_num > tb->track_num) ? 1 : 0;
 }
 
-static int parse_chd_cd_tracks(chd_file *chd, chd_track_info_t tracks[CUE_MAX_TRACKS],
+static int parse_chd_cd_tracks(chd_file *chd, uint64_t logical_frames,
+                               chd_track_info_t tracks[CUE_MAX_TRACKS],
                                int *num_tracks_out, char *errbuf, size_t errlen) {
 	int count = 0;
 	char buf[512];
@@ -1894,6 +1944,47 @@ static int parse_chd_cd_tracks(chd_file *chd, chd_track_info_t tracks[CUE_MAX_TR
 	if (count > 1) {
 		qsort(tracks, (size_t)count, sizeof(chd_track_info_t), cmp_track_num);
 	}
+
+	uint64_t total_meta_frames = 0;
+	uint64_t min_needed_frames = 0;
+	for (int i = 0; i < count; i++) {
+		const chd_track_info_t *tr = &tracks[i];
+		if (tr->track_num < 1 || tr->track_num > 99) {
+			snprintf(errbuf, errlen, "Invalid CHD track number %d (expected 1..99)", tr->track_num);
+			return -1;
+		}
+		if (i > 0 && tr->track_num == tracks[i - 1].track_num) {
+			snprintf(errbuf, errlen, "Duplicate CHD track number %d in metadata", tr->track_num);
+			return -1;
+		}
+		if (tr->frames == 0 || tr->frames > EXTRACT_MAX_TOTAL_FRAMES ||
+		    tr->pad_frames > EXTRACT_MAX_TOTAL_FRAMES ||
+		    tr->pregap > EXTRACT_MAX_TOTAL_FRAMES ||
+		    tr->postgap > EXTRACT_MAX_TOTAL_FRAMES) {
+			snprintf(errbuf, errlen, "Invalid CHD track %d frame geometry (frames=%u pad=%u)",
+			         tr->track_num, tr->frames, tr->pad_frames);
+			return -1;
+		}
+		if (tr->pregap_in_file && tr->pregap > tr->frames) {
+			snprintf(errbuf, errlen, "Invalid CHD track %d pregap (%u > frames %u)",
+			         tr->track_num, tr->pregap, tr->frames);
+			return -1;
+		}
+		uint64_t tr_span = (uint64_t)tr->frames + (uint64_t)tr->pad_frames;
+		if (tr_span > EXTRACT_MAX_TOTAL_FRAMES - total_meta_frames) {
+			snprintf(errbuf, errlen, "CHD total track frame count exceeds safe limit");
+			return -1;
+		}
+		min_needed_frames = (i + 1 < count) ? (total_meta_frames + tr_span)
+		                                    : (total_meta_frames + (uint64_t)tr->frames);
+		total_meta_frames += tr_span;
+	}
+	if (logical_frames < min_needed_frames) {
+		snprintf(errbuf, errlen, "CHD logical length (%" PRIu64 " frames) is shorter than track metadata (%" PRIu64 " frames)",
+		         logical_frames, min_needed_frames);
+		return -1;
+	}
+
 	*num_tracks_out = count;
 	return 0;
 }
@@ -1946,24 +2037,88 @@ static void format_msf(uint32_t frames, char out[16]) {
 }
 
 static int sanitize_disc_name(const char *src, char *dst, size_t dst_sz) {
+	// Strip leading dots so extracted folders/files are never hidden or traversal-like
+	while (*src == '.') src++;
 	size_t w = 0;
 	for (size_t i = 0; src[i] != '\0' && w + 1 < dst_sz; i++) {
 		unsigned char c = (unsigned char)src[i];
-		if (c < 0x20 || c == '/' || c == '\\' || c == '"') {
+		// Replace control chars, path separators, quotes, and FAT/exFAT illegal characters
+		if (c < 0x20 || c == '/' || c == '\\' || c == '"' ||
+		    c == ':' || c == '*' || c == '?' || c == '<' || c == '>' || c == '|') {
 			dst[w++] = '_';
 		} else {
 			dst[w++] = (char)c;
 		}
 	}
 	dst[w] = '\0';
-	while (w > 0 && (dst[w - 1] == ' ' || dst[w - 1] == '.')) dst[--w] = '\0';
+	while (w > 0 && dst[w - 1] == '.') dst[--w] = '\0';
 	if (w == 0 || strcmp(dst, ".") == 0 || strcmp(dst, "..") == 0) return -1;
+	return 0;
+}
+
+// Atomically commit tmp_path -> final_path.
+// When overwrite == 0, prefers non-clobbering link()+unlink() on POSIX filesystems
+// and falls back to lstat()+rename() on FAT/exFAT where link() returns EPERM/ENOSYS/EOPNOTSUPP.
+// Returns 0 on success, 1 if destination already exists (overwrite == 0), -1 on error.
+static int commit_tmp_file(const char *tmp_path, const char *final_path,
+                           int overwrite, char *errbuf, size_t errlen) {
+	if (!overwrite) {
+		if (link(tmp_path, final_path) == 0) {
+			unlink(tmp_path);
+			return 0;
+		}
+		if (errno == EEXIST) {
+			return 1;
+		}
+		if (errno == EPERM || errno == ENOSYS || errno == EOPNOTSUPP) {
+			struct stat st;
+			if (lstat(final_path, &st) == 0) {
+				return 1;
+			}
+			if (rename(tmp_path, final_path) != 0) {
+				snprintf(errbuf, errlen, "Failed committing '%s': %s", final_path, strerror(errno));
+				return -1;
+			}
+			return 0;
+		}
+		snprintf(errbuf, errlen, "Failed committing '%s': %s", final_path, strerror(errno));
+		return -1;
+	}
+	if (rename(tmp_path, final_path) != 0) {
+		snprintf(errbuf, errlen, "Failed committing '%s': %s", final_path, strerror(errno));
+		return -1;
+	}
 	return 0;
 }
 
 // ============================================================================
 // Full CHD -> CUE/BIN or ISO Extractor
 // ============================================================================
+
+typedef struct {
+	chd_progress_cb  progress_cb;
+	void            *progress_userdata;
+	chd_telemetry_t *telem;
+	fast_chd_t      *fc;
+	ext_writer_t    *ew;
+	uint64_t        *completed_write_bg_ns;
+	uint32_t         total_hunks;
+	uint64_t         last_cb_ns;
+} extract_idle_prog_t;
+
+static void extract_on_idle_prog(uint32_t done_hunks, void *ud) {
+	extract_idle_prog_t *ep = (extract_idle_prog_t *)ud;
+	if (!ep->progress_cb) return;
+	uint64_t now = telemetry_now_ns();
+	if (now - ep->last_cb_ns > 150000000ULL) {
+		ep->telem->disk_read_ns     = ep->fc->disk_read_ns;
+		ep->telem->disk_read_bg_ns  = fast_chd_get_bg_read_ns(ep->fc);
+		ep->telem->zstd_arm_ns      = ep->fc->arm_decode_ns;
+		ep->telem->disk_write_bg_ns = *ep->completed_write_bg_ns + ext_writer_get_bg_write_ns(ep->ew);
+		ep->progress_cb("EXTRACTING", done_hunks, ep->total_hunks, ep->telem, ep->progress_userdata);
+		ep->last_cb_ns = now;
+	}
+}
 
 chd_extract_result_t chd_extract_disc(const char *chd_path,
                                       const chd_extract_opts_t *opts,
@@ -2025,6 +2180,15 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 		fast_chd_close(&fc);
 		return EXTRACT_ERROR;
 	}
+	if (hdr->unitbytes != CD_FRAME_SIZE ||
+	    hdr->hunkbytes < CD_FRAME_SIZE ||
+	    (hdr->hunkbytes % CD_FRAME_SIZE) != 0U ||
+	    (hdr->logicalbytes % CD_FRAME_SIZE) != 0ULL) {
+		snprintf(errbuf, errlen, "Unsupported CHD CD geometry (unitbytes=%u hunkbytes=%u)",
+		         hdr->unitbytes, hdr->hunkbytes);
+		fast_chd_close(&fc);
+		return EXTRACT_ERROR;
+	}
 	const uint8_t *target_rawsha1 = (hdr->version >= 4) ? hdr->rawsha1 : hdr->sha1;
 	if (sha1_is_all_zero(target_rawsha1)) {
 		snprintf(errbuf, errlen, "CHD header rawsha1 is empty/incomplete");
@@ -2034,7 +2198,8 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 
 	chd_track_info_t tracks[CUE_MAX_TRACKS];
 	int num_tracks = 0;
-	if (parse_chd_cd_tracks(fc.chd[0], tracks, &num_tracks, errbuf, errlen) != 0) {
+	if (parse_chd_cd_tracks(fc.chd[0], hdr->logicalbytes / CD_FRAME_SIZE,
+	                        tracks, &num_tracks, errbuf, errlen) != 0) {
 		fast_chd_close(&fc);
 		return EXTRACT_ERROR;
 	}
@@ -2068,40 +2233,16 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 		snprintf(out_primary_path, out_primary_sz, "%s", primary_final);
 	}
 
-	// Overwrite check before creating directories or temp files
-	struct stat pst;
-	if (!opts->overwrite && lstat(primary_final, &pst) == 0) {
-		fast_chd_close(&fc);
-		return EXTRACT_SKIPPED_EXISTS;
-	}
-
-	// Create per-disc sibling folder if needed
-	int created_out_dir = 0;
-	struct stat dst_st;
-	if (lstat(out_dir, &dst_st) != 0) {
-		if (mkdir(out_dir, 0755) != 0 && errno != EEXIST) {
-			snprintf(errbuf, errlen, "Cannot create folder '%s': %s", out_dir, strerror(errno));
-			fast_chd_close(&fc);
-			return EXTRACT_ERROR;
-		}
-		created_out_dir = 1;
-	} else if (!S_ISDIR(dst_st.st_mode)) {
-		snprintf(errbuf, errlen, "Output folder path '%s' exists and is not a directory", out_dir);
-		fast_chd_close(&fc);
-		return EXTRACT_ERROR;
-	}
-
-	telem_out->raw_bytes_in = hdr->logicalbytes;
-	telem_out->total_hunks  = hdr->hunkcount;
-
-	// Track all temp & final output files so cleanup on cancel/error is 100% atomic
+	// Track all temp & final output files so overwrite checks and cleanup are 100% complete
 	int num_data_files = (eff_fmt == EXTRACT_FMT_CUE_SPLIT) ? num_tracks : 1;
 	char (*data_final)[CUE_PATH_MAX] = calloc((size_t)num_data_files, CUE_PATH_MAX);
 	char (*data_tmp)[CUE_PATH_MAX]   = calloc((size_t)num_data_files, CUE_PATH_MAX);
 	char (*bin_rel)[300]             = calloc((size_t)num_data_files, 300);
 	char cue_tmp[CUE_PATH_MAX]       = {0};
 	int  created_files               = 0;
+	int  committed_files             = 0;
 	int  cue_tmp_created             = 0;
+	int  created_out_dir             = 0;
 
 	ext_writer_t ew;
 	int ew_alloc_ok = 0;
@@ -2130,6 +2271,39 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 			goto cleanup;
 		}
 	}
+
+	// Overwrite check on primary output AND all data files before creating directories or temp files
+	if (!opts->overwrite) {
+		struct stat pst;
+		if (lstat(primary_final, &pst) == 0) {
+			ret = EXTRACT_SKIPPED_EXISTS;
+			goto cleanup;
+		}
+		for (int f = 0; f < num_data_files; f++) {
+			if (lstat(data_final[f], &pst) == 0) {
+				ret = EXTRACT_SKIPPED_EXISTS;
+				goto cleanup;
+			}
+		}
+	}
+
+	// Create per-disc sibling folder if needed
+	{
+		struct stat dst_st;
+		if (lstat(out_dir, &dst_st) != 0) {
+			if (mkdir(out_dir, 0755) != 0 && errno != EEXIST) {
+				snprintf(errbuf, errlen, "Cannot create folder '%s': %s", out_dir, strerror(errno));
+				goto cleanup;
+			}
+			created_out_dir = 1;
+		} else if (!S_ISDIR(dst_st.st_mode)) {
+			snprintf(errbuf, errlen, "Output folder path '%s' exists and is not a directory", out_dir);
+			goto cleanup;
+		}
+	}
+
+	telem_out->raw_bytes_in = hdr->logicalbytes;
+	telem_out->total_hunks  = hdr->hunkcount;
 
 	if (ext_writer_alloc(&ew) != 0) {
 		snprintf(errbuf, errlen, "Out of memory allocating 16 MiB async writer");
@@ -2185,14 +2359,19 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 
 	// Quad-overlapped extraction loop:
 	//   Async Reader (2x4 MiB) || Core 1 decoding Batch N+1 || Core 0 FPGA SHA-1 + Async Writer (Batch N)
-	uint64_t remaining     = hdr->logicalbytes;
-	uint64_t total_written = 0;
-	uint64_t last_cb_ns    = telemetry_now_ns();
-	uint32_t h_next        = 0;
-	int      cur           = 0;
+	uint64_t remaining             = hdr->logicalbytes;
+	uint64_t total_written         = 0;
+	uint64_t completed_write_bg_ns = 0;
+	uint64_t last_cb_ns            = telemetry_now_ns();
+	extract_idle_prog_t eprog      = {
+		progress_cb, progress_userdata, telem_out, &fc, &ew,
+		&completed_write_bg_ns, hdr->hunkcount, last_cb_ns
+	};
+	uint32_t h_next                = 0;
+	int      cur                   = 0;
 
 	int      cur_track     = 0;
-	uint32_t track_frame   = 0;
+	uint64_t track_frame   = 0;
 	uint8_t  swap_sec[2352];
 
 	// Prologue: decode first macro-batch (0..B0) across both ARM cores
@@ -2227,6 +2406,7 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 			int cancelled = 0;
 			int frc = sha_pipe_feed_macro(&sp, accel, vbuf[cur], &meta[cur], hdr->hunkbytes,
 			                              telem_out, opts->cancel_cb, opts->cancel_userdata,
+			                              extract_on_idle_prog, &eprog,
 			                              &cancelled, errbuf, errlen);
 			if (frc == 1 || cancelled) {
 				ret = EXTRACT_CANCELLED;
@@ -2234,16 +2414,6 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 			}
 			if (frc != 0) {
 				goto cleanup;
-			}
-			uint64_t now = telemetry_now_ns();
-			if (progress_cb && (now - last_cb_ns > 150000000ULL)) {
-				telem_out->disk_read_ns     = fc.disk_read_ns;
-				telem_out->disk_read_bg_ns  = fc.disk_read_bg_ns;
-				telem_out->zstd_arm_ns      = fc.arm_decode_ns;
-				telem_out->disk_write_bg_ns = ew.bg_write_ns;
-				progress_cb("EXTRACTING", meta[cur].h_base + meta[cur].B,
-				            hdr->hunkcount, telem_out, progress_userdata);
-				last_cb_ns = now;
 			}
 		} else {
 			uint64_t st0 = telemetry_now_ns();
@@ -2257,9 +2427,9 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 			uint64_t now = telemetry_now_ns();
 			if (progress_cb && (!next_started || now - last_cb_ns > 150000000ULL)) {
 				telem_out->disk_read_ns     = fc.disk_read_ns;
-				telem_out->disk_read_bg_ns  = fc.disk_read_bg_ns;
+				telem_out->disk_read_bg_ns  = fast_chd_get_bg_read_ns(&fc);
 				telem_out->zstd_arm_ns      = fc.arm_decode_ns;
-				telem_out->disk_write_bg_ns = ew.bg_write_ns;
+				telem_out->disk_write_bg_ns = completed_write_bg_ns + ext_writer_get_bg_write_ns(&ew);
 				progress_cb("EXTRACTING", meta[cur].h_base + meta[cur].B,
 				            hdr->hunkcount, telem_out, progress_userdata);
 				last_cb_ns = now;
@@ -2272,7 +2442,7 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 			const uint8_t *frame = vbuf[cur] + fi * CD_FRAME_SIZE;
 			const chd_track_info_t *tr = &tracks[cur_track];
 
-			if (track_frame < tr->frames) {
+			if (track_frame < (uint64_t)tr->frames) {
 				const uint8_t *out_ptr = frame;
 				size_t         out_len = tr->sector_size;
 				if (eff_fmt == EXTRACT_FMT_ISO) {
@@ -2291,18 +2461,19 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 			}
 
 			track_frame++;
-			if (track_frame >= tr->frames + tr->pad_frames) {
+			if (track_frame >= (uint64_t)tr->frames + (uint64_t)tr->pad_frames) {
 				cur_track++;
 				track_frame = 0;
 				if (eff_fmt == EXTRACT_FMT_CUE_SPLIT && cur_track < num_tracks) {
 					// Finish & fsync current track's .bin.tmp and open next track's .bin.tmp
 					if (ext_writer_finish(&ew, &telem_out->disk_write_ns,
 					                      &telem_out->disk_sync_ns,
-					                      &telem_out->disk_write_bg_ns) != 0) {
+					                      &completed_write_bg_ns) != 0) {
 						snprintf(errbuf, errlen, "Failed syncing track %d output: %s",
 						         tracks[cur_track - 1].track_num, strerror(errno));
 						goto cleanup;
 					}
+					telem_out->disk_write_bg_ns = completed_write_bg_ns;
 					int nfd = create_unique_tmp_fd(data_final[cur_track],
 					                               data_tmp[cur_track], CUE_PATH_MAX);
 					if (nfd < 0) {
@@ -2349,8 +2520,15 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 	// Flush & fsync last open data file
 	if (ext_writer_finish(&ew, &telem_out->disk_write_ns,
 	                      &telem_out->disk_sync_ns,
-	                      &telem_out->disk_write_bg_ns) != 0) {
+	                      &completed_write_bg_ns) != 0) {
 		snprintf(errbuf, errlen, "Failed flushing extracted output: %s", strerror(errno));
+		goto cleanup;
+	}
+	telem_out->disk_write_bg_ns = completed_write_bg_ns;
+
+	if (created_files != num_data_files) {
+		snprintf(errbuf, errlen, "Extraction incomplete: created %d of %d expected track files",
+		         created_files, num_data_files);
 		goto cleanup;
 	}
 
@@ -2382,14 +2560,14 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 
 		if (eff_fmt == EXTRACT_FMT_CUE_SINGLE) {
 			fprintf(cfp, "FILE \"%s\" BINARY\r\n", bin_rel[0]);
-			uint32_t cursor = 0;
+			uint64_t cursor = 0;
 			for (int i = 0; i < num_tracks; i++) {
 				const chd_track_info_t *tr = &tracks[i];
 				char msf0[16], msf1[16];
 				fprintf(cfp, "  TRACK %02d %s\r\n", tr->track_num, tr->cue_type);
 				if (tr->pregap > 0 && tr->pregap_in_file) {
-					format_msf(cursor, msf0);
-					format_msf(cursor + tr->pregap, msf1);
+					format_msf((uint32_t)cursor, msf0);
+					format_msf((uint32_t)(cursor + (uint64_t)tr->pregap), msf1);
 					fprintf(cfp, "    INDEX 00 %s\r\n", msf0);
 					fprintf(cfp, "    INDEX 01 %s\r\n", msf1);
 				} else {
@@ -2397,14 +2575,14 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 						format_msf(tr->pregap, msf0);
 						fprintf(cfp, "    PREGAP %s\r\n", msf0);
 					}
-					format_msf(cursor, msf1);
+					format_msf((uint32_t)cursor, msf1);
 					fprintf(cfp, "    INDEX 01 %s\r\n", msf1);
 				}
 				if (tr->postgap > 0) {
 					format_msf(tr->postgap, msf0);
 					fprintf(cfp, "    POSTGAP %s\r\n", msf0);
 				}
-				cursor += tr->frames;
+				cursor += (uint64_t)tr->frames;
 			}
 		} else {
 			// Split Redump style: one FILE per track
@@ -2441,15 +2619,18 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 
 	// Atomically commit all temp data files, then .cue last!
 	for (int f = 0; f < created_files; f++) {
-		if (rename(data_tmp[f], data_final[f]) != 0) {
-			snprintf(errbuf, errlen, "Failed committing '%s': %s", data_final[f], strerror(errno));
+		int crc = commit_tmp_file(data_tmp[f], data_final[f], opts->overwrite, errbuf, errlen);
+		if (crc != 0) {
+			if (crc == 1) ret = EXTRACT_SKIPPED_EXISTS;
 			goto cleanup;
 		}
 		data_tmp[f][0] = '\0';
+		committed_files = f + 1;
 	}
 	if (cue_tmp_created) {
-		if (rename(cue_tmp, primary_final) != 0) {
-			snprintf(errbuf, errlen, "Failed committing CUE '%s': %s", primary_final, strerror(errno));
+		int crc = commit_tmp_file(cue_tmp, primary_final, opts->overwrite, errbuf, errlen);
+		if (crc != 0) {
+			if (crc == 1) ret = EXTRACT_SKIPPED_EXISTS;
 			goto cleanup;
 		}
 		cue_tmp[0] = '\0';
@@ -2457,9 +2638,9 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 	}
 	fsync_dir_path(out_dir);
 
-	// Update final telemetry
+	// Update final telemetry (lock-safe read before closing CHD reader thread)
 	telem_out->disk_read_ns     = fc.disk_read_ns;
-	telem_out->disk_read_bg_ns  = fc.disk_read_bg_ns;
+	telem_out->disk_read_bg_ns  = fast_chd_get_bg_read_ns(&fc);
 	telem_out->zstd_arm_ns      = fc.arm_decode_ns;
 	telem_out->chd_bytes_out    = total_written;
 	telem_out->hunks_cdzs       = hdr->hunkcount;
@@ -2504,10 +2685,18 @@ cleanup:
 			if (data_tmp[f][0] != '\0') unlink(data_tmp[f]);
 		}
 	}
+	// Roll back any newly committed split tracks if a non-overwrite commit failed mid-way
+	if (!opts->overwrite && data_final) {
+		for (int f = 0; f < committed_files; f++) {
+			unlink(data_final[f]);
+		}
+	}
 	if (cue_tmp_created && cue_tmp[0] != '\0') {
 		unlink(cue_tmp);
 	}
-	fsync_dir_path(out_dir);
+	if (created_files > 0 || cue_tmp_created || created_out_dir) {
+		fsync_dir_path(out_dir);
+	}
 	if (created_out_dir) {
 		if (rmdir(out_dir) == 0) {
 			fsync_dir_path(chd_dir);

@@ -1,6 +1,6 @@
 # MiSTer FPGA Hardware-Accelerated CHD (`cdzs`) Converter
 
-A utility for the **MiSTer FPGA** ecosystem — specifically targeting the **Retro Remake SuperStationᵒⁿᵉ + SuperDock** (Cyclone V SE `5CSEBA6U23I7` with 1 GB HPS DDR3, while remaining compatible with **any DE10-Nano / MiSTer Pi setup — no external SDRAM module is currently required**) — that converts CD-ROM `.bin`/`.cue` and `.iso` images (single folder or recursive directory trees) and rips physical discs directly from the **SuperDock optical drive** into **CHD v5** files equivalent to `chdman createcd`, using **Zstandard (`cdzs`)** and **FLAC (`cdfl`)** compression with hardware acceleration in the FPGA.
+A utility for the **MiSTer FPGA** ecosystem — specifically targeting the **Retro Remake SuperStationᵒⁿᵉ + SuperDock** (Cyclone V SE `5CSEBA6U23I7` with 1 GB HPS DDR3, while remaining compatible with **any DE10-Nano / MiSTer Pi setup — no external SDRAM module is currently required**) — that converts CD-ROM `.bin`/`.cue` and `.iso` images (single folder or recursive directory trees), rips physical discs directly from the **SuperDock optical drive** into **CHD v5** files equivalent to `chdman createcd`, and extracts `.chd` archives back to `.cue`/`.bin` or `.iso` using **Zstandard (`cdzs`)**, **FLAC (`cdfl`)**, and **SHA-1/CRC-16** hardware acceleration in the FPGA.
 
 > **Disclosure — AI-Assisted Development:** The SystemVerilog RTL, ARM Linux host engine, scripts, and documentation in this project were developed with substantial AI assistance and iteratively tested, verified, and refined on real **SuperStationᵒⁿᵉ + SuperDock** hardware. Every hardware engine is checked against reference testbenches (`libzstd`, `dr_flac`, NIST SHA-1 / CCITT CRC-16), and every generated `.chd` is verified end-to-end via full `libchdr` read-back decompression + SHA-1 checking before committing (or deleting any source files when `--delete` is enabled).
 
@@ -17,7 +17,7 @@ If you downloaded a prebuilt `mister-chd-accel-v*.zip` release archive (no Docke
    /media/fat/Scripts/.chd_accel/chd_watcher.sh --install
    ```  
 
-   :warning: `--install` will modify your user_startup.sh.  It should append only not overwriting any modifications, and can be cleanly uninstalled.  It installs a watcher to help manage the core when the core is launced directly.
+   :warning: `--install` will modify your `user-startup.sh`. It appends only without overwriting existing modifications, and can be cleanly uninstalled. It installs a watcher to help manage the core when the core is launched directly.
 
 
 
@@ -28,7 +28,7 @@ If you downloaded a prebuilt `mister-chd-accel-v*.zip` release archive (no Docke
 | **Target Hardware** | **SuperStationᵒⁿᵉ + SuperDock** (Cyclone V SE `5CSEBA6U23I7`, 1 GB HPS DDR3, HDMI + ADV7125 analog video, USB SSD + optical drive); compatible with **any DE10-Nano / MiSTer Pi** — **no external SDRAM module is currently required** (the FPGA core uses only on-chip M10K BRAM + HPS DDR3) |
 | **Launch & UI** | Unified **single FPGA core (`chd_accel.rbf`)** + **single ARM binary** powering: (1) MiSTer Scripts `chd_converter.sh` & `chd_ripper.sh` with native 80×30 FPGA HDMI/CRT TUI (Home, Ripper, Batch Converter, **CHD Extractor**), (2) direct `_Utility -> chd_accel` launch via optional `chd_watcher.sh` with Core OSD **P1 (Rip)**, **P2 (Convert)**, & **P3 (Extract CHD)** sub-menus, and (3) SSH `--cli` / `--rip` / `--extract` modes (auto-restores `menu.rbf` on exit) |
 | **FPGA Acceleration** | 4 parallel **Zstd** compression lanes with **hardware Huffman literals + lazy matching** (**High (L6)** / **Fast (L3)** toggle) + hardware **FLAC (`cdfl`)** encoder + streaming **SHA-1 + CRC-16** engine over 64-bit DDR3 burst DMA (with selectable **FPGA Accel** / **ARM Software** fallback; 4-stream Huffman output preserves full-speed ARM gameplay decompression on SuperStationᵒⁿᵉ) |
-| **CHD Extraction** | Fast dual-core ARM NEON + FPGA HW SHA-1/CRC-16 CHD v3–v5 extractor (`--extract` / TUI / Core OSD P3) supporting all codecs (`cdzs`/`cdfl`/`cdzl`/`cdlz`/etc.) into per-disc sibling folders (`<dir>/<disc>/`) as **single `.bin`+`.cue`** (default), **split Redump per-track `.bin`+`.cue`**, or **2048B `.iso`** (auto-fallback to `.bin`+`.cue` on multi-track/audio), with optional verified `--delete-chd` |
+| **CHD Extraction** | Fast dual-core ARM NEON + FPGA HW SHA-1/CRC-16 CHD v3–v5 extractor (`--extract` / TUI / Core OSD P3) supporting all codecs (`cdzs`/`cdfl`/`cdzl`/`cdlz`/etc.) into per-disc sibling folders (`<dir>/<disc>/`) as **single `.bin`+`.cue`** (default), **split Redump per-track `.bin`+`.cue`**, or **2048B `.iso`** (auto-fallback to `.bin`+`.cue` on multi-track/audio), with FAT/exFAT-safe output name sanitization and optional verified `--delete-chd` |
 | **CHD Codec Pipeline** | `cdzs` (CD Zstd) for data tracks; hardware-accelerated **FLAC (`cdfl`)** or **Zstd (`cdzs`)** for Redbook CD audio tracks (with fast reusable ARM `libFLAC` fallback) |
 | **SuperDock Ripping** | Direct `/dev/sr0` → FPGA → `.chd` streaming (no temp `.bin`), console auto-ID (PSX, Saturn, MegaCD, TGFX16-CD, NeoGeo-CD, 3DO, CD-i) + Audio CD metadata (CD-Text, MusicBrainz DiscID/TOC, GnuDB → `AudioCD/Artist - Album`), online Redump lookup + local cache, per-game subfolder placement |
 | **Safe Deletion** | Optional deletion of `.cue`/`.bin`/`.iso` files **only after** atomic write + full read-back CHD verification passes |
@@ -111,7 +111,7 @@ mister-chd-accel/
 A single unified FPGA core (`chd_accel.rbf`) and single ARM binary (`mister-chd-accel`) support three convenient ways to run on your TV or over SSH:
 
 ### 1. MiSTer Scripts Menu (Two Dedicated Launchers)
-- **`Scripts -> chd_converter`** (`/media/fat/Scripts/chd_converter.sh`) — Opens directly on the **CUE / BIN / ISO Batch Converter** HDMI page (with a one-click jump to the Ripper page) and restores `menu.rbf` when you quit.
+- **`Scripts -> chd_converter`** (`/media/fat/Scripts/chd_converter.sh`) — Opens directly on the **CUE / BIN / ISO Batch Converter** HDMI page (with one-click jumps to the CHD Extractor and SuperDock Ripper pages) and restores `menu.rbf` when you quit.
 - **`Scripts -> chd_ripper`** (`/media/fat/Scripts/chd_ripper.sh`) — Opens directly on the **SuperDock Optical Disc Ripper** HDMI page (auto-scans `/dev/sr0`, resolves Redump title, lets you pick MiSTer Auto / Drive / Explicit destination, and restores `menu.rbf` when you quit).
 
 ### 2. Direct Core Launch (`_Utility -> chd_accel`) & Core OSD Sub-Menus
@@ -169,6 +169,8 @@ Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches 
 # Rip to an explicit destination folder (skips auto <System> folder)
 /media/fat/Scripts/chd_ripper.sh --dest /media/usb0/my_rips
 ```
+
+> **Filename Sanitization (Expected Renaming Behavior):** To ensure extracted folders and `.cue`/`.bin`/`.iso` files (as well as ripped `.chd` names) are valid on MiSTer FAT32/exFAT SD cards and USB drives and never create hidden directories or malformed `.cue` entries, characters that are illegal on FAT/exFAT or unsafe in paths/CUE sheets (`:`, `*`, `?`, `<`, `>`, `|`, `"`, `/`, `\`, and ASCII control characters) are automatically replaced with `_`, and leading/trailing dots (`.`) are stripped. For example, `.Game: Part 1?.chd` extracts into `Game_ Part 1_/Game_ Part 1_.cue`.
 
 ## Documentation Index
 

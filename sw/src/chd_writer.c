@@ -1761,7 +1761,6 @@ typedef struct {
 	size_t               comp_cap;
 	FLAC__StreamEncoder *flac_enc;
 	FLAC__int32         *pcm_buf;
-	uint8_t             *sub_buf;
 	const uint8_t       *zero_sub_deflate;
 	size_t               zero_sub_deflate_len;
 
@@ -1777,7 +1776,6 @@ typedef struct {
 static void flac_hunk_range(batch_slot_t *cur, int fi_start, int fi_end,
                             uint32_t fph, uint32_t hunkbytes, size_t comp_cap,
                             FLAC__StreamEncoder *enc, FLAC__int32 *pcm_buf,
-                            uint8_t *sub_buf,
                             const uint8_t *zero_sub_deflate, size_t zero_sub_deflate_len) {
 	for (int fi = fi_start; fi < fi_end; fi++) {
 		uint32_t bi = cur->fl_slot_to_bi[fi];
@@ -1785,7 +1783,7 @@ static void flac_hunk_range(batch_slot_t *cur, int fi_start, int fi_end,
 		uint8_t *cdfl_dst = cur->fl_dsts[fi];
 		size_t flen = encode_cdfl_hunk(
 			enc, hptr, fph, cdfl_dst, comp_cap,
-			pcm_buf, sub_buf, zero_sub_deflate, zero_sub_deflate_len, 1);
+			pcm_buf, NULL, zero_sub_deflate, zero_sub_deflate_len, 1);
 		if (flen > 0 && flen < cur->best_len[bi]) {
 			cur->best_len[bi]  = flen;
 			cur->best_type[bi] = COMP_TYPE_1; // cdfl
@@ -1856,12 +1854,11 @@ static void *pw_thread_main(void *arg) {
 			size_t cc = pw->comp_cap;
 			FLAC__StreamEncoder *fenc = pw->flac_enc;
 			FLAC__int32 *pbuf = pw->pcm_buf;
-			uint8_t *sbuf = pw->sub_buf;
 			const uint8_t *zsd = pw->zero_sub_deflate;
 			size_t zsd_len = pw->zero_sub_deflate_len;
 			pthread_mutex_unlock(&pw->mu);
 
-			flac_hunk_range(cur, fs, fe, fph, hb, cc, fenc, pbuf, sbuf, zsd, zsd_len);
+			flac_hunk_range(cur, fs, fe, fph, hb, cc, fenc, pbuf, zsd, zsd_len);
 		} else {
 			uint32_t bs = pw->bi_start, be = pw->bi_end;
 			uint32_t dseed = pw->dedup_seed;
@@ -1949,7 +1946,6 @@ static void pw_run_arm_flac(prep_worker_t *pw, batch_slot_t *cur,
                             uint32_t fph, uint32_t hunkbytes, size_t comp_cap,
                             FLAC__StreamEncoder *enc1, FLAC__int32 *pcm1,
                             FLAC__StreamEncoder *enc2, FLAC__int32 *pcm2,
-                            uint8_t *sub_buf,
                             const uint8_t *zero_sub_deflate, size_t zero_sub_deflate_len) {
 	if (pw->started && cur->fl_count >= 2 && enc2 && pcm2) {
 		int mid = cur->fl_count / 2;
@@ -1963,7 +1959,6 @@ static void pw_run_arm_flac(prep_worker_t *pw, batch_slot_t *cur,
 		pw->comp_cap             = comp_cap;
 		pw->flac_enc             = enc2;
 		pw->pcm_buf              = pcm2;
-		pw->sub_buf              = sub_buf;
 		pw->zero_sub_deflate     = zero_sub_deflate;
 		pw->zero_sub_deflate_len = zero_sub_deflate_len;
 		pw->work_ready           = 1;
@@ -1972,7 +1967,7 @@ static void pw_run_arm_flac(prep_worker_t *pw, batch_slot_t *cur,
 
 		// Core 0 encodes [0, mid) while Core 1 encodes [mid, fl_count) in parallel!
 		flac_hunk_range(cur, 0, mid, fph, hunkbytes, comp_cap,
-		                enc1, pcm1, sub_buf, zero_sub_deflate, zero_sub_deflate_len);
+		                enc1, pcm1, zero_sub_deflate, zero_sub_deflate_len);
 
 		pthread_mutex_lock(&pw->mu);
 		while (pw->work_ready) {
@@ -1981,7 +1976,7 @@ static void pw_run_arm_flac(prep_worker_t *pw, batch_slot_t *cur,
 		pthread_mutex_unlock(&pw->mu);
 	} else {
 		flac_hunk_range(cur, 0, cur->fl_count, fph, hunkbytes, comp_cap,
-		                enc1, pcm1, sub_buf, zero_sub_deflate, zero_sub_deflate_len);
+		                enc1, pcm1, zero_sub_deflate, zero_sub_deflate_len);
 	}
 }
 
@@ -2624,7 +2619,7 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 				pw_run_arm_flac(&pw, cur, fph, hunkbytes, comp_cap,
 				                arm_flac_enc, pcm_buf,
 				                arm_flac_enc2, pcm_buf2,
-				                sub_buf, zero_sub_deflate, zero_sub_deflate_len);
+				                zero_sub_deflate, zero_sub_deflate_len);
 				telem_out->flac_arm_ns += (telemetry_now_ns() - af0);
 			}
 		}

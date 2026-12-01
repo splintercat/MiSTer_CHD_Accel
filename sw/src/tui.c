@@ -714,12 +714,12 @@ static nav_key_t tui_wait_event(input_ctx_t *in, chd_app_config_t *cfg,
 
 				// FPGA v1.3+ hps_io gamepad / analog stick / PS2 keyboard input
 				if (in->use_fpga_pad) {
-					uint64_t now = tui_now_ms();
+					uint64_t pad_now = tui_now_ms();
 					nav_key_t pk = decode_fpga_pad_bits(joy_edge);
 					if (pk != NAV_NONE) {
 						if (pk == NAV_UP || pk == NAV_DOWN || pk == NAV_LEFT || pk == NAV_RIGHT) {
 							in->pad_hold_dir = pk;
-							in->pad_repeat_next_ms = now + 400ULL;
+							in->pad_repeat_next_ms = pad_now + 400ULL;
 						} else {
 							in->pad_hold_dir = NAV_NONE;
 						}
@@ -729,8 +729,8 @@ static nav_key_t tui_wait_event(input_ctx_t *in, chd_app_config_t *cfg,
 					nav_key_t held_dir = decode_fpga_pad_bits((uint16_t)(joy_live & 0x000FU));
 					if (held_dir == NAV_NONE) {
 						in->pad_hold_dir = NAV_NONE;
-					} else if (held_dir == in->pad_hold_dir && now >= in->pad_repeat_next_ms) {
-						in->pad_repeat_next_ms = now + 140ULL;
+					} else if (held_dir == in->pad_hold_dir && pad_now >= in->pad_repeat_next_ms) {
+						in->pad_repeat_next_ms = pad_now + 140ULL;
 						return held_dir;
 					}
 				}
@@ -1429,7 +1429,7 @@ static int run_convert_batch_now(input_ctx_t *in, chd_app_config_t *cfg,
 			skip_cnt++;
 		} else {
 			fail_cnt++;
-			snprintf(last_err, sizeof(last_err), "%s: %s", disc.disc_name, err);
+			snprintf(last_err, sizeof(last_err), "%.64s: %.188s", disc.disc_name, err);
 		}
 	}
 	batch_t.end_ns = telemetry_now_ns();
@@ -1545,7 +1545,7 @@ static int run_extract_batch_now(input_ctx_t *in, chd_app_config_t *cfg,
 			skip_cnt++;
 		} else {
 			fail_cnt++;
-			snprintf(last_err, sizeof(last_err), "%s: %s", dname, err);
+			snprintf(last_err, sizeof(last_err), "%.64s: %.188s", dname, err);
 		}
 	}
 	batch_t.end_ns = telemetry_now_ns();

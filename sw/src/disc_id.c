@@ -566,7 +566,7 @@ void disc_resolve_title(disc_identity_t *id, const char *lookup_script_path, int
 					char *tab = strchr(buf, '\t');
 					if (tab && tab[1] != '\0') {
 						*tab = '\0';
-						snprintf(id->lookup_source, sizeof(id->lookup_source), "%s", buf);
+						snprintf(id->lookup_source, sizeof(id->lookup_source), "%.63s", buf);
 						snprintf(id->resolved_title, sizeof(id->resolved_title), "%s", tab + 1);
 					}
 				}
@@ -674,18 +674,32 @@ void disc_normalize_drive_arg(const char *arg, char *out, size_t out_sz) {
 	}
 }
 
+// Overflow-safe path join that clears dst on truncation rather than silently shortening a path.
+static int join_path_checked(char *dst, size_t dst_sz,
+                             const char *a, const char *sep, const char *b) {
+	size_t la = strlen(a);
+	size_t ls = strlen(sep);
+	size_t lb = strlen(b);
+	if (dst_sz == 0 || la >= dst_sz || ls >= dst_sz - la || lb >= dst_sz - la - ls) {
+		if (dst_sz > 0) dst[0] = '\0';
+		return -1;
+	}
+	memcpy(dst, a, la);
+	memcpy(dst + la, sep, ls);
+	memcpy(dst + la + ls, b, lb + 1);
+	return 0;
+}
+
 // Given a specific drive root (e.g. "/media/usb0" or "/media/fat"), pick the system directory:
 //   1) <root>/<System> if it already exists
 //   2) <root>/games/<System> otherwise
-static void resolve_under_drive_root(const char *root, const char *sys_folder,
-                                     char *sys_dir_out, size_t sys_dir_sz) {
+static int resolve_under_drive_root(const char *root, const char *sys_folder,
+                                    char *sys_dir_out, size_t sys_dir_sz) {
 	char direct[CUE_PATH_MAX];
-	snprintf(direct, sizeof(direct), "%s/%s", root, sys_folder);
-	if (is_dir(direct)) {
-		snprintf(sys_dir_out, sys_dir_sz, "%s", direct);
-		return;
+	if (join_path_checked(direct, sizeof(direct), root, "/", sys_folder) == 0 && is_dir(direct)) {
+		return join_path_checked(sys_dir_out, sys_dir_sz, direct, "", "");
 	}
-	snprintf(sys_dir_out, sys_dir_sz, "%s/games/%s", root, sys_folder);
+	return join_path_checked(sys_dir_out, sys_dir_sz, root, "/games/", sys_folder);
 }
 
 void disc_resolve_rip_dir(const disc_identity_t *id,
@@ -700,9 +714,9 @@ void disc_resolve_rip_dir(const disc_identity_t *id,
 		snprintf(clean_base, sizeof(clean_base), "%s", explicit_dir);
 		size_t l = strlen(clean_base);
 		while (l > 1 && clean_base[l - 1] == '/') clean_base[--l] = '\0';
-		snprintf(out_dir, out_dir_sz, "%s/%s", clean_base, id->folder_name);
+		(void)join_path_checked(out_dir, out_dir_sz, clean_base, "/", id->folder_name);
 		if (mode_desc && mode_desc_sz > 0) {
-			snprintf(mode_desc, mode_desc_sz, "Explicit Path (%s)", clean_base);
+			snprintf(mode_desc, mode_desc_sz, "Explicit Path (%.160s)", clean_base);
 		}
 		return;
 	}
@@ -712,10 +726,13 @@ void disc_resolve_rip_dir(const disc_identity_t *id,
 		char norm_root[CUE_PATH_MAX];
 		disc_normalize_drive_arg(drive_root, norm_root, sizeof(norm_root));
 		char sys_dir[CUE_PATH_MAX];
-		resolve_under_drive_root(norm_root, id->mister_folder, sys_dir, sizeof(sys_dir));
-		snprintf(out_dir, out_dir_sz, "%s/%s", sys_dir, id->folder_name);
+		if (resolve_under_drive_root(norm_root, id->mister_folder, sys_dir, sizeof(sys_dir)) == 0) {
+			(void)join_path_checked(out_dir, out_dir_sz, sys_dir, "/", id->folder_name);
+		} else if (out_dir_sz > 0) {
+			out_dir[0] = '\0';
+		}
 		if (mode_desc && mode_desc_sz > 0) {
-			snprintf(mode_desc, mode_desc_sz, "Drive (%s) + Auto-System (%s)",
+			snprintf(mode_desc, mode_desc_sz, "Drive (%.120s) + Auto-System (%s)",
 			         norm_root, id->mister_folder);
 		}
 		return;

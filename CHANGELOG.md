@@ -4,6 +4,34 @@ All notable changes to `mister-chd-accel` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Security
+
+- **CHD extraction geometry, track-metadata, and overwrite hardening (`sw/src/chd_extract.c`, `sw/tests/test_security.c`)**:
+  - Added strict CD-ROM geometry validation in `chd_extract_disc()` (`unitbytes == 2448`, `hunkbytes >= 2448`, `hunkbytes % 2448 == 0`, `logicalbytes % 2448 == 0`) so malformed or non-CD CHDs with `CHT2` metadata cannot write truncated/empty outputs, pass `rawsha1`, and trigger `--delete-chd`.
+  - Validated parsed CD track metadata in `parse_chd_cd_tracks()`: enforced `track_num` in `1..99` with no duplicates (preventing split-track `.bin` filename collisions), bounded `frames`/`pad_frames`/`pregap`/`postgap` against `EXTRACT_MAX_TOTAL_FRAMES`, enforced `pregap <= frames` when `pregap_in_file` is set, checked 64-bit cumulative track frame totals against `hdr->logicalbytes / CD_FRAME_SIZE`, and widened track frame/CUE cursor arithmetic to `uint64_t` to eliminate 32-bit overflow wrap.
+  - Extended pre-flight `!opts->overwrite` checks in `chd_extract_disc()` to inspect every target `.bin` data file in addition to the primary `.cue`/`.iso` file, switched final commits to non-clobbering `commit_tmp_file()` (`link()`+`unlink()` with FAT/exFAT `lstat()`+`rename()` fallback), and added rollback cleanup for partial non-overwrite multi-track commits.
+  - Re-validated `S_ISREG` and captured `fc->file_size` via `fstat()` on the opened `O_NOFOLLOW` descriptor in `fast_chd_open()` to close the `lstat()`-to-`open()` size TOCTOU window.
+  - Hardened `sanitize_disc_name()` to strip leading/trailing dots and replace FAT/exFAT-illegal characters (`:`, `*`, `?`, `<`, `>`, `|`) alongside control characters, quotes, and path separators.
+- **Rip destination path truncation defense (`sw/src/disc_id.c`)**:
+  - Replaced unchecked `snprintf()` path joins in `resolve_under_drive_root()` and `disc_resolve_rip_dir()` with `join_path_checked()`, clearing the output path on overflow instead of silently truncating long `--drive`/`--dest` paths.
+- **Accelerator mailbox & NULL-pointer defensive checks (`sw/src/accel_backend.c`)**:
+  - Added consistent `!b` and `!b->inflight_active` guards across Zstd/fused/SHA-1 submit and exec helpers to prevent clobbering an in-flight DDR3 mailbox command, and cleared `fpga_has_high_comp` on `fpga_wait_seq()` timeout.
+
+### Fixed
+
+- **Thread-safety & HDMI live progress in CHD verify/extract (`sw/src/chd_extract.c`, `sw/src/chd_writer.c`)**:
+  - Eliminated lock-free 64-bit telemetry data races on 32-bit ARM by reading `fc.disk_read_bg_ns` and `ew.bg_write_ns` under `fc.ra_mu` / `ew.mu` (`fast_chd_get_bg_read_ns()` / `ext_writer_get_bg_write_ns()`), and preserved cumulative background write time across split-track extractions.
+  - Moved live `VERIFYING`/`EXTRACTING` progress callbacks for HW SHA-1 runs into `sha_pipe_feed_macro()`'s idle-mailbox window (immediately after `sha_pipe_collect()`) so `accel_video_write()` no longer drops HDMI progress updates while a SHA-1 command is in flight.
+  - Stopped passing the shared `sub_buf` scratch pointer to both ARM cores in `pw_run_arm_flac()` / `flac_hunk_range()` (passing `NULL` since `sub_is_all_zero == 1`).
+- **Compiler warnings resolved cleanly (`sw/src/main.c`, `sw/src/disc_id.c`, `sw/src/tui.c`)**:
+  - Resolved all 4 `-Wformat-truncation` warnings (`sub_info[320]` in `main.c`, `"%.63s"` for `lookup_source` and checked path joins in `disc_id.c`, bounded `"%.64s: %.188s"` error formatting in `tui.c`) and the `-Wshadow` inner `now` variable in `tui_wait_event()`.
+- **Documentation & regression tests (`README.md`, `docs/ARCHITECTURE.md`, `docs/CHD_SPEC_AND_PIPELINE.md`, `docs/DEVELOPMENT_ROADMAP.md`, `fpga/README.md`, `sim/README.md`, `sw/README.md`, `sw/tests/test_security.c`)**:
+  - Updated `docs/ARCHITECTURE.md`, `docs/CHD_SPEC_AND_PIPELINE.md`, `docs/DEVELOPMENT_ROADMAP.md`, `fpga/README.md`, `sim/README.md`, `sw/README.md`, and `README.md` to match the shipped `v1.8` implementation (replacing pre-v1.5 references to ARM-only FLAC, `lwhps2fpga` CSRs, Linux `/dev/fb0`, 32-byte descriptor rings, stale RTL/sim filenames, `PAD:0` in `CHT2`, and removed `last_run.log`/`1.05x` claims with the actual 320 KiB DDR3 mailbox, hardware `flac_enc.sv`, hardware `zstd_huf_enc.sv`, 80×30 `status_video.sv`, measured Cyclone V fit numbers, unique `.chd.tmp.XXXXXXXX` commits, and `.iso`/`.chd` discovery).
+  - Documented expected FAT/exFAT filename sanitization and leading/trailing dot stripping behavior for extracted files and folders in `README.md` and `docs/CHD_SPEC_AND_PIPELINE.md`.
+  - Added `test_chd_extract_malformed_and_paths()` and expanded `test_chd_extract_roundtrip_and_safety()` in `sw/tests/test_security.c` to cover non-CD CHD geometry rejection, duplicate track numbers, 32-bit frame overflow, truncated `logicalbytes`, pre-existing `.bin` overwrite protection, FAT-illegal/leading-dot extraction renaming, and rip path truncation safety.
+
 ## [1.8] - 2026-11-30
 
 ### Added

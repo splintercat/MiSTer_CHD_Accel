@@ -233,10 +233,11 @@ static int fpga_wait_seq(accel_backend_t *b, uint32_t seq, uint64_t *resp_out) {
 		spins++;
 		if ((spins & 0x3FFFU) == 0) {
 			if (monotonic_us() - t0 > 2000000ULL) {
-				b->fpga_has_zstd  = 0;
-				b->fpga_has_sha1  = 0;
-				b->fpga_has_fused = 0;
-				b->fpga_has_flac  = 0;
+				b->fpga_has_zstd      = 0;
+				b->fpga_has_sha1      = 0;
+				b->fpga_has_fused     = 0;
+				b->fpga_has_flac      = 0;
+				b->fpga_has_high_comp = 0;
 				return -1;
 			}
 		}
@@ -501,9 +502,9 @@ int accel_zstd_batch_submit(accel_backend_t *b,
 		b->last_ddr_rd_ns  = 0;
 		b->last_hw_wait_ns = 0;
 	}
-	if (count <= 0 || count > ACCEL_MAX_LANES) return -1;
+	if (!b || count <= 0 || count > ACCEL_MAX_LANES) return -1;
 #if defined(__arm__) || defined(__aarch64__)
-	if (!b->fpga_has_zstd || !b->ddr_map || count > (int)b->fpga_lanes) return 0;
+	if (!b->fpga_has_zstd || !b->ddr_map || b->inflight_active || count > (int)b->fpga_lanes) return 0;
 	for (int k = 0; k < count; k++) {
 		if (src_lens[k] > ACCEL_MAX_ZSTD_IN) return 0;
 	}
@@ -548,7 +549,7 @@ int accel_zstd_batch_collect(accel_backend_t *b,
 		b->last_hw_wait_ns = 0;
 	}
 #if defined(__arm__) || defined(__aarch64__)
-	if (!b->inflight_active) return -1;
+	if (!b || !b->inflight_active) return -1;
 	b->inflight_active   = 0;
 	b->inflight_is_fused = 0;
 
@@ -594,7 +595,7 @@ int accel_zstd_sha_batch_submit(accel_backend_t *b,
 	if (sha_count <= 0 || sha_count > ACCEL_MAX_LANES) return -1;
 	if (fph != 4U && fph != 8U) return -1;
 #if defined(__arm__) || defined(__aarch64__)
-	if (!b || !b->fpga_has_fused || !b->ddr_map || sha_count > (int)b->fpga_lanes) return 0;
+	if (!b || !b->fpga_has_fused || !b->ddr_map || b->inflight_active || sha_count > (int)b->fpga_lanes) return 0;
 
 	size_t base_len = (size_t)fph * 2352U;
 	uint64_t t0 = accel_now_ns();
@@ -692,7 +693,7 @@ int accel_zstd_batch(accel_backend_t *b,
                      const size_t dst_caps[],
                      size_t out_lens[],
                      int *used_fpga_out) {
-	if (count <= 0 || count > ACCEL_MAX_LANES) return -1;
+	if (!b || count <= 0 || count > ACCEL_MAX_LANES) return -1;
 
 	int sub = accel_zstd_batch_submit(b, count, srcs, src_lens);
 	if (sub == 1) {
@@ -843,7 +844,7 @@ int accel_sha1_init(accel_backend_t *b, int *used_fpga_out) {
 		b->last_hw_wait_ns = 0;
 	}
 #if defined(__arm__) || defined(__aarch64__)
-	if (b->fpga_has_sha1 && b->ddr_map) {
+	if (b && b->fpga_has_sha1 && b->ddr_map && !b->inflight_active) {
 		uint64_t t0 = accel_now_ns();
 		int rc = fpga_exec_cmd(b, CMD_SHA1_INIT, 0, 0, NULL);
 		b->last_hw_wait_ns = accel_now_ns() - t0;
@@ -872,7 +873,7 @@ int accel_sha1_update_crc(accel_backend_t *b,
 		b->last_hw_wait_ns = 0;
 	}
 #if defined(__arm__) || defined(__aarch64__)
-	if (b->fpga_has_sha1 && b->ddr_map && len <= ACCEL_MAX_SHA_CHUNK) {
+	if (b && b->fpga_has_sha1 && b->ddr_map && !b->inflight_active && len <= ACCEL_MAX_SHA_CHUNK) {
 		uint64_t t0 = accel_now_ns();
 		if (len > 0) {
 			ddr_copy_to(b->ddr_map + OFF_SHA_BASE, data, len);
@@ -918,7 +919,7 @@ int accel_sha1_update_submit_crc(accel_backend_t *b, const uint8_t *data, size_t
 		b->last_hw_wait_ns = 0;
 	}
 #if defined(__arm__) || defined(__aarch64__)
-	if (!b || !b->fpga_has_sha1 || !b->ddr_map || len > ACCEL_MAX_SHA_CHUNK) return 0;
+	if (!b || !b->fpga_has_sha1 || !b->ddr_map || b->inflight_active || len > ACCEL_MAX_SHA_CHUNK) return 0;
 	uint64_t t0 = accel_now_ns();
 	if (len > 0) {
 		ddr_copy_to(b->ddr_map + OFF_SHA_BASE, data, len);
@@ -988,7 +989,7 @@ int accel_sha1_final(accel_backend_t *b, uint8_t digest_out[20], int *used_fpga_
 		b->last_hw_wait_ns = 0;
 	}
 #if defined(__arm__) || defined(__aarch64__)
-	if (b->fpga_has_sha1 && b->ddr_map) {
+	if (b && b->fpga_has_sha1 && b->ddr_map && !b->inflight_active) {
 		uint64_t t0 = accel_now_ns();
 		int rc = fpga_exec_cmd(b, CMD_SHA1_FINAL, 0, 0, NULL);
 		if (rc == 0) {

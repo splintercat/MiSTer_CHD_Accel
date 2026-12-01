@@ -92,11 +92,11 @@ When compressing a CD hunk of $F$ frames ($F = 4$ or $8$, total $F \times 2448$ 
 
 ## 4. Audio Codec Option: `cdfl` (FLAC) vs `cdzs` (Zstd)
 
-When `cdfl` is enabled for `AUDIO` tracks (recommended for Redbook CD games like Sega CD, PC Engine CD, Saturn, PS1):
+When `cdfl` is enabled for `AUDIO` tracks (default and recommended for Redbook CD games like Sega CD, PC Engine CD, Saturn, PS1):
 - **Why:** Lossless PCM audio compresses poorly with general LZ77/Zstd (~10–15% savings) but compresses **35–55%** with FLAC (`cdfl`).
-- **Concurrency:** While the FPGA's parallel Zstd lanes compress data tracks (or while I/O buffers next tracks), both ARM Cortex-A9 cores run `libFLAC` (`cdfl` codec) with NEON optimizations on audio hunks.
-- **Exact `cdfl` Format:** Standard CHD `cdfl` compresses the big-endian PCM frames with `libFLAC` (fixed blocksize = `cdfl_blocksize(hunkbytes)`, endian-swapped per CHD spec) + raw zlib subcode stream appended.
-- **Pure Zstd Mode (`-c cdzs`):** If the user selects "Pure Zstd (FPGA All)" in the TUI, audio hunks are simply sent to the FPGA Zstd lanes instead of `libFLAC`—maximizing speed at the expense of larger audio tracks.
+- **Hardware Offload & Fallback:** On Cyclone V FPGA hardware (`v1.5+`, `CAPS_FLAC = 0x10`), audio hunks are offloaded to the dedicated RFC 9639 hardware FLAC encoder (`fpga/rtl/flac_enc.sv`, `CMD_FLAC_ENCODE` via `accel_flac_batch()`), which batches 1–4 audio hunks over DDR3 DMA, evaluates all 4 stereo decorrelation modes (Independent, Left/Side, Right/Side, Mid/Side) and CONSTANT + fixed predictors orders 0–4 with adaptive 8-partition Rice/Rice2 coding (0 DSPs), and falls back to VERBATIM if incompressible. In `--sw` mode (or when FPGA FLAC is unavailable), the host falls back seamlessly to dual-core ARM Cortex-A9 NEON `libFLAC` (`pw_run_arm_flac()`).
+- **Exact `cdfl` Format:** Standard CHD `cdfl` encodes the big-endian 16-bit stereo PCM frames as raw FLAC frames (fixed blocksize = `cdfl_blocksize(hunkbytes)` = 2,352 stereo samples — 1 frame for 4-frame hunks, 2 frames for 8-frame hunks — without a `fLaC` STREAMINFO header, matching `libchdr_codec_cdfl.c`) with the raw-deflate subcode stream appended.
+- **Pure Zstd Mode (`-c cdzs`):** If the user selects `Zstd (cdzs)` for audio tracks, audio hunks are sent to the 4 parallel FPGA Zstd lanes instead of `cdfl`—maximizing throughput at the expense of larger audio tracks.
 
 ---
 
@@ -105,9 +105,9 @@ When `cdfl` is enabled for `AUDIO` tracks (recommended for Redbook CD games like
 ### Track Metadata (`CHT2` Tag = `0x43485432`)
 For each track in the `.cue` sheet, CHD v5 writes a null-terminated ASCII metadata entry with tag `CHT2`:
 ```text
-TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:123456 PAD:0 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0
+TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:123456 PREGAP:0 PGTYPE:MODE1 PGSUB:NONE POSTGAP:0
 ```
-*(Exact formatting must match MAME `CDROM_TRACK_METADATA2_FORMAT`.)*
+*(Exact formatting matches MAME `CDROM_TRACK_METADATA2_FORMAT`; `PAD:` is only present in GD-ROM `CHGD` metadata, while `CHT2` tracks implicitly pad to a 4-frame boundary.)*
 
 ### Dual SHA-1 Computation
 1. **`rawsha1` (Hardware FPGA SHA-1):** Computed over the **exact logical uncompressed bytes** of the entire disc (`logicalbytes` = total frames × 2448, excluding trailing partial-hunk zero padding beyond `logicalbytes`).
@@ -120,29 +120,39 @@ TRACK:1 TYPE:MODE1_RAW SUBTYPE:NONE FRAMES:123456 PAD:0 PREGAP:0 PGTYPE:MODE1 PG
 When the user enables **"Delete originals on success"**, data safety is paramount—especially on SD cards or USB drives on MiSTer where power loss can happen:
 
 1. **Pre-Flight Check:**
-   - Parse `.cue` completely and verify every referenced `.bin` file exists, is readable, and matches expected sector alignment.
-   - Check destination filesystem free space (require at least `1.05 × source_size` or a safe margin before starting).
-   - Never overwrite an existing `.chd` unless the user explicitly enables overwrite mode; skip already-converted discs by default.
+   - Parse `.cue`/`.iso` completely, reject symlinks (`lstat()` + `O_NOFOLLOW`), and verify every referenced `.bin`/`.iso` file is a readable regular file matching expected sector alignment and frame bounds (`<= CUE_MAX_TOTAL_FRAMES`).
+   - Never overwrite an existing `.chd` unless `--overwrite` is explicitly enabled; skip already-converted discs by default (or, when `--delete-existing` is enabled, recompute the source disc's `rawsha1` and verify the existing `.chd` matches before removing originals).
 2. **Temporary Output File:**
-   - Write to `<disc_name>.chd.tmp` in the target directory.
+   - Create a uniquely named temp file `<disc_name>.chd.tmp.XXXXXXXX` (`O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`) in the target directory.
 3. **Flush & Full Read-Back Verification:**
-   - Call `fsync()` on `<disc_name>.chd.tmp`.
-   - Re-open `<disc_name>.chd.tmp` using **`libchdr`** (the exact library MiSTer cores use to play games!).
-   - Decompress every hunk, recompute the full disc `rawsha1` and `sha1`, and verify:
-     - Every hunk's CRC16 matches the hunk map.
+   - Call `fsync()` on `<disc_name>.chd.tmp.XXXXXXXX`.
+   - Re-open the temporary CHD using `chd_fast_verify_file()` (**`libchdr`** + dual-core NEON Zstd/ECC decoding + overlapped FPGA HW SHA-1/CRC-16).
+   - Decompress every hunk, recompute the full disc `rawsha1`, and verify:
+     - Header `rawsha1` and `sha1` match expected values.
+     - Every hunk's CRC-16 matches the hunk map.
      - Recomputed `rawsha1` == header `rawsha1`.
-     - Recomputed `sha1` == header `sha1`.
 4. **Atomic Commit:**
-   - `rename("<disc_name>.chd.tmp", "<disc_name>.chd")` + `fsync()` parent directory.
+   - When `--overwrite` is off, commit via non-clobbering `link()`+`unlink()` on POSIX filesystems (falling back to `lstat()`+`rename()` on FAT/exFAT where hard links are unsupported), followed by parent directory `fsync()`. When `--overwrite` is on, atomically `rename()` + parent directory `fsync()`.
 5. **Safe Deletion (Only if Steps 1–4 Succeed 100%):**
-   - Delete **only** the exact `.cue` file and the exact `.bin` files explicitly referenced by `FILE "..."` directives inside that `.cue` (guarding against path traversal `..` or shared files referenced by another `.cue` in the same folder!).
-   - If *any* error occurs at any step, remove `<disc_name>.chd.tmp`, log the failure in the TUI summary + `/media/fat/Scripts/.chd_accel/last_run.log`, and **preserve all original `.bin`/`.cue` files untouched**.
+   - Delete **only** the exact `.cue`/`.iso` file and the exact `.bin` files explicitly referenced by `FILE "..."` directives inside that `.cue` (guarding against path traversal `..` or shared `.bin` files referenced by another `.cue` in the same folder!).
+   - If *any* error or live cancellation occurs at any step, unlink `<disc_name>.chd.tmp.XXXXXXXX`, `fsync()` the parent directory, report the failure in the TUI/CLI summary, and **preserve all original `.bin`/`.cue`/`.iso` files untouched**.
 
 ---
 
 ## 7. Recursive Folder Discovery Rules
 
-- Walk the selected directory recursively (depth-first, sorted alphabetically).
-- Match `*.cue` / `*.CUE` (case-insensitive, since FAT32/exFAT on MiSTer is case-insensitive).
+- Walk the selected directory recursively (depth-first, sorted alphabetically, capped at `CUE_MAX_SCAN_DEPTH = 32`, skipping symlinks).
+- For **conversion**, match `*.cue` and `*.iso` (case-insensitive, since FAT32/exFAT on MiSTer is case-insensitive); for **extraction**, match `*.chd` (case-insensitive).
 - Deduplicate referenced `.bin` tracks so multi-track Redbook dumps (`Game (Track 01).bin`, `Game (Track 02).bin`, ...) are treated as a single disc job.
-- Output `<cue_basename>.chd` alongside the original `.cue` (or into an optional mirrored output directory).
+- Conversion writes `<disc_name>.chd` alongside the original `.cue`/`.iso` (optical ripping supports MiSTer drive priority, `--drive`, and `--dest` placement; extraction writes into a sibling `<chd_dir>/<disc_name>/` folder).
+
+---
+
+## 8. CHD Extraction Output Naming & Sanitization
+
+When extracting `.chd` archives (`--extract`, TUI Extractor page, or Core OSD `P3`), outputs are placed in a sibling per-disc folder `<chd_dir>/<sanitized_disc_name>/`:
+
+- **Expected filename sanitization:** To stay compatible with MiSTer FAT32/exFAT filesystems and prevent hidden directories or invalid `.cue` `FILE "..."` directives, `<disc_name>` is automatically sanitized:
+  - Leading and trailing dots (`.`) are stripped (e.g., `.Hidden.chd` becomes `Hidden/`).
+  - Control characters (`< 0x20`), path separators (`/`, `\`), double quotes (`"`), and FAT/exFAT illegal characters (`:`, `*`, `?`, `<`, `>`, `|`) are replaced with `_`.
+- **Overwrite safety:** When `--overwrite` is not set, extraction skips the disc if **either** the primary `.cue`/`.iso` file **or** any target `.bin` data file already exists, and uses atomic non-clobbering commits (`link()`+`unlink()` on POSIX filesystems, with `lstat()`+`rename()` fallback on FAT/exFAT).

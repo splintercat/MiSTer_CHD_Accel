@@ -269,7 +269,7 @@ static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
 
 	chd_telemetry_t dt;
 	char out_chd[CUE_PATH_MAX];
-	char sub_info[160];
+	char sub_info[320];
 	snprintf(sub_info, sizeof(sub_info), "%s | %s | %s",
 	         id.system_name, id.serial[0] ? id.serial : "No Serial", mode_desc);
 	cli_prog_ctx_t pctx;
