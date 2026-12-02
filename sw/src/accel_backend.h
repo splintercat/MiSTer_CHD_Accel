@@ -15,14 +15,16 @@ typedef struct {
 	int      fpga_has_flac;
 	int      fpga_has_fused;
 	int      fpga_has_high_comp;
+	int      fpga_has_sdram_chains;
 	int      fpga_has_video;
 	int      force_sw;
-	int      high_comp;        // 1 = High (FPGA Huff+Lazy / SW L6), 0 = Fast (FPGA Fast / SW L3)
+	int      hybrid_mode;      // 1 = Hybrid: FPGA SHA-1/CRC16/FLAC + Dual-Core ARM libzstd (L1..L19)
+	int      high_comp;        // 1 = High/Ultra, 0 = Fast
 	uint8_t  fpga_ver_maj;
 	uint8_t  fpga_ver_min;
 	uint8_t  fpga_lanes;
 	uint8_t  fpga_flags;
-	int      zstd_level;
+	int      zstd_level;       // 1..19
 	void    *zstd_cctx;
 	void    *sw_zstd_worker; // Lazy 2nd-core SW Zstd worker for dual-core --sw mode
 
@@ -50,6 +52,9 @@ typedef struct {
 int  accel_init(accel_backend_t *b, int zstd_level);
 int  accel_init_ex(accel_backend_t *b, int zstd_level, int force_sw);
 void accel_set_force_sw(accel_backend_t *b, int force_sw);
+void accel_set_modes(accel_backend_t *b, int force_sw, int hybrid_mode);
+int  accel_reload_bitstream(accel_backend_t *b, int want_sdram,
+                            char *msg_out, size_t msg_sz);
 void accel_free(accel_backend_t *b);
 
 // Synchronous batch Zstd (1..4 lanes on FPGA, or SW fallback)

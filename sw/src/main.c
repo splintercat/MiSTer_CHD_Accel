@@ -25,7 +25,7 @@ static void cli_sig_handler(int sig) {
 
 static void print_version(void) {
 	printf(
-		"mister-chd-accel v1.8 (MiSTer FPGA Hardware-Accelerated CHD Utility)\n"
+		"mister-chd-accel v1.9 (MiSTer FPGA Hardware-Accelerated CHD Utility)\n"
 		"License: GNU General Public License v3.0 (GPL-3.0)\n"
 		"This program comes with ABSOLUTELY NO WARRANTY; for details see LICENSE.\n"
 		"This is free software, and you are welcome to redistribute it under\n"
@@ -58,12 +58,16 @@ static void usage(const char *prog) {
 		"Conversion Options:\n"
 		"  -r, --recursive        Recursively scan subdirectories (default)\n"
 		"  --no-recursive         Scan only the target directory\n"
-		"  --high                 High compression: FPGA Huffman+Lazy / ARM SW Zstd L6 (default)\n"
-		"  --fast                 Fast compression: FPGA Fast / ARM SW Zstd L3\n"
-		"  --compression high|fast  Select compression preset (default: high)\n"
-		"  --audio flac|zstd      Audio track codec: flac (cdfl, default) or zstd (cdzs)\n"
+		"  --high                 High: FPGA Custom FSE + Lazy2 + Huffman / SW L6 (default)\n"
+		"  --fast                 Fast: FPGA Fast / ARM SW Zstd L3\n"
+		"  --ultra, --sdram-chains Ultra: FPGA 64K x 16-deep SDRAM chains (reloads SDRAM core)\n"
+		"  --hybrid               Hybrid: FPGA SHA-1/CRC16/FLAC LPC-12 + Dual-Core ARM Zstd\n"
+		"  --archival             Archival preset: Hybrid mode at ARM Zstd level 12\n"
+		"  --max                  Max preset: Hybrid mode at ARM Zstd level 19\n"
+		"  --compression <mode>   high | fast | ultra | hybrid | archival | max (default: high)\n"
+		"  --level <1..19>        Zstd level 1..19 (auto-switches compression mode to Hybrid)\n"
+		"  --audio flac|zstd      Audio track codec: flac (cdfl, HW LPC-12 default) or zstd\n"
 		"  --hunk-frames 8|4      Frames per hunk: 8 (19584 B, default) or 4 (9792 B)\n"
-		"  --level <1..9>         Override Zstd compression level for ARM SW backend\n"
 		"  --delete               Delete original .bin/.cue/.iso ONLY after verified CHD creation\n"
 		"  --delete-existing      If .chd already exists, verify it and delete original .bin/.cue/.iso\n"
 		"  --overwrite            Overwrite existing output files (default: skip existing)\n"
@@ -183,33 +187,46 @@ static void find_lookup_script(const char *argv0, char *out, size_t out_sz) {
 	out[0] = '\0';
 }
 
+static void print_hw_banner(const accel_backend_t *accel, const chd_app_config_t *cfg) {
+	if (accel && accel->hybrid_mode && (accel->fpga_has_sha1 || accel->fpga_has_flac)) {
+		printf("  Hardware  : Hybrid — Cyclone V FPGA v%u.%u (%s%s) + Dual-Core ARM Zstd L%d\n",
+		       accel->fpga_ver_maj, accel->fpga_ver_min,
+		       accel->fpga_has_sha1 ? "HW SHA-1/CRC16" : "",
+		       accel->fpga_has_flac ? (accel->fpga_ver_min >= 9 ? " + HW FLAC LPC-12" : " + HW FLAC") : "",
+		       cfg->opts.zstd_level);
+	} else if (accel && (accel->fpga_has_zstd || accel->fpga_has_sha1 || accel->fpga_has_flac)) {
+		printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s%s%s%s%s)\n",
+		       accel->fpga_ver_maj, accel->fpga_ver_min, accel->fpga_lanes,
+		       accel->fpga_has_flac ? (accel->fpga_ver_min >= 9 ? " + HW FLAC LPC-12" : " + HW FLAC") : "",
+		       accel->fpga_has_sha1 ? " + HW SHA-1/CRC16" : "",
+		       accel->fpga_has_fused ? " + Fused" : "",
+		       accel->fpga_has_high_comp ? " + HighComp" : "",
+		       accel->fpga_has_sdram_chains ? " + SDRAM-64K" : "");
+	} else if (accel && accel->fpga_detected) {
+		printf("  Hardware  : FPGA CHDZ v%u.%u (%s -> ARM SW engine L%d)\n",
+		       accel->fpga_ver_maj, accel->fpga_ver_min,
+		       cfg->force_sw ? "--sw forced" : "no Zstd lanes",
+		       cfg->opts.zstd_level);
+	} else {
+		printf("  Hardware  : ARM/Host Software Engine (Zstd L%d)\n", cfg->opts.zstd_level);
+	}
+}
+
 static int run_rip_cli(const chd_app_config_t *cfg, accel_backend_t *accel,
                        const char *name_override, int info_only, int force_sw) {
+	(void)force_sw;
 	printf("============================================================\n");
 	printf("  MiSTer SuperDock Optical Ripper — %s\n", info_only ? "Disc Identify" : "Direct-to-CHD");
 	printf("  Device    : %s\n", cfg->rip_device);
 	if (!info_only) {
 		printf("  Codecs    : cdzs%s | comp=%s | hunk=%u frames | zstd_lvl=%d\n",
 		       cfg->opts.audio_codec == AUDIO_CODEC_FLAC ? ",cdfl" : " (all tracks)",
-		       cfg->opts.high_comp ? "high" : "fast",
+		       chd_comp_mode_short(cfg->opts.comp_mode),
 		       cfg->opts.frames_per_hunk, cfg->opts.zstd_level);
 		printf("  Safety    : verify=%s | eject=%s\n",
 		       cfg->opts.verify_after ? "ON" : "OFF",
 		       cfg->rip_eject ? "ON" : "OFF");
-		if (accel && (accel->fpga_has_zstd || accel->fpga_has_sha1 || accel->fpga_has_flac)) {
-			printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s%s%s%s)\n",
-			       accel->fpga_ver_maj, accel->fpga_ver_min, accel->fpga_lanes,
-			       accel->fpga_has_flac ? " + HW FLAC" : "",
-			       accel->fpga_has_sha1 ? " + HW SHA-1/CRC16" : "",
-			       accel->fpga_has_fused ? " + Fused" : "",
-			       accel->fpga_has_high_comp ? " + HighComp" : "");
-		} else if (accel && accel->fpga_detected) {
-			printf("  Hardware  : FPGA CHDZ v%u.%u (%s -> ARM SW engine)\n",
-			       accel->fpga_ver_maj, accel->fpga_ver_min,
-			       force_sw ? "--sw forced" : "no Zstd lanes");
-		} else {
-			printf("  Hardware  : ARM/Host Software Engine\n");
-		}
+		print_hw_banner(accel, cfg);
 	}
 	printf("============================================================\n");
 
@@ -453,8 +470,7 @@ int main(int argc, char **argv) {
 	cfg.extract_recursive          = 1;
 	cfg.opts.audio_codec           = AUDIO_CODEC_FLAC;
 	cfg.opts.frames_per_hunk       = 8;
-	cfg.opts.high_comp             = 1; // Default: High Compression (FPGA Huff+Lazy / SW L6)
-	cfg.opts.zstd_level            = 6;
+	chd_comp_mode_apply(&cfg.opts, COMP_MODE_HIGH); // Default: High (FPGA L6)
 	cfg.opts.verify_after          = 1;
 	cfg.opts.delete_originals      = 0;
 	cfg.opts.delete_if_chd_exists  = 0;
@@ -478,11 +494,11 @@ int main(int argc, char **argv) {
 	}
 	snprintf(cfg.extract_dir, sizeof(cfg.extract_dir), "%s", cfg.target_dir);
 
-	int cli_mode       = 0;
-	int extract_mode   = 0;
-	int rip_mode       = 0;
-	int rip_info       = 0;
-	int explicit_level = 0;
+	int cli_mode        = 0;
+	int extract_mode    = 0;
+	int extract_dir_set = 0;
+	int rip_mode        = 0;
+	int rip_info        = 0;
 	char name_override[256] = {0};
 
 	for (int i = 1; i < argc; i++) {
@@ -507,11 +523,15 @@ int main(int argc, char **argv) {
 			cli_mode = 1;
 			if (i + 1 < argc && argv[i + 1][0] != '-') {
 				snprintf(cfg.target_dir, sizeof(cfg.target_dir), "%s", argv[++i]);
+				if (!extract_dir_set) {
+					snprintf(cfg.extract_dir, sizeof(cfg.extract_dir), "%s", cfg.target_dir);
+				}
 			}
 		} else if (strcmp(argv[i], "--extract") == 0) {
 			extract_mode = 1;
 			if (i + 1 < argc && argv[i + 1][0] != '-') {
 				snprintf(cfg.extract_dir, sizeof(cfg.extract_dir), "%s", argv[++i]);
+				extract_dir_set = 1;
 			}
 		} else if (strcmp(argv[i], "--extract-format") == 0 && i + 1 < argc) {
 			i++;
@@ -550,20 +570,25 @@ int main(int argc, char **argv) {
 			cfg.recursive         = 0;
 			cfg.extract_recursive = 0;
 		} else if (strcmp(argv[i], "--high") == 0) {
-			cfg.opts.high_comp = 1;
-			if (!explicit_level) cfg.opts.zstd_level = 6;
+			chd_comp_mode_apply(&cfg.opts, COMP_MODE_HIGH);
 		} else if (strcmp(argv[i], "--fast") == 0) {
-			cfg.opts.high_comp = 0;
-			if (!explicit_level) cfg.opts.zstd_level = 3;
+			chd_comp_mode_apply(&cfg.opts, COMP_MODE_FAST);
+		} else if (strcmp(argv[i], "--ultra") == 0 || strcmp(argv[i], "--sdram-chains") == 0) {
+			chd_comp_mode_apply(&cfg.opts, COMP_MODE_ULTRA_SDRAM);
+		} else if (strcmp(argv[i], "--hybrid") == 0) {
+			chd_comp_mode_apply(&cfg.opts, COMP_MODE_HYBRID);
+		} else if (strcmp(argv[i], "--archival") == 0) {
+			chd_comp_mode_apply(&cfg.opts, COMP_MODE_ARCHIVAL);
+		} else if (strcmp(argv[i], "--max") == 0) {
+			chd_comp_mode_apply(&cfg.opts, COMP_MODE_MAX);
 		} else if (strcmp(argv[i], "--compression") == 0 && i + 1 < argc) {
 			i++;
-			if (strcmp(argv[i], "fast") == 0 || strcmp(argv[i], "l3") == 0) {
-				cfg.opts.high_comp = 0;
-				if (!explicit_level) cfg.opts.zstd_level = 3;
-			} else {
-				cfg.opts.high_comp = 1;
-				if (!explicit_level) cfg.opts.zstd_level = 6;
+			chd_comp_mode_t pm = COMP_MODE_HIGH;
+			if (chd_comp_mode_parse(argv[i], &pm) != 0) {
+				fprintf(stderr, "Unknown --compression mode: %s (expected high|fast|ultra|hybrid|archival|max)\n", argv[i]);
+				return 2;
 			}
+			chd_comp_mode_apply(&cfg.opts, pm);
 		} else if (strcmp(argv[i], "--audio") == 0 && i + 1 < argc) {
 			i++;
 			if (strcmp(argv[i], "zstd") == 0 || strcmp(argv[i], "cdzs") == 0) {
@@ -576,10 +601,7 @@ int main(int argc, char **argv) {
 			cfg.opts.frames_per_hunk = (hf == 4) ? 4U : 8U;
 		} else if (strcmp(argv[i], "--level") == 0 && i + 1 < argc) {
 			int lvl = atoi(argv[++i]);
-			if (lvl < 1) lvl = 1;
-			if (lvl > 9) lvl = 9;
-			cfg.opts.zstd_level = lvl;
-			explicit_level      = 1;
+			chd_comp_level_apply(&cfg.opts, lvl); // Auto-switches mode to Hybrid!
 		} else if (strcmp(argv[i], "--delete") == 0) {
 			cfg.opts.delete_originals = 1;
 		} else if (strcmp(argv[i], "--delete-existing") == 0) {
@@ -611,7 +633,18 @@ int main(int argc, char **argv) {
 		fprintf(stderr, "ERROR: Failed to initialize accelerator backend\n");
 		return 1;
 	}
-	accel.high_comp = cfg.opts.high_comp;
+	if (!cfg.force_sw && accel.fpga_detected && cfg.opts.comp_mode == COMP_MODE_ULTRA_SDRAM &&
+	    !accel.fpga_has_sdram_chains) {
+		char rmsg[192] = {0};
+		if (accel_reload_bitstream(&accel, 1, rmsg, sizeof(rmsg)) != 0) {
+			fprintf(stderr, "[WARN] Ultra SDRAM unavailable (%s) — falling back to High (FPGA L6)\n",
+			        rmsg[0] ? rmsg : "SDRAM core not loaded");
+			chd_comp_mode_apply(&cfg.opts, COMP_MODE_HIGH);
+		}
+	}
+	accel.high_comp  = cfg.opts.high_comp;
+	accel.zstd_level = cfg.opts.zstd_level;
+	accel_set_modes(&accel, cfg.force_sw, chd_comp_mode_is_hybrid(cfg.opts.comp_mode));
 
 	if (rip_mode) {
 		int rc = run_rip_cli(&cfg, &accel, name_override, 0, cfg.force_sw);
@@ -640,26 +673,13 @@ int main(int argc, char **argv) {
 	printf("  Target    : %s (recursive=%s)\n", cfg.target_dir, cfg.recursive ? "yes" : "no");
 	printf("  Codecs    : cdzs%s | comp=%s | hunk=%u frames | zstd_lvl=%d\n",
 	       cfg.opts.audio_codec == AUDIO_CODEC_FLAC ? ",cdfl" : " (all tracks)",
-	       cfg.opts.high_comp ? "high" : "fast",
+	       chd_comp_mode_short(cfg.opts.comp_mode),
 	       cfg.opts.frames_per_hunk, cfg.opts.zstd_level);
 	printf("  Safety    : verify=%s | delete_originals=%s | delete_existing=%s\n",
 	       (cfg.opts.verify_after || cfg.opts.delete_originals) ? "ON" : "OFF",
 	       cfg.opts.delete_originals ? "ON" : "OFF",
 	       cfg.opts.delete_if_chd_exists ? "ON" : "OFF");
-	if (accel.fpga_has_zstd || accel.fpga_has_sha1 || accel.fpga_has_flac) {
-		printf("  Hardware  : Cyclone V FPGA v%u.%u (%u Zstd lanes%s%s%s%s)\n",
-		       accel.fpga_ver_maj, accel.fpga_ver_min, accel.fpga_lanes,
-		       accel.fpga_has_flac ? " + HW FLAC" : "",
-		       accel.fpga_has_sha1 ? " + HW SHA-1/CRC16" : "",
-		       accel.fpga_has_fused ? " + Fused" : "",
-		       accel.fpga_has_high_comp ? " + HighComp" : "");
-	} else if (accel.fpga_detected) {
-		printf("  Hardware  : FPGA CHDZ v%u.%u (%s -> ARM SW engine)\n",
-		       accel.fpga_ver_maj, accel.fpga_ver_min,
-		       cfg.force_sw ? "--sw forced" : "no Zstd lanes");
-	} else {
-		printf("  Hardware  : ARM/Host Software Engine\n");
-	}
+	print_hw_banner(&accel, &cfg);
 	printf("============================================================\n");
 
 	cue_list_t list;

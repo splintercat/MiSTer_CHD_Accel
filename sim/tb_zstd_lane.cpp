@@ -116,6 +116,13 @@ static bool run_case(Vzstd_lane *dut, const char *name,
             }
             uint8_t th = zframe[pos + lhdr];
             std::fprintf(stderr, "  huf: regen=%u comp=%u lhdr=%u tree_hdr_b0=%u\n", regen, comp, lhdr, th);
+            size_t spos = pos + lhdr + comp;
+            if (spos + 2 < out_len) {
+                std::fprintf(stderr, "  seq_hdr @%zu (rem=%zu): ", spos, out_len - spos);
+                for (size_t k = 0; k < std::min<size_t>(24, out_len - spos); k++)
+                    std::fprintf(stderr, "%02X ", zframe[spos + k]);
+                std::fprintf(stderr, "\n");
+            }
         }
         return false;
     }

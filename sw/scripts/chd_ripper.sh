@@ -37,9 +37,15 @@ Rip Destination & Lookup:
   --eject                Eject optical disc tray after verified rip completes
 
 Encoding & Safety:
-  --high                 High compression: FPGA Huffman+Lazy / ARM SW Zstd L6 (default)
-  --fast                 Fast compression: FPGA Fast / ARM SW Zstd L3
-  --audio flac|zstd      Audio track codec: flac (cdfl, FPGA HW default) or zstd (cdzs)
+  --high                 High: FPGA Custom FSE + Lazy2 + Huffman / SW L6 (default)
+  --fast                 Fast: FPGA Fast / ARM SW Zstd L3
+  --ultra, --sdram-chains Ultra: FPGA 64K x 16-deep SDRAM chains (loads SDRAM core)
+  --hybrid               Hybrid: FPGA SHA-1/CRC16/FLAC LPC-12 + Dual-Core ARM Zstd
+  --archival             Archival preset: Hybrid mode at ARM Zstd level 12
+  --max                  Max preset: Hybrid mode at ARM Zstd level 19
+  --compression <mode>   high | fast | ultra | hybrid | archival | max (default: high)
+  --level <1..19>        Zstd level 1..19 (auto-switches compression mode to Hybrid)
+  --audio flac|zstd      Audio track codec: flac (cdfl, HW LPC-12 default) or zstd
   --hunk-frames 8|4      Frames per hunk: 8 (19.6 KiB, default) or 4 (9.8 KiB, fast-seek)
   --overwrite            Overwrite existing .chd file (default: skip if already exists)
   --no-verify            Skip libchdr read-back verification after ripping

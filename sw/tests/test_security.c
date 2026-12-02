@@ -19,6 +19,7 @@
 #include "libchdr/cdrom.h"
 #include "sha1.h"
 #include "telemetry.h"
+#include "tui.h"
 
 static int g_failures = 0;
 
@@ -889,6 +890,103 @@ static void test_chd_extract_malformed_and_paths(const char *tmp) {
 	accel_free(&accel);
 }
 
+static void test_v19_comp_modes_and_osd(const char *tmp_root) {
+	printf("--- [10] v1.9 Compression Modes, Hybrid L1-L19 & 32-bit OSD Auto-Sync ---\n");
+
+	// 1. Mode -> Level auto-sync
+	chd_convert_opts_t o;
+	memset(&o, 0, sizeof(o));
+	chd_comp_mode_apply(&o, COMP_MODE_FAST);
+	CHECK(o.comp_mode == COMP_MODE_FAST && o.high_comp == 0 && o.zstd_level == 3 && !chd_comp_mode_is_hybrid(o.comp_mode),
+	      "FAST mode sets high_comp=0, level=3, non-hybrid");
+	chd_comp_mode_apply(&o, COMP_MODE_HIGH);
+	CHECK(o.comp_mode == COMP_MODE_HIGH && o.high_comp == 1 && o.zstd_level == 6 && !chd_comp_mode_is_hybrid(o.comp_mode),
+	      "HIGH mode sets high_comp=1, level=6, non-hybrid");
+	chd_comp_mode_apply(&o, COMP_MODE_ULTRA_SDRAM);
+	CHECK(o.comp_mode == COMP_MODE_ULTRA_SDRAM && o.high_comp == 1 && o.zstd_level == 9 && !chd_comp_mode_is_hybrid(o.comp_mode),
+	      "ULTRA SDRAM mode sets high_comp=1, level=9, non-hybrid");
+	chd_comp_mode_apply(&o, COMP_MODE_ARCHIVAL);
+	CHECK(o.comp_mode == COMP_MODE_ARCHIVAL && o.zstd_level == 12 && chd_comp_mode_is_hybrid(o.comp_mode),
+	      "ARCHIVAL mode sets level=12, hybrid=1");
+	chd_comp_mode_apply(&o, COMP_MODE_MAX);
+	CHECK(o.comp_mode == COMP_MODE_MAX && o.zstd_level == 19 && chd_comp_mode_is_hybrid(o.comp_mode),
+	      "MAX mode sets level=19, hybrid=1");
+
+	// 2. Direct Level adjustment -> auto-switches to Hybrid & clamps 1..19
+	chd_comp_mode_apply(&o, COMP_MODE_HIGH);
+	chd_comp_level_apply(&o, 15);
+	CHECK(o.comp_mode == COMP_MODE_HYBRID && o.zstd_level == 15 && chd_comp_mode_is_hybrid(o.comp_mode),
+	      "Direct level=15 auto-switches mode from HIGH to HYBRID");
+	chd_comp_level_apply(&o, 0);
+	CHECK(o.comp_mode == COMP_MODE_HYBRID && o.zstd_level == 1, "level=0 clamps to 1 in HYBRID");
+	chd_comp_level_apply(&o, 99);
+	CHECK(o.comp_mode == COMP_MODE_HYBRID && o.zstd_level == 19, "level=99 clamps to 19 in HYBRID");
+
+	// 3. String parser
+	chd_comp_mode_t pm = COMP_MODE_HIGH;
+	CHECK(chd_comp_mode_parse("ultra", &pm) == 0 && pm == COMP_MODE_ULTRA_SDRAM, "parse 'ultra'");
+	CHECK(chd_comp_mode_parse("hybrid", &pm) == 0 && pm == COMP_MODE_HYBRID, "parse 'hybrid'");
+	CHECK(chd_comp_mode_parse("archival", &pm) == 0 && pm == COMP_MODE_ARCHIVAL, "parse 'archival'");
+	CHECK(chd_comp_mode_parse("max", &pm) == 0 && pm == COMP_MODE_MAX, "parse 'max'");
+	CHECK(chd_comp_mode_parse("invalid", &pm) != 0, "reject unknown mode string");
+
+	// 4. 32-bit Core OSD bidirectional auto-sync (O[24:22] Mode, O[29:25] Level)
+	chd_app_config_t cfg;
+	memset(&cfg, 0, sizeof(cfg));
+	chd_comp_mode_apply(&cfg.opts, COMP_MODE_HIGH);
+	uint32_t osd_base = ((uint32_t)COMP_MODE_HIGH << 22) | (6U << 25);
+	// Change Mode -> Archival (4) in OSD
+	uint32_t osd_arch = ((uint32_t)COMP_MODE_ARCHIVAL << 22) | (6U << 25);
+	tui_apply_osd_bits(&cfg, osd_arch, osd_base, 0, NULL);
+	CHECK(cfg.opts.comp_mode == COMP_MODE_ARCHIVAL && cfg.opts.zstd_level == 12,
+	      "OSD Mode->Archival auto-updates level to 12");
+	// Directly change Level -> 14 in OSD (Mode bits stay Archival=4 -> must auto-switch to HYBRID!)
+	uint32_t osd_l14 = ((uint32_t)COMP_MODE_ARCHIVAL << 22) | (14U << 25);
+	tui_apply_osd_bits(&cfg, osd_l14, osd_arch, 0, NULL);
+	CHECK(cfg.opts.comp_mode == COMP_MODE_HYBRID && cfg.opts.zstd_level == 14,
+	      "OSD direct Level->14 auto-switches Mode to HYBRID");
+	// Change Mode -> Ultra SDRAM (2) in OSD
+	uint32_t osd_ultra = ((uint32_t)COMP_MODE_ULTRA_SDRAM << 22) | (14U << 25);
+	tui_apply_osd_bits(&cfg, osd_ultra, osd_l14, 0, NULL);
+	CHECK(cfg.opts.comp_mode == COMP_MODE_ULTRA_SDRAM && cfg.opts.zstd_level == 9,
+	      "OSD Mode->Ultra SDRAM sets level=9");
+
+	// 5. End-to-end Hybrid/Max L19 CHD creation & libchdr verification!
+	char dir_l19[512];
+	snprintf(dir_l19, sizeof(dir_l19), "%s/v19_l19", tmp_root);
+	REQUIRE(mkdir(dir_l19, 0755) == 0);
+	const uint32_t nframes = 16;
+	uint8_t *raw = (uint8_t *)malloc((size_t)nframes * 2048U);
+	REQUIRE(raw != NULL);
+	for (size_t i = 0; i < (size_t)nframes * 2048U; i++) {
+		raw[i] = (uint8_t)(((i * 13) ^ (i >> 4)) & 0x7F);
+	}
+	char iso_p[600], chd_p[CUE_PATH_MAX], err[256] = {0};
+	snprintf(iso_p, sizeof(iso_p), "%s/max_test.iso", dir_l19);
+	write_file_bytes(iso_p, raw, (size_t)nframes * 2048U);
+	free(raw);
+
+	cue_disc_t *disc = (cue_disc_t *)calloc(1, sizeof(*disc));
+	REQUIRE(disc != NULL);
+	REQUIRE(cue_parse(iso_p, disc, err, sizeof(err)) == 0);
+
+	accel_backend_t accel;
+	REQUIRE(accel_init_ex(&accel, 19, 0) == 0);
+	chd_convert_opts_t copts;
+	memset(&copts, 0, sizeof(copts));
+	copts.audio_codec     = AUDIO_CODEC_FLAC;
+	copts.frames_per_hunk = 8;
+	copts.verify_after    = 1;
+	chd_comp_mode_apply(&copts, COMP_MODE_MAX);
+	chd_telemetry_t telem;
+	CHECK(chd_convert_disc(disc, &copts, &accel, &telem, NULL, NULL,
+	                       chd_p, sizeof(chd_p), err, sizeof(err)) == CONVERT_OK,
+	      "convert & verify CHD at COMP_MODE_MAX (Zstd level 19)");
+	CHECK(accel.zstd_level == 19, "accel backend synced to zstd_level=19");
+	accel_free(&accel);
+	free(disc);
+}
+
 int main(void) {
 	char tmpl[] = "/tmp/mister_chd_sec_XXXXXX";
 	char *tmp = mkdtemp(tmpl);
@@ -903,6 +1001,7 @@ int main(void) {
 	test_ecc_generate_fast_exact();
 	test_chd_extract_roundtrip_and_safety(tmp);
 	test_chd_extract_malformed_and_paths(tmp);
+	test_v19_comp_modes_and_osd(tmp);
 
 	if (g_failures == 0) {
 		printf("\nALL C SECURITY REGRESSION TESTS PASSED!\n");

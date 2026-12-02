@@ -32,7 +32,7 @@ typedef struct {
 	chd_extract_opts_t extract_opts;
 } chd_app_config_t;
 
-// Apply MiSTer Core OSD 24-bit status bits to cfg.
+// Apply MiSTer Core OSD 32-bit status bits to cfg.
 // If initial != 0, applies non-default bits without overriding explicit CLI flags.
 // If initial == 0, applies only bits that changed relative to prev_osd.
 void tui_apply_osd_bits(chd_app_config_t *cfg, uint32_t osd, uint32_t prev_osd,

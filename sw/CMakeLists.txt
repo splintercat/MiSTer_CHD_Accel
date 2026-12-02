@@ -155,6 +155,7 @@ if(NOT CMAKE_CROSSCOMPILING)
         src/disc_id.c
         src/chd_writer.c
         src/chd_extract.c
+        src/tui.c
     )
     target_compile_definitions(test_security PRIVATE _FILE_OFFSET_BITS=64 _FORTIFY_SOURCE=2)
     target_compile_options(test_security PRIVATE -O2 -Wall -Wextra -Wformat -Wformat-security -fstack-protector-strong -fPIE)

@@ -4,9 +4,10 @@
 # =============================================================================
 
 JOBS          ?= $(shell nproc)
-VERSION       ?= 1.8
+VERSION       ?= 1.9
 FPGA_DIR      := fpga
 FPGA_PROJECT  := chd_accel
+FPGA_SDRAM_REV:= chd_accel_sdram
 SW_DIR        := sw
 SIM_DIR       := sim
 DIST_DIR      := dist
@@ -63,13 +64,23 @@ host-sw:
 QUARTUS_ENV := LD_PRELOAD=/lib/x86_64-linux-gnu/libudev.so.1
 
 fpga:
-	@echo ">>> [FPGA] Compiling $(FPGA_DIR)/$(FPGA_PROJECT).qpf with Quartus..."
+	@echo ">>> [FPGA] Compiling $(FPGA_DIR)/$(FPGA_PROJECT).qpf (standard + SDRAM revisions) with Quartus..."
 	@if [ -f "$(FPGA_DIR)/$(FPGA_PROJECT).qpf" ]; then \
-		cd "$(FPGA_DIR)" && $(QUARTUS_ENV) quartus_sh --flow compile "$(FPGA_PROJECT)" && \
+		cd "$(FPGA_DIR)" && \
+		$(QUARTUS_ENV) quartus_sh --flow compile "$(FPGA_PROJECT)" -c "$(FPGA_PROJECT)" && \
 		if [ -f "output_files/$(FPGA_PROJECT).sof" ]; then \
-			echo ">>> [FPGA] Converting .sof to .rbf..."; \
+			echo ">>> [FPGA] Converting $(FPGA_PROJECT).sof to .rbf..."; \
 			$(QUARTUS_ENV) quartus_cpf -c -o bitstream_compression=on \
 				"output_files/$(FPGA_PROJECT).sof" "output_files/$(FPGA_PROJECT).rbf"; \
+		fi && \
+		if [ -f "$(FPGA_SDRAM_REV).qsf" ]; then \
+			echo ">>> [FPGA] Compiling SDRAM deep-chain revision $(FPGA_SDRAM_REV)..."; \
+			$(QUARTUS_ENV) quartus_sh --flow compile "$(FPGA_PROJECT)" -c "$(FPGA_SDRAM_REV)" && \
+			if [ -f "output_files/$(FPGA_SDRAM_REV).sof" ]; then \
+				echo ">>> [FPGA] Converting $(FPGA_SDRAM_REV).sof to .rbf..."; \
+				$(QUARTUS_ENV) quartus_cpf -c -o bitstream_compression=on \
+					"output_files/$(FPGA_SDRAM_REV).sof" "output_files/$(FPGA_SDRAM_REV).rbf"; \
+			fi; \
 		fi; \
 	else \
 		echo "    (No $(FPGA_DIR)/$(FPGA_PROJECT).qpf yet — see docs/DEVELOPMENT_ROADMAP.md Phase 0)"; \
@@ -105,6 +116,9 @@ package:
 	fi
 	@if [ -f "$(FPGA_DIR)/output_files/$(FPGA_PROJECT).rbf" ]; then \
 		cp "$(FPGA_DIR)/output_files/$(FPGA_PROJECT).rbf" "$(DIST_DIR)/.chd_accel/chd_accel.rbf"; \
+	fi
+	@if [ -f "$(FPGA_DIR)/output_files/$(FPGA_SDRAM_REV).rbf" ]; then \
+		cp "$(FPGA_DIR)/output_files/$(FPGA_SDRAM_REV).rbf" "$(DIST_DIR)/.chd_accel/chd_accel_sdram.rbf"; \
 	fi
 	@if [ -f "LICENSE" ]; then \
 		cp "LICENSE" "$(DIST_DIR)/.chd_accel/LICENSE"; \

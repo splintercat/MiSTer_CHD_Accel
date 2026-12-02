@@ -2113,6 +2113,91 @@ static int mkdir_p(const char *path) {
 	return 0;
 }
 
+int chd_comp_mode_default_level(chd_comp_mode_t mode) {
+	switch (mode) {
+		case COMP_MODE_FAST:        return 3;
+		case COMP_MODE_HIGH:        return 6;
+		case COMP_MODE_ULTRA_SDRAM: return 9;
+		case COMP_MODE_ARCHIVAL:    return 12;
+		case COMP_MODE_MAX:         return 19;
+		case COMP_MODE_HYBRID:
+		default:                    return 6;
+	}
+}
+
+int chd_comp_mode_is_hybrid(chd_comp_mode_t mode) {
+	return (mode == COMP_MODE_HYBRID || mode == COMP_MODE_ARCHIVAL || mode == COMP_MODE_MAX) ? 1 : 0;
+}
+
+void chd_comp_mode_apply(chd_convert_opts_t *opts, chd_comp_mode_t mode) {
+	if (!opts) return;
+	if ((int)mode < 0 || mode >= COMP_MODE_COUNT) mode = COMP_MODE_HIGH;
+	opts->comp_mode = mode;
+	opts->high_comp = (mode == COMP_MODE_FAST) ? 0 : 1;
+	if (mode != COMP_MODE_HYBRID) {
+		opts->zstd_level = chd_comp_mode_default_level(mode);
+	} else {
+		if (opts->zstd_level < 1)  opts->zstd_level = 6;
+		if (opts->zstd_level > 19) opts->zstd_level = 19;
+	}
+}
+
+void chd_comp_level_apply(chd_convert_opts_t *opts, int level) {
+	if (!opts) return;
+	if (level < 1)  level = 1;
+	if (level > 19) level = 19;
+	opts->zstd_level = level;
+	opts->comp_mode  = COMP_MODE_HYBRID;
+	opts->high_comp  = 1;
+}
+
+const char *chd_comp_mode_name(chd_comp_mode_t mode) {
+	switch (mode) {
+		case COMP_MODE_HIGH:        return "High (FPGA L6)";
+		case COMP_MODE_FAST:        return "Fast (FPGA L3)";
+		case COMP_MODE_ULTRA_SDRAM: return "Ultra SDRAM (Reload)";
+		case COMP_MODE_HYBRID:      return "Hybrid (FPGA+ARM)";
+		case COMP_MODE_ARCHIVAL:    return "Archival (Hybrid L12)";
+		case COMP_MODE_MAX:         return "Max (Hybrid L19)";
+		default:                    return "High (FPGA L6)";
+	}
+}
+
+const char *chd_comp_mode_short(chd_comp_mode_t mode) {
+	switch (mode) {
+		case COMP_MODE_HIGH:        return "high";
+		case COMP_MODE_FAST:        return "fast";
+		case COMP_MODE_ULTRA_SDRAM: return "ultra";
+		case COMP_MODE_HYBRID:      return "hybrid";
+		case COMP_MODE_ARCHIVAL:    return "archival";
+		case COMP_MODE_MAX:         return "max";
+		default:                    return "high";
+	}
+}
+
+int chd_comp_mode_parse(const char *s, chd_comp_mode_t *out) {
+	if (!s || !out) return -1;
+	if (strcasecmp(s, "high") == 0 || strcasecmp(s, "hi") == 0) {
+		*out = COMP_MODE_HIGH; return 0;
+	}
+	if (strcasecmp(s, "fast") == 0 || strcasecmp(s, "lo") == 0 || strcasecmp(s, "low") == 0) {
+		*out = COMP_MODE_FAST; return 0;
+	}
+	if (strcasecmp(s, "ultra") == 0 || strcasecmp(s, "sdram") == 0 || strcasecmp(s, "sdram-chains") == 0) {
+		*out = COMP_MODE_ULTRA_SDRAM; return 0;
+	}
+	if (strcasecmp(s, "hybrid") == 0) {
+		*out = COMP_MODE_HYBRID; return 0;
+	}
+	if (strcasecmp(s, "archival") == 0 || strcasecmp(s, "archive") == 0) {
+		*out = COMP_MODE_ARCHIVAL; return 0;
+	}
+	if (strcasecmp(s, "max") == 0 || strcasecmp(s, "best") == 0) {
+		*out = COMP_MODE_MAX; return 0;
+	}
+	return -1;
+}
+
 static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
                                                       cd_drive_t *cd_drv,
                                                       const chd_convert_opts_t *opts,
@@ -2126,9 +2211,10 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 	init_crc_tables();
 	if (accel && opts) {
 		accel->high_comp = opts->high_comp ? 1 : 0;
-		if (opts->zstd_level >= 1 && opts->zstd_level <= 9) {
+		if (opts->zstd_level >= 1 && opts->zstd_level <= 19) {
 			accel->zstd_level = opts->zstd_level;
 		}
+		accel_set_modes(accel, accel->force_sw, chd_comp_mode_is_hybrid(opts->comp_mode));
 	}
 
 	if (!disc || disc->num_tracks <= 0 || disc->num_tracks > CUE_MAX_TRACKS ||
@@ -2543,18 +2629,31 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 		}
 
 		// -----------------------------------------------------------------
-		// STAGE C (LEGACY / AUDIO / PARTIAL / SW): SHA-1 + CRC-16 for `cur`
+		// STAGE C (HYBRID / LEGACY / AUDIO / PARTIAL / SW): SHA-1 + CRC-16 for `cur`
+		// In Hybrid mode (FPGA SHA-1 + dual-core ARM libzstd L1..L19), submit
+		// FPGA SHA-1 + 4x CRC-16 asynchronously so it overlaps 100% with ARM Zstd!
 		// -----------------------------------------------------------------
+		int hybrid_sha_async = 0;
 		if (use_hw_sha1) {
 			int used_fpga = 0;
 			if (cur->all_full_hunks) {
-				if (accel_sha1_update_crc(accel, cur->hunk_raw, (size_t)B * hunkbytes,
-				                          0, 1, (uint16_t)hunkbytes,
-				                          cur->crc16, NULL, &used_fpga) != 0) {
-					snprintf(errbuf, errlen, "FPGA SHA-1/CRC-16 DMA error at hunk %u", h_base);
-					goto fail;
+				if (cur->fl_count == 0 && cur->z_count > 0 && !(accel && accel->fpga_has_zstd)) {
+					int sub = accel_sha1_update_submit_crc(accel, cur->hunk_raw, (size_t)B * hunkbytes,
+					                                       0, 1, (uint16_t)hunkbytes);
+					telem_add_fpga(telem_out, accel, &telem_out->fpga_sha1_ns);
+					if (sub == 1) {
+						hybrid_sha_async = 1;
+					}
 				}
-				telem_add_fpga(telem_out, accel, &telem_out->fpga_sha1_ns);
+				if (!hybrid_sha_async) {
+					if (accel_sha1_update_crc(accel, cur->hunk_raw, (size_t)B * hunkbytes,
+					                          0, 1, (uint16_t)hunkbytes,
+					                          cur->crc16, NULL, &used_fpga) != 0) {
+						snprintf(errbuf, errlen, "FPGA SHA-1/CRC-16 DMA error at hunk %u", h_base);
+						goto fail;
+					}
+					telem_add_fpga(telem_out, accel, &telem_out->fpga_sha1_ns);
+				}
 			} else {
 				for (uint32_t bi = 0; bi < B; bi++) {
 					uint8_t *hptr = cur->hunk_raw + (size_t)bi * hunkbytes;
@@ -2659,6 +2758,13 @@ static chd_convert_result_t chd_convert_disc_internal(const cue_disc_t *disc,
 				uint64_t z1 = telemetry_now_ns();
 				if (used_fpga) telem_add_fpga(telem_out, accel, &telem_out->fpga_zstd_ns);
 				else           telem_out->zstd_arm_ns += (z1 - z0);
+			}
+			if (hybrid_sha_async) {
+				if (accel_sha1_update_collect_crc(accel, 0, 1, cur->crc16, NULL) != 0) {
+					snprintf(errbuf, errlen, "FPGA async SHA-1/CRC-16 collect error at hunk %u", h_base);
+					goto fail;
+				}
+				telem_add_fpga(telem_out, accel, &telem_out->fpga_sha1_ns);
 			}
 			if (finalize_and_commit_slot(cur, zret == 0,
 			                             fph, hunkbytes, base_hunk_bytes,

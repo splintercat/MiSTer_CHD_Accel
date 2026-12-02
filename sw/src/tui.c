@@ -25,7 +25,9 @@
 #define CHD_BUSY_FLAG_PATH    "/var/run/chd_accel.busy"
 #define CHD_WATCHER_OFF_PATH  "/media/fat/Scripts/.chd_accel/disable_watcher"
 #define MISTER_CORENAME_PATH  "/tmp/CORENAME"
-#define OSD_OPTION_MASK       0x00DFAEFEU // masks momentary reset/trigger/cancel bits [0],[8],[12],[14],[21]
+#define OSD_OPTION_MASK       0x3FDFAEFEU // masks momentary reset/trigger/cancel bits [0],[8],[12],[14],[21] & [31:30]
+
+static char s_reload_notice[96] = {0};
 
 static volatile sig_atomic_t s_got_signal = 0;
 
@@ -136,7 +138,7 @@ static void set_default_convert_dir(char *out, size_t out_sz, int mode) {
 
 void tui_apply_osd_bits(chd_app_config_t *cfg, uint32_t osd, uint32_t prev_osd,
                         int initial, int *need_rescan_out) {
-	uint32_t diff = initial ? 0x00FFFFFFU : (osd ^ prev_osd);
+	uint32_t diff = initial ? 0x3FFFFFFFU : (osd ^ prev_osd);
 
 	// P1O[2:1]: Rip Drive (0=MiSTer Auto, 1=USB0, 2=SD fat)
 	if (diff & 0x00000006U) {
@@ -215,11 +217,10 @@ void tui_apply_osd_bits(chd_app_config_t *cfg, uint32_t osd, uint32_t prev_osd,
 		}
 	}
 
-	// O[15]: Compression (0=High/L6, 1=Fast/L3)
-	if (diff & (1U << 15)) {
+	// Legacy O[15]: Compression (pre-v1.9 fallback only when v1.9 O[29:22] bits are zero)
+	if ((diff & (1U << 15)) && ((osd & 0x3FC00000U) == 0U)) {
 		if (!initial || (osd & (1U << 15))) {
-			cfg->opts.high_comp  = (osd & (1U << 15)) ? 0 : 1;
-			cfg->opts.zstd_level = cfg->opts.high_comp ? 6 : 3;
+			chd_comp_mode_apply(&cfg->opts, (osd & (1U << 15)) ? COMP_MODE_FAST : COMP_MODE_HIGH);
 		}
 	}
 
@@ -248,6 +249,34 @@ void tui_apply_osd_bits(chd_app_config_t *cfg, uint32_t osd, uint32_t prev_osd,
 	if (diff & (1U << 20)) {
 		if (!initial || (osd & (1U << 20))) {
 			cfg->extract_opts.delete_chd = (osd & (1U << 20)) ? 1 : 0;
+		}
+	}
+
+	// v1.9 O[24:22]: Unified Compression Mode (0=High,1=Fast,2=Ultra SDRAM,3=Hybrid,4=Archival,5=Max)
+	int osd_comp_changed = 0;
+	if (diff & 0x01C00000U) {
+		uint32_t cm = (osd >> 22) & 0x07U;
+		if (cm < (uint32_t)COMP_MODE_COUNT) {
+			if (!initial || cm != 0U) {
+				chd_comp_mode_apply(&cfg->opts, (chd_comp_mode_t)cm);
+				osd_comp_changed = 1;
+			}
+		}
+	}
+
+	// v1.9 O[29:25]: Zstd Level (0=6 Auto, 1..19 = L1..L19)
+	// Directly adjusting Zstd Level auto-switches Compression Mode to Hybrid!
+	if (diff & 0x3E000000U) {
+		uint32_t lv = (osd >> 25) & 0x1FU;
+		if (!initial) {
+			int new_lvl = (lv == 0U) ? 6 : (lv > 19U ? 19 : (int)lv);
+			if (!osd_comp_changed) {
+				chd_comp_level_apply(&cfg->opts, new_lvl);
+			} else {
+				cfg->opts.zstd_level = new_lvl;
+			}
+		} else if (lv >= 1U && lv <= 19U && !osd_comp_changed) {
+			chd_comp_level_apply(&cfg->opts, (int)lv);
 		}
 	}
 }
@@ -331,7 +360,8 @@ static uint32_t tui_pack_osd_bits(const chd_app_config_t *cfg, uint32_t base_osd
 	// Clear all shared option bitfields before repacking from cfg
 	v &= ~((3U << 1) | (1U << 3) | (1U << 4) | (1U << 5) |
 	       (1U << 6) | (1U << 7) | (3U << 9) | (1U << 11) | (1U << 13) |
-	       (1U << 15) | (3U << 16) | (3U << 18) | (1U << 20));
+	       (1U << 15) | (3U << 16) | (3U << 18) | (1U << 20) |
+	       (7U << 22) | (0x1FU << 25));
 
 	// P1O[2:1]: Rip Drive (0=MiSTer Auto, 1=USB0, 2=SD fat)
 	if (cfg->rip_dest_mode == RIP_DEST_DRIVE) {
@@ -375,6 +405,14 @@ static uint32_t tui_pack_osd_bits(const chd_app_config_t *cfg, uint32_t base_osd
 	else if (cfg->extract_opts.format == EXTRACT_FMT_ISO)  v |= (2U << 18);
 	// P3O[20]: Delete Source CHD (0=Off, 1=On Verified)
 	if (cfg->extract_opts.delete_chd)                      v |= (1U << 20);
+	// v1.9 O[24:22]: Compression Mode (0..5)
+	v |= (((uint32_t)cfg->opts.comp_mode & 0x07U) << 22);
+	// v1.9 O[29:25]: Zstd Level (1..19)
+	{
+		uint32_t lv = (cfg->opts.zstd_level >= 1 && cfg->opts.zstd_level <= 19)
+		                  ? (uint32_t)cfg->opts.zstd_level : 6U;
+		v |= ((lv & 0x1FU) << 25);
+	}
 
 	return (v & OSD_OPTION_MASK);
 }
@@ -386,6 +424,45 @@ static void tui_push_osd(input_ctx_t *in, const chd_app_config_t *cfg, accel_bac
 		in->osd_push_pending  = 1;
 		in->osd_pushed_val    = packed;
 		in->osd_push_until_ms = tui_now_ms() + 800ULL;
+	}
+}
+
+// Synchronize accel backend & hot-reload chd_accel.rbf <-> chd_accel_sdram.rbf when needed
+static void tui_sync_comp_backend(input_ctx_t *in, chd_app_config_t *cfg,
+                                  accel_backend_t *accel, int push_osd) {
+	s_reload_notice[0] = '\0';
+	if (accel) {
+		if (!cfg->force_sw && accel->fpga_detected) {
+			int want_sdram = (cfg->opts.comp_mode == COMP_MODE_ULTRA_SDRAM) ? 1 : 0;
+			int have_sdram = (accel->fpga_flags & 0x80U) ? 1 : 0;
+			if (want_sdram != have_sdram) {
+				tui_clear();
+				tui_printf("\033[1;36m====================================================================\033[0m\n");
+				tui_printf("\033[1;36m  Reloading Cyclone V FPGA Core...\033[0m\n");
+				tui_printf("\033[1;36m====================================================================\033[0m\n");
+				tui_printf("\n  Loading %s...\n",
+				           want_sdram ? "chd_accel_sdram.rbf (64K x 16-deep SDRAM chains)"
+				                      : "chd_accel.rbf (Standard M10K core)");
+				tui_printf("  Running hardware SDRAM boot self-test & restoring settings...\n");
+				tui_flush();
+
+				char msg[160] = {0};
+				int rc = accel_reload_bitstream(accel, want_sdram, msg, sizeof(msg));
+				if (rc != 0 && want_sdram) {
+					chd_comp_mode_apply(&cfg->opts, COMP_MODE_HIGH);
+					snprintf(s_reload_notice, sizeof(s_reload_notice), "%s",
+					         msg[0] ? msg : "SDRAM core unavailable -> using High (L6)");
+				} else if (msg[0]) {
+					snprintf(s_reload_notice, sizeof(s_reload_notice), "%s", msg);
+				}
+			}
+		}
+		accel->high_comp  = cfg->opts.high_comp;
+		accel->zstd_level = cfg->opts.zstd_level;
+		accel_set_modes(accel, cfg->force_sw, chd_comp_mode_is_hybrid(cfg->opts.comp_mode));
+	}
+	if (push_osd && in) {
+		tui_push_osd(in, cfg, accel);
 	}
 }
 
@@ -675,24 +752,26 @@ static nav_key_t tui_wait_event(input_ctx_t *in, chd_app_config_t *cfg,
 						in->osd_push_pending = 0;
 						if (in->osd_valid && osd_opts != last_opts) {
 							tui_apply_osd_bits(cfg, osd, in->last_osd, 0, need_rescan_out);
-							accel_set_force_sw(accel, cfg->force_sw);
-							accel->high_comp  = cfg->opts.high_comp;
-							accel->zstd_level = cfg->opts.zstd_level;
+							in->last_osd  = osd;
+							in->osd_valid = 1;
+							tui_sync_comp_backend(in, cfg, accel, 1);
 							osd_changed = 1;
+						} else {
+							in->last_osd  = osd;
+							in->osd_valid = 1;
 						}
-						in->last_osd  = osd;
-						in->osd_valid = 1;
 					}
 				} else {
 					if (in->osd_valid && osd_opts != last_opts) {
 						tui_apply_osd_bits(cfg, osd, in->last_osd, 0, need_rescan_out);
-						accel_set_force_sw(accel, cfg->force_sw);
-						accel->high_comp  = cfg->opts.high_comp;
-						accel->zstd_level = cfg->opts.zstd_level;
+						in->last_osd  = osd;
+						in->osd_valid = 1;
+						tui_sync_comp_backend(in, cfg, accel, 1);
 						osd_changed = 1;
+					} else {
+						in->last_osd  = osd;
+						in->osd_valid = 1;
 					}
-					in->last_osd  = osd;
-					in->osd_valid = 1;
 				}
 
 				if (allow_osd_triggers && (trigs & ACCEL_OSD_TRIG_RIP)) {
@@ -1170,12 +1249,16 @@ static int choose_rip_dest(input_ctx_t *in, chd_app_config_t *cfg, accel_backend
 // ============================================================================
 
 static void tui_format_banner(const accel_backend_t *accel, char *out, size_t out_sz) {
-	if (accel && (accel->fpga_has_zstd || accel->fpga_has_sha1 || accel->fpga_has_flac)) {
-		snprintf(out, out_sz, "FPGA v%u.%u (%s%s%s)",
+	if (accel && accel->hybrid_mode && (accel->fpga_has_sha1 || accel->fpga_has_flac)) {
+		snprintf(out, out_sz, "Hybrid v%u.%u (FPGA+ARM L%d)",
+		         accel->fpga_ver_maj, accel->fpga_ver_min, accel->zstd_level);
+	} else if (accel && (accel->fpga_has_zstd || accel->fpga_has_sha1 || accel->fpga_has_flac)) {
+		snprintf(out, out_sz, "FPGA v%u.%u (%s%s%s%s)",
 		         accel->fpga_ver_maj, accel->fpga_ver_min,
-		         accel->fpga_has_zstd ? "Zstd" : "",
+		         accel->fpga_has_zstd ? (accel->fpga_has_sdram_chains ? "SDRAM-Zstd" : "Zstd") : "",
 		         accel->fpga_has_flac ? "+FLAC" : "",
-		         accel->fpga_has_sha1 ? "+SHA1" : "");
+		         accel->fpga_has_sha1 ? "+SHA1" : "",
+		         (accel->fpga_ver_min >= 9 && accel->fpga_has_flac) ? " LPC12" : "");
 	} else if (accel && accel->fpga_detected) {
 		snprintf(out, out_sz, "ARM Software (FPGA Idle)");
 	} else {
@@ -1190,15 +1273,23 @@ static const char *tui_engine_value_str(const chd_app_config_t *cfg, const accel
 	if (cfg->force_sw) {
 		return "ARM Software (CPU only)";
 	}
+	if (accel->hybrid_mode) {
+		return "Hybrid (FPGA SHA1/FLAC + ARM)";
+	}
+	if (accel->fpga_has_sdram_chains) {
+		return "FPGA SDRAM (64K Chains+LPC12)";
+	}
 	if (accel->fpga_has_flac) {
-		return "FPGA Accel (Zstd+FLAC+SHA1)";
+		return (accel->fpga_ver_min >= 9) ? "FPGA Accel (Zstd+LPC12+SHA1)" : "FPGA Accel (Zstd+FLAC+SHA1)";
 	}
 	return "FPGA Accel (Zstd+SHA1)";
 }
 
 static const char *tui_audio_codec_str(const chd_app_config_t *cfg, const accel_backend_t *accel) {
 	if (cfg->opts.audio_codec == AUDIO_CODEC_FLAC) {
-		if (accel && accel->fpga_has_flac) return "FLAC (cdfl, FPGA HW)";
+		if (accel && accel->fpga_has_flac) {
+			return (accel->fpga_ver_min >= 9) ? "FLAC (cdfl, FPGA LPC-12)" : "FLAC (cdfl, FPGA HW)";
+		}
 		return "FLAC (cdfl, ARM SW)";
 	}
 	if (accel && accel->fpga_has_zstd) return "Zstd (cdzs, FPGA HW)";
@@ -1206,16 +1297,8 @@ static const char *tui_audio_codec_str(const chd_app_config_t *cfg, const accel_
 }
 
 static const char *tui_comp_mode_str(const chd_app_config_t *cfg, const accel_backend_t *accel) {
-	if (cfg->opts.high_comp) {
-		if (!cfg->force_sw && accel && accel->fpga_has_high_comp) {
-			return "High (FPGA Huff+Lazy)";
-		}
-		return "High (Zstd L6)";
-	}
-	if (!cfg->force_sw && accel && accel->fpga_has_zstd) {
-		return "Fast (FPGA Fast / L3)";
-	}
-	return "Fast (Zstd L3)";
+	(void)accel;
+	return chd_comp_mode_name(cfg->opts.comp_mode);
 }
 
 static const char *tui_extract_engine_str(const chd_app_config_t *cfg, const accel_backend_t *accel) {
@@ -1616,10 +1699,11 @@ static int run_page_home(input_ctx_t *in, chd_app_config_t *cfg,
 		tui_printf("--------------------------------------------------------------------\n");
 		tui_printf("  \033[1;33mACTIVE SETTINGS\033[0m  (Live-synced with MiSTer Core OSD P1/P2/P3)\n");
 		tui_printf("--------------------------------------------------------------------\n");
-		tui_printf("  Engine      : %s%-26.26s\033[0m  Comp: %s\n",
+		tui_printf("  Engine      : %s%-26.26s\033[0m  Comp: %s (L%d)\n",
 		           cfg->force_sw ? "\033[1;33m" : "\033[1;32m",
 		           tui_engine_value_str(cfg, accel),
-		           cfg->opts.high_comp ? "High (L6)" : "Fast (L3)");
+		           chd_comp_mode_short(cfg->opts.comp_mode),
+		           cfg->opts.zstd_level);
 		tui_printf("  Rip Dest    : %-28.28s  Eject: %-3s  Lookup: %s\n",
 		           rip_dest_sum,
 		           cfg->rip_eject ? "ON" : "OFF",
@@ -1684,7 +1768,7 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 	int need_disc_scan = 1;
 	int sel = 0;
 	int first_scan = 1;
-	const int num_items = 12;
+	const int num_items = 13;
 	char eject_msg[96] = {0};
 
 	for (;;) {
@@ -1713,7 +1797,7 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 				cd_drive_close(&drv);
 				has_disc = 1;
 				if (first_scan && !cfg->core_daemon) {
-					sel = 9; // Focus "START DISC RIP" when launched directly with a disc ready!
+					sel = 10; // Focus "START DISC RIP" when launched directly with a disc ready!
 				}
 			} else {
 				has_disc = 0;
@@ -1753,41 +1837,47 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 		}
 		tui_printf("--------------------------------------------------------------------\n");
 
-		char labels[12][96];
+		char labels[13][96];
 		snprintf(labels[0], sizeof(labels[0]), "Rip Destination : %.38s [L/R,A]", rip_dest_sum);
 		snprintf(labels[1], sizeof(labels[1]), "Engine          : %s",
 		         tui_engine_value_str(cfg, accel));
-		snprintf(labels[2], sizeof(labels[2]), "Compression     : %s",
+		snprintf(labels[2], sizeof(labels[2]), "Compression     : %s [L/R]",
 		         tui_comp_mode_str(cfg, accel));
-		snprintf(labels[3], sizeof(labels[3]), "Audio Codec     : %s",
+		snprintf(labels[3], sizeof(labels[3]), "Zstd Level      : L%-2d [L/R -> Hybrid ARM+FPGA]",
+		         cfg->opts.zstd_level);
+		snprintf(labels[4], sizeof(labels[4]), "Audio Codec     : %s",
 		         tui_audio_codec_str(cfg, accel));
-		snprintf(labels[4], sizeof(labels[4]), "Hunk Size       : %u frames (%s)",
+		snprintf(labels[5], sizeof(labels[5]), "Hunk Size       : %u frames (%s)",
 		         cfg->opts.frames_per_hunk,
 		         cfg->opts.frames_per_hunk == 4 ? "9.8 KB, MiSTer fast-seek" : "19.6 KB, chdman std");
-		snprintf(labels[5], sizeof(labels[5]), "Eject After Rip : %s", cfg->rip_eject ? "ON" : "OFF");
-		snprintf(labels[6], sizeof(labels[6]), "Online Lookup   : %s",
+		snprintf(labels[6], sizeof(labels[6]), "Eject After Rip : %s", cfg->rip_eject ? "ON" : "OFF");
+		snprintf(labels[7], sizeof(labels[7]), "Online Lookup   : %s",
 		         cfg->rip_offline ? "OFF (offline header/CD-Text)" : "ON (Redump / MusicBrainz)");
-		snprintf(labels[7], sizeof(labels[7]), "Rescan Optical Drive (%.24s)", cfg->rip_device);
-		snprintf(labels[8], sizeof(labels[8]), "Eject Optical Tray Now (%.22s)%s",
+		snprintf(labels[8], sizeof(labels[8]), "Rescan Optical Drive (%.24s)", cfg->rip_device);
+		snprintf(labels[9], sizeof(labels[9]), "Eject Optical Tray Now (%.22s)%s",
 		         cfg->rip_device, eject_msg);
-		snprintf(labels[9], sizeof(labels[9]), "%s",
+		snprintf(labels[10], sizeof(labels[10]), "%s",
 		         has_disc ? (cfg->force_sw ? ">>> START ARM SW DISC RIP <<<" : ">>> START FPGA DISC RIP <<<")
 		                  : (cfg->force_sw ? ">>> SCAN & START ARM DISC RIP <<<" : ">>> SCAN & START FPGA DISC RIP <<<"));
-		snprintf(labels[10], sizeof(labels[10]), "Switch to CUE / BIN / ISO Batch Converter ->");
-		snprintf(labels[11], sizeof(labels[11]), "%s",
+		snprintf(labels[11], sizeof(labels[11]), "Switch to CUE / BIN / ISO Batch Converter ->");
+		snprintf(labels[12], sizeof(labels[12]), "%s",
 		         (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) ? "Back to Home" : "Quit");
 
 		for (int i = 0; i < num_items; i++) {
 			const char *color = "";
 			if (i == 1 && cfg->force_sw) color = "\033[1;33m";
-			if (i == 9) color = has_disc ? "\033[1;32m" : "\033[1;33m";
-			if (i == 10) color = "\033[1;36m";
+			if (i == 10) color = has_disc ? "\033[1;32m" : "\033[1;33m";
+			if (i == 11) color = "\033[1;36m";
 			if (i == sel) tui_printf("  \033[7m > %-62.62s \033[0m\n", labels[i]);
 			else          tui_printf("   %s  %-62.62s\033[0m\n", color, labels[i]);
 		}
 		tui_printf("--------------------------------------------------------------------\n");
-		tui_printf("  D-Pad/Arrows = Move  L/R/A = Change  B = %s\n",
-		           (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) ? "Home" : "Quit");
+		if (s_reload_notice[0]) {
+			tui_printf("  \033[1;33m%.64s\033[0m\n", s_reload_notice);
+		} else {
+			tui_printf("  D-Pad/Arrows = Move  L/R/A = Change  B = %s\n",
+			           (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) ? "Home" : "Quit");
+		}
 		tui_flush();
 
 		int prev_offline = cfg->rip_offline;
@@ -1830,35 +1920,38 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 			} else if (sel == 1) {
 				if (accel && accel->fpga_detected) {
 					cfg->force_sw = !cfg->force_sw;
-					accel_set_force_sw(accel, cfg->force_sw);
-					tui_push_osd(in, cfg, accel);
+					tui_sync_comp_backend(in, cfg, accel, 1);
 				}
 			} else if (sel == 2) {
-				cfg->opts.high_comp  = !cfg->opts.high_comp;
-				cfg->opts.zstd_level = cfg->opts.high_comp ? 6 : 3;
-				if (accel) {
-					accel->high_comp  = cfg->opts.high_comp;
-					accel->zstd_level = cfg->opts.zstd_level;
-				}
-				tui_push_osd(in, cfg, accel);
+				int delta = (k == NAV_LEFT) ? -1 : +1;
+				int nm = ((int)cfg->opts.comp_mode + delta + (int)COMP_MODE_COUNT) % (int)COMP_MODE_COUNT;
+				chd_comp_mode_apply(&cfg->opts, (chd_comp_mode_t)nm);
+				tui_sync_comp_backend(in, cfg, accel, 1);
 			} else if (sel == 3) {
+				int delta = (k == NAV_LEFT) ? -1 : +1;
+				int nl = cfg->opts.zstd_level + delta;
+				if (nl < 1) nl = 19;
+				if (nl > 19) nl = 1;
+				chd_comp_level_apply(&cfg->opts, nl); // Auto-switches to Hybrid!
+				tui_sync_comp_backend(in, cfg, accel, 1);
+			} else if (sel == 4) {
 				cfg->opts.audio_codec = (cfg->opts.audio_codec == AUDIO_CODEC_FLAC)
 				                      ? AUDIO_CODEC_ZSTD : AUDIO_CODEC_FLAC;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 4) {
+			} else if (sel == 5) {
 				cfg->opts.frames_per_hunk = (cfg->opts.frames_per_hunk == 8) ? 4 : 8;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 5) {
+			} else if (sel == 6) {
 				cfg->rip_eject = !cfg->rip_eject;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 6) {
+			} else if (sel == 7) {
 				cfg->rip_offline = !cfg->rip_offline;
 				need_disc_scan = 1;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 7 && k == NAV_SELECT) {
+			} else if (sel == 8 && k == NAV_SELECT) {
 				eject_msg[0] = '\0';
 				need_disc_scan = 1;
-			} else if (sel == 8 && k == NAV_SELECT) {
+			} else if (sel == 9 && k == NAV_SELECT) {
 				if (cd_drive_eject(cfg->rip_device) == 0) {
 					snprintf(eject_msg, sizeof(eject_msg), " [Ejected]");
 					has_disc = 0;
@@ -1866,14 +1959,14 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 				} else {
 					snprintf(eject_msg, sizeof(eject_msg), " [Failed]");
 				}
-			} else if (sel == 9 && k == NAV_SELECT) {
+			} else if (sel == 10 && k == NAV_SELECT) {
 				eject_msg[0] = '\0';
 				if (run_rip_now(in, cfg, accel) != 0) return 1;
 				need_disc_scan = 1;
-			} else if (sel == 10 && k == NAV_SELECT) {
+			} else if (sel == 11 && k == NAV_SELECT) {
 				*page_io = TUI_PAGE_CONVERT;
 				return 0;
-			} else if (sel == 11 && k == NAV_SELECT) {
+			} else if (sel == 12 && k == NAV_SELECT) {
 				if (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) {
 					*page_io = TUI_PAGE_HOME;
 					return 0;
@@ -1891,7 +1984,7 @@ static int run_page_rip(input_ctx_t *in, chd_app_config_t *cfg,
 static int run_page_convert(input_ctx_t *in, chd_app_config_t *cfg,
                             accel_backend_t *accel, tui_page_t *page_io) {
 	int sel = 0;
-	const int num_items = 12;
+	const int num_items = 13;
 	cue_list_t scan;
 	memset(&scan, 0, sizeof(scan));
 	int need_rescan = 1;
@@ -1914,43 +2007,49 @@ static int run_page_convert(input_ctx_t *in, chd_app_config_t *cfg,
 		           (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) ? "Home" : "Quit");
 		tui_printf("--------------------------------------------------------------------\n");
 
-		char labels[12][96];
+		char labels[13][96];
 		snprintf(labels[0], sizeof(labels[0]), "Target Folder       : %.40s", cfg->target_dir);
 		snprintf(labels[1], sizeof(labels[1]), "Recursive Subfolders: %s", cfg->recursive ? "ON" : "OFF");
 		snprintf(labels[2], sizeof(labels[2]), "Engine              : %s",
 		         tui_engine_value_str(cfg, accel));
-		snprintf(labels[3], sizeof(labels[3]), "Compression         : %s",
+		snprintf(labels[3], sizeof(labels[3]), "Compression         : %s [L/R]",
 		         tui_comp_mode_str(cfg, accel));
-		snprintf(labels[4], sizeof(labels[4]), "Audio Track Codec   : %s",
+		snprintf(labels[4], sizeof(labels[4]), "Zstd Level          : L%-2d [L/R -> Hybrid ARM+FPGA]",
+		         cfg->opts.zstd_level);
+		snprintf(labels[5], sizeof(labels[5]), "Audio Track Codec   : %s",
 		         tui_audio_codec_str(cfg, accel));
-		snprintf(labels[5], sizeof(labels[5]), "Hunk Size           : %u frames (%s)",
+		snprintf(labels[6], sizeof(labels[6]), "Hunk Size           : %u frames (%s)",
 		         cfg->opts.frames_per_hunk,
 		         cfg->opts.frames_per_hunk == 4 ? "9.8 KB, MiSTer fast-seek" : "19.6 KB, chdman std");
-		snprintf(labels[6], sizeof(labels[6]), "Delete Originals    : %s",
+		snprintf(labels[7], sizeof(labels[7]), "Delete Originals    : %s",
 		         cfg->opts.delete_originals ? "ON (ONLY after full libchdr verify!)" : "OFF (keep .bin/.cue/.iso)");
-		snprintf(labels[7], sizeof(labels[7]), "Delete If CHD Exists: %s",
+		snprintf(labels[8], sizeof(labels[8]), "Delete If CHD Exists: %s",
 		         cfg->opts.delete_if_chd_exists ? "ON (verify existing .chd first!)" : "OFF (skip & keep originals)");
-		snprintf(labels[8], sizeof(labels[8]), ">>> START CONVERSION (%zu .cue/.iso disc%s found) <<<",
+		snprintf(labels[9], sizeof(labels[9]), ">>> START CONVERSION (%zu .cue/.iso disc%s found) <<<",
 		         scan.count, scan.count == 1 ? "" : "s");
-		snprintf(labels[9], sizeof(labels[9]), "Switch to CHD Extractor (.chd -> .cue/.bin/.iso) ->");
-		snprintf(labels[10], sizeof(labels[10]), "Switch to SuperDock Optical Disc Ripper ->");
-		snprintf(labels[11], sizeof(labels[11]), "%s",
+		snprintf(labels[10], sizeof(labels[10]), "Switch to CHD Extractor (.chd -> .cue/.bin/.iso) ->");
+		snprintf(labels[11], sizeof(labels[11]), "Switch to SuperDock Optical Disc Ripper ->");
+		snprintf(labels[12], sizeof(labels[12]), "%s",
 		         (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) ? "Back to Home" : "Quit");
 
 		for (int i = 0; i < num_items; i++) {
 			const char *color = "";
 			if (i == 2 && cfg->force_sw)                  color = "\033[1;33m";
-			if (i == 6 && cfg->opts.delete_originals)     color = "\033[1;31m";
-			if (i == 7 && cfg->opts.delete_if_chd_exists) color = "\033[1;31m";
-			if (i == 8 && scan.count > 0)                 color = "\033[1;32m";
-			if (i == 9)                                   color = "\033[1;35m";
-			if (i == 10)                                  color = "\033[1;36m";
+			if (i == 7 && cfg->opts.delete_originals)     color = "\033[1;31m";
+			if (i == 8 && cfg->opts.delete_if_chd_exists) color = "\033[1;31m";
+			if (i == 9 && scan.count > 0)                 color = "\033[1;32m";
+			if (i == 10)                                  color = "\033[1;35m";
+			if (i == 11)                                  color = "\033[1;36m";
 			if (i == sel) tui_printf("  \033[7m > %-62.62s \033[0m\n", labels[i]);
 			else          tui_printf("   %s  %-62.62s\033[0m\n", color, labels[i]);
 		}
 		tui_printf("--------------------------------------------------------------------\n");
-		tui_printf("  CHDs are created next to each source .cue/.iso (%s).\n",
-		           cfg->opts.delete_if_chd_exists ? "existing verified->clean" : "existing skipped");
+		if (s_reload_notice[0]) {
+			tui_printf("  \033[1;33m%.64s\033[0m\n", s_reload_notice);
+		} else {
+			tui_printf("  CHDs are created next to each source .cue/.iso (%s).\n",
+			           cfg->opts.delete_if_chd_exists ? "existing verified->clean" : "existing skipped");
+		}
 		tui_flush();
 
 		nav_key_t k = tui_wait_event(in, cfg, accel, &need_rescan, 1);
@@ -1999,44 +2098,47 @@ static int run_page_convert(input_ctx_t *in, chd_app_config_t *cfg,
 			} else if (sel == 2) {
 				if (accel && accel->fpga_detected) {
 					cfg->force_sw = !cfg->force_sw;
-					accel_set_force_sw(accel, cfg->force_sw);
-					tui_push_osd(in, cfg, accel);
+					tui_sync_comp_backend(in, cfg, accel, 1);
 				}
 			} else if (sel == 3) {
-				cfg->opts.high_comp  = !cfg->opts.high_comp;
-				cfg->opts.zstd_level = cfg->opts.high_comp ? 6 : 3;
-				if (accel) {
-					accel->high_comp  = cfg->opts.high_comp;
-					accel->zstd_level = cfg->opts.zstd_level;
-				}
-				tui_push_osd(in, cfg, accel);
+				int delta = (k == NAV_LEFT) ? -1 : +1;
+				int nm = ((int)cfg->opts.comp_mode + delta + (int)COMP_MODE_COUNT) % (int)COMP_MODE_COUNT;
+				chd_comp_mode_apply(&cfg->opts, (chd_comp_mode_t)nm);
+				tui_sync_comp_backend(in, cfg, accel, 1);
 			} else if (sel == 4) {
+				int delta = (k == NAV_LEFT) ? -1 : +1;
+				int nl = cfg->opts.zstd_level + delta;
+				if (nl < 1) nl = 19;
+				if (nl > 19) nl = 1;
+				chd_comp_level_apply(&cfg->opts, nl); // Auto-switches to Hybrid!
+				tui_sync_comp_backend(in, cfg, accel, 1);
+			} else if (sel == 5) {
 				cfg->opts.audio_codec = (cfg->opts.audio_codec == AUDIO_CODEC_FLAC)
 				                      ? AUDIO_CODEC_ZSTD : AUDIO_CODEC_FLAC;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 5) {
+			} else if (sel == 6) {
 				cfg->opts.frames_per_hunk = (cfg->opts.frames_per_hunk == 8) ? 4 : 8;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 6) {
+			} else if (sel == 7) {
 				cfg->opts.delete_originals = !cfg->opts.delete_originals;
 				tui_push_osd(in, cfg, accel);
-			} else if (sel == 7) {
+			} else if (sel == 8) {
 				cfg->opts.delete_if_chd_exists = !cfg->opts.delete_if_chd_exists;
-			} else if (sel == 8 && k == NAV_SELECT) {
+			} else if (sel == 9 && k == NAV_SELECT) {
 				if (run_convert_batch_now(in, cfg, accel) != 0) {
 					cue_list_free(&scan);
 					return 1;
 				}
 				need_rescan = 1;
-			} else if (sel == 9 && k == NAV_SELECT) {
+			} else if (sel == 10 && k == NAV_SELECT) {
 				cue_list_free(&scan);
 				*page_io = TUI_PAGE_EXTRACT;
 				return 0;
-			} else if (sel == 10 && k == NAV_SELECT) {
+			} else if (sel == 11 && k == NAV_SELECT) {
 				cue_list_free(&scan);
 				*page_io = TUI_PAGE_RIP;
 				return 0;
-			} else if (sel == 11 && k == NAV_SELECT) {
+			} else if (sel == 12 && k == NAV_SELECT) {
 				cue_list_free(&scan);
 				if (cfg->start_page == TUI_PAGE_HOME || cfg->core_daemon) {
 					*page_io = TUI_PAGE_HOME;
@@ -2211,11 +2313,9 @@ int tui_run(chd_app_config_t *cfg, accel_backend_t *accel) {
 		uint8_t trigs = 0;
 		if (accel_read_osd_pad(accel, &osd, &trigs, &jlive, &jedge) == 0) {
 			tui_apply_osd_bits(cfg, osd, 0, 1, NULL);
-			accel_set_force_sw(accel, cfg->force_sw);
-			accel->high_comp  = cfg->opts.high_comp;
-			accel->zstd_level = cfg->opts.zstd_level;
 			in.last_osd  = osd;
 			in.osd_valid = 1;
+			tui_sync_comp_backend(&in, cfg, accel, 1);
 		}
 	}
 

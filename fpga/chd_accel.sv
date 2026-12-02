@@ -13,7 +13,12 @@ assign ADC_BUS  = 'Z;
 assign USER_OUT = '1;
 assign {UART_RTS, UART_TXD, UART_DTR} = 0;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
+`ifdef USE_SDRAM_CHAINS
+localparam bit CFG_USE_SDRAM_CHAINS = 1'b1;
+`else
+localparam bit CFG_USE_SDRAM_CHAINS = 1'b0;
 assign {SDRAM_DQ, SDRAM_A, SDRAM_BA, SDRAM_CLK, SDRAM_CKE, SDRAM_DQML, SDRAM_DQMH, SDRAM_nWE, SDRAM_nCAS, SDRAM_nRAS, SDRAM_nCS} = 'Z;
+`endif
 
 assign VGA_SL         = 2'b00;
 assign VGA_F1         = 1'b0;
@@ -40,7 +45,11 @@ localparam CONF_STR = {
 	"CHDAccel;;",
 	"-;",
 	"-,Hardware CHD (Zstd) Accelerator;",
-	"-,4-Lane Zstd + SHA-1/CRC16 + HDMI;",
+`ifdef USE_SDRAM_CHAINS
+	"-,4-Lane SDRAM Zstd + LPC12 FLAC;",
+`else
+	"-,4-Lane Zstd + LPC12 FLAC + HDMI;",
+`endif
 	"-;",
 	"P1,Rip Optical Disc;",
 	"P1O[2:1],Rip Drive,MiSTer Auto,USB0,SD (fat);",
@@ -60,7 +69,8 @@ localparam CONF_STR = {
 	"-;",
 	"O[3],Audio Codec,FLAC (cdfl),Zstd (cdzs);",
 	"O[4],Hunk Size,8 frames (std),4 frames (fast);",
-	"O[15],Compression,High (L6),Fast (L3);",
+	"O[24:22],Compression,High (L6),Fast (L3),Ultra SDRAM (Reload),Hybrid (ARM+FPGA),Archival (L12),Max (L19);",
+	"O[29:25],Zstd Level,6 (Auto),1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19;",
 	"O[13],Engine,FPGA Accel,ARM Software;",
 	"-;",
 	"R[14],Cancel Running Job;",
@@ -89,7 +99,7 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 	.forced_scandoubler(forced_scandoubler),
 	.buttons(buttons),
 	.status(status),
-	.status_in({status[127:24], osd_set_sys}),
+	.status_in({status[127:32], osd_set_sys}),
 	.status_set(status_set),
 	.joystick_0(joystick_0),
 	.joystick_1(joystick_1),
@@ -98,11 +108,11 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 );
 
 // Synchronize ARM -> FPGA OSD writeback (clk_accel -> clk_sys) into hps_io.status_set
-wire [23:0] osd_set_val;
+wire [31:0] osd_set_val;
 wire        osd_set_tgl;
 (* altera_attribute = {"-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS"} *)
 reg   [2:0] osd_tgl_sync = 3'b000;
-reg  [23:0] osd_set_sys  = 24'd0;
+reg  [31:0] osd_set_sys  = 32'd0;
 reg         status_set   = 1'b0;
 always @(posedge clk_sys) begin
 	if (raw_reset) begin
@@ -206,13 +216,56 @@ wire        video_active;
 
 assign DDRAM_CLK = clk_accel;
 
+wire        sd_init_done;
+wire        sd_ok;
+wire        sd_req;
+wire        sd_we;
+wire [18:0] sd_addr;
+wire [31:0] sd_wdata;
+wire        sd_ack;
+wire [31:0] sd_rdata;
+
+`ifdef USE_SDRAM_CHAINS
+sdram_ctrl #(
+	.INIT_WAIT_CYCLES(16'd20000) // 200 us @ 100 MHz
+) u_sdram_ctrl (
+	.clk       (clk_accel),
+	.reset     (accel_reset),
+	.init_done (sd_init_done),
+	.sdram_ok  (sd_ok),
+	.req       (sd_req),
+	.we        (sd_we),
+	.addr      (sd_addr),
+	.wdata     (sd_wdata),
+	.ack       (sd_ack),
+	.rdata     (sd_rdata),
+	.SDRAM_DQ  (SDRAM_DQ),
+	.SDRAM_A   (SDRAM_A),
+	.SDRAM_BA  (SDRAM_BA),
+	.SDRAM_CLK (SDRAM_CLK),
+	.SDRAM_CKE (SDRAM_CKE),
+	.SDRAM_DQML(SDRAM_DQML),
+	.SDRAM_DQMH(SDRAM_DQMH),
+	.SDRAM_nWE (SDRAM_nWE),
+	.SDRAM_nCAS(SDRAM_nCAS),
+	.SDRAM_nRAS(SDRAM_nRAS),
+	.SDRAM_nCS (SDRAM_nCS)
+);
+`else
+assign sd_init_done = 1'b1;
+assign sd_ok        = 1'b0;
+assign sd_ack       = 1'b0;
+assign sd_rdata     = 32'd0;
+`endif
+
 chd_accel_dma #(
 	.MAILBOX_WORD_BASE(29'h0600_0000), // Physical DDR3 0x3000_0000
 	.VER_MAJ          (8'd1),
-	.VER_MIN          (8'd8),
+	.VER_MIN          (8'd9),
 	.NUM_LANES        (4),
 	.CAPS_FLAGS       (8'h7F),
-	.POLL_INTERVAL    (16'd128)
+	.POLL_INTERVAL    (16'd128),
+	.USE_SDRAM_CHAINS (CFG_USE_SDRAM_CHAINS)
 ) accel_dma (
 	.clk             (clk_accel),
 	.reset           (accel_reset),
@@ -227,7 +280,16 @@ chd_accel_dma #(
 	.ddram_be        (DDRAM_BE),
 	.ddram_we        (DDRAM_WE),
 
-	.osd_status      (status[23:0]),
+	.sd_init_done    (sd_init_done),
+	.sd_ok           (sd_ok),
+	.sd_req          (sd_req),
+	.sd_we           (sd_we),
+	.sd_addr         (sd_addr),
+	.sd_wdata        (sd_wdata),
+	.sd_ack          (sd_ack),
+	.sd_rdata        (sd_rdata),
+
+	.osd_status      (status[31:0]),
 	.joy_state       (pad_state),
 	.osd_set_val     (osd_set_val),
 	.osd_set_tgl     (osd_set_tgl),

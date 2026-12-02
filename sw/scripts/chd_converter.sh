@@ -26,6 +26,7 @@ ASSET_DIR="/media/fat/Scripts/.chd_accel"
 APP_BIN="${ASSET_DIR}/mister-chd-accel"
 PROBE_BIN="${ASSET_DIR}/chd_probe"
 RBF_PATH="${ASSET_DIR}/chd_accel.rbf"
+SDRAM_RBF_PATH="${ASSET_DIR}/chd_accel_sdram.rbf"
 MISTER_CMD="/dev/MiSTer_cmd"
 MENU_RBF="/media/fat/menu.rbf"
 BUSY_FLAG="/var/run/chd_accel.busy"
@@ -170,7 +171,7 @@ run_probe() {
 
 print_version() {
     cat <<'EOF'
-mister-chd-accel v1.8 (MiSTer FPGA Hardware-Accelerated CHD Utility)
+mister-chd-accel v1.9 (MiSTer FPGA Hardware-Accelerated CHD Utility)
 License: GNU General Public License v3.0 (GPL-3.0)
 This program comes with ABSOLUTELY NO WARRANTY; for details see LICENSE.
 This is free software, and you are welcome to redistribute it under
@@ -206,12 +207,16 @@ Modes:
 Conversion Options:
   -r, --recursive        Recursively scan subdirectories (default)
   --no-recursive         Scan only the specified target directory
-  --high                 High compression: FPGA Huffman+Lazy / ARM SW Zstd L6 (default)
-  --fast                 Fast compression: FPGA Fast / ARM SW Zstd L3
-  --compression high|fast  Select compression preset (default: high)
-  --audio flac|zstd      Audio track codec: flac (cdfl, FPGA HW default) or zstd (cdzs)
+  --high                 High: FPGA Custom FSE + Lazy2 + Huffman / SW L6 (default)
+  --fast                 Fast: FPGA Fast / ARM SW Zstd L3
+  --ultra, --sdram-chains Ultra: FPGA 64K x 16-deep SDRAM chains (loads chd_accel_sdram.rbf)
+  --hybrid               Hybrid: FPGA SHA-1/CRC16/FLAC LPC-12 + Dual-Core ARM Zstd
+  --archival             Archival preset: Hybrid mode at ARM Zstd level 12
+  --max                  Max preset: Hybrid mode at ARM Zstd level 19
+  --compression <mode>   high | fast | ultra | hybrid | archival | max (default: high)
+  --level <1..19>        Zstd level 1..19 (auto-switches compression mode to Hybrid)
+  --audio flac|zstd      Audio track codec: flac (cdfl, HW LPC-12 default) or zstd
   --hunk-frames 8|4      Frames per hunk: 8 (19.6 KiB, default) or 4 (9.8 KiB, fast-seek)
-  --level <1..9>         Override Zstd compression level when running in ARM SW mode
   --delete               Delete original .bin/.cue/.iso ONLY after full libchdr verify passes
   --delete-existing      If .chd already exists, verify it and delete original .bin/.cue/.iso
   --overwrite            Overwrite existing output files (default: skip existing)
@@ -256,6 +261,8 @@ fi
 
 # Parse launcher-specific flags (--restore-menu / --keep-core) and inspect mode
 USE_FPGA=1
+WANT_SDRAM_RBF=0
+EXPECT_COMP_VAL=0
 IS_CLI=0
 HAS_UI_PAGE=0
 FORCE_RESTORE_MENU=0
@@ -264,6 +271,15 @@ AUTO_LOADED_FPGA=0
 PASS_ARGS=()
 
 for arg in "$@"; do
+    if [[ "${EXPECT_COMP_VAL}" -eq 1 ]]; then
+        EXPECT_COMP_VAL=0
+        case "${arg}" in
+            ultra|sdram|sdram-chains) WANT_SDRAM_RBF=1 ;;
+            *)                        WANT_SDRAM_RBF=0 ;;
+        esac
+        PASS_ARGS+=("${arg}")
+        continue
+    fi
     case "${arg}" in
         --restore-menu)
             FORCE_RESTORE_MENU=1
@@ -281,6 +297,18 @@ for arg in "$@"; do
             ;;
         --sw|--rip-info)
             USE_FPGA=0
+            PASS_ARGS+=("${arg}")
+            ;;
+        --ultra|--sdram-chains)
+            WANT_SDRAM_RBF=1
+            PASS_ARGS+=("${arg}")
+            ;;
+        --high|--fast|--hybrid|--archival|--max|--level)
+            WANT_SDRAM_RBF=0
+            PASS_ARGS+=("${arg}")
+            ;;
+        --compression)
+            EXPECT_COMP_VAL=1
             PASS_ARGS+=("${arg}")
             ;;
         --cli|--rip|--extract)
@@ -316,12 +344,18 @@ on_exit() {
 }
 trap on_exit EXIT
 
-# Auto-load chd_accel.rbf (v1.2 renders the 80x30 TUI & live dashboard directly on HDMI/CRT!)
+# Auto-load chd_accel.rbf (or chd_accel_sdram.rbf for --ultra / --sdram-chains)
 if [[ "${USE_FPGA}" -eq 1 ]]; then
     acquire_busy_lock
-    if [[ -x "${PROBE_BIN}" && -f "${RBF_PATH}" ]]; then
-        if ! "${PROBE_BIN}" --quiet 2>/dev/null; then
-            if send_mister_cmd "load_core ${RBF_PATH}"; then
+    TARGET_RBF="${RBF_PATH}"
+    PROBE_REQ_FLAG="--require-standard"
+    if [[ "${WANT_SDRAM_RBF}" -eq 1 && -f "${SDRAM_RBF_PATH}" ]]; then
+        TARGET_RBF="${SDRAM_RBF_PATH}"
+        PROBE_REQ_FLAG="--require-sdram"
+    fi
+    if [[ -x "${PROBE_BIN}" && -f "${TARGET_RBF}" ]]; then
+        if ! "${PROBE_BIN}" --quiet "${PROBE_REQ_FLAG}" 2>/dev/null; then
+            if send_mister_cmd "load_core ${TARGET_RBF}"; then
                 AUTO_LOADED_FPGA=1
                 wait_for_fpga || true
             fi

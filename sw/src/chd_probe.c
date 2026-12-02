@@ -261,11 +261,17 @@ static int run_phase3_selftest(void) {
 
 int main(int argc, char **argv) {
 	int quiet = 0;
+	int require_sdram = 0;
+	int require_standard = 0;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--quiet") == 0 || strcmp(argv[i], "-q") == 0) {
 			quiet = 1;
+		} else if (strcmp(argv[i], "--require-sdram") == 0) {
+			require_sdram = 1;
+		} else if (strcmp(argv[i], "--require-standard") == 0) {
+			require_standard = 1;
 		} else {
-			fprintf(stderr, "Usage: %s [--quiet]\n", argv[0]);
+			fprintf(stderr, "Usage: %s [--quiet] [--require-sdram|--require-standard]\n", argv[0]);
 			return 2;
 		}
 	}
@@ -334,9 +340,12 @@ int main(int argc, char **argv) {
 	}
 
 	if (quiet) {
+		int match = 1;
+		if (require_sdram && !(flags & 0x80U))    match = 0;
+		if (require_standard && (flags & 0x80U))  match = 0;
 		munmap(map, MAILBOX_MAP_SIZE);
 		close(fd);
-		return 0;
+		return match ? 0 : 1;
 	}
 
 	double dt_s = (double)(t1 - t0) / 1e6;
@@ -349,13 +358,14 @@ int main(int argc, char **argv) {
 	printf("  Magic        : 0x%08X (\"CHDZ\")\n", magic);
 	printf("  Version      : v%u.%u\n", ver_maj, ver_min);
 	printf("  Zstd Lanes   : %u\n", lanes);
-	printf("  Caps Flags   : 0x%02X%s%s%s%s%s%s\n", flags,
+	printf("  Caps Flags   : 0x%02X%s%s%s%s%s%s%s\n", flags,
 	       (flags & 0x02) ? " [ZSTD]" : "",
 	       (flags & 0x04) ? " [SHA1+CRC16]" : "",
 	       (flags & 0x08) ? " [HDMI-TXT]" : "",
 	       (flags & 0x10) ? " [FLAC]" : "",
 	       (flags & 0x20) ? " [FUSED]" : "",
-	       (flags & 0x40) ? " [HIGH-COMP]" : "");
+	       (flags & 0x40) ? " [HIGH-COMP]" : "",
+	       (flags & 0x80) ? " [SDRAM-CHAINS]" : "");
 	printf("  Heartbeat    : %" PRIu64 " -> %" PRIu64 " (measured %.2f MHz)\n", hb0, hb1, mhz);
 	printf("------------------------------------------------------------\n");
 

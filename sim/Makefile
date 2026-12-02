@@ -12,9 +12,9 @@ ZSTD_DIR  := $(SW_DIR)/third_party/zstd/lib
 ZSTD_SRCS := $(wildcard $(ZSTD_DIR)/common/*.c $(ZSTD_DIR)/compress/*.c $(ZSTD_DIR)/decompress/*.c)
 ZSTD_LIB  := $(OBJ_DIR)/zstd_lib/libzstd.a
 
-.PHONY: all test_mailbox test_hash_crc test_zstd_lane test_flac_enc test_accel_dma clean
+.PHONY: all test_mailbox test_hash_crc test_zstd_lane test_sdram_chains test_flac_enc test_accel_dma clean
 
-all: test_mailbox test_hash_crc test_zstd_lane test_flac_enc test_accel_dma
+all: test_mailbox test_hash_crc test_zstd_lane test_sdram_chains test_flac_enc test_accel_dma
 
 test_mailbox:
 	@echo ">>> [SIM] Building & running chd_mailbox_ddr Verilator testbench..."
@@ -66,10 +66,31 @@ test_zstd_lane: $(ZSTD_LIB)
 		-LDFLAGS "$(CURDIR)/$(ZSTD_LIB)" \
 		$(RTL_DIR)/zstd_in_ram.sv \
 		$(RTL_DIR)/zstd_huf_enc.sv \
+		$(RTL_DIR)/zstd_seq_fse.sv \
 		$(RTL_DIR)/zstd_lane.sv \
 		$(CURDIR)/tb_zstd_lane.cpp
 	$(MAKE) -C $(OBJ_DIR)/zstd_lane -f Vzstd_lane.mk Vzstd_lane
 	./$(OBJ_DIR)/zstd_lane/Vzstd_lane
+
+test_sdram_chains: $(ZSTD_LIB)
+	@echo ">>> [SIM] Building & running sdram_ctrl + sdram_hash_arb + zstd_lane(SDRAM) Verilator testbench..."
+	mkdir -p $(OBJ_DIR)/sdram_chains
+	$(VERILATOR) --cc --exe -Wall -Wno-DECLFILENAME \
+		-I$(RTL_DIR) \
+		-Mdir $(OBJ_DIR)/sdram_chains \
+		--top-module sdram_chains_tb_top \
+		-CFLAGS "-O2 -I$(CURDIR)/$(ZSTD_DIR)" \
+		-LDFLAGS "$(CURDIR)/$(ZSTD_LIB)" \
+		$(RTL_DIR)/sdram_ctrl.sv \
+		$(RTL_DIR)/sdram_hash_arb.sv \
+		$(RTL_DIR)/zstd_in_ram.sv \
+		$(RTL_DIR)/zstd_huf_enc.sv \
+		$(RTL_DIR)/zstd_seq_fse.sv \
+		$(RTL_DIR)/zstd_lane.sv \
+		$(CURDIR)/sdram_chains_tb_top.sv \
+		$(CURDIR)/tb_sdram_chains.cpp
+	$(MAKE) -C $(OBJ_DIR)/sdram_chains -f Vsdram_chains_tb_top.mk Vsdram_chains_tb_top
+	./$(OBJ_DIR)/sdram_chains/Vsdram_chains_tb_top
 
 test_flac_enc:
 	@echo ">>> [SIM] Building & running flac_enc Verilator + dr_flac bit-exact testbench..."
@@ -95,6 +116,8 @@ test_accel_dma: $(ZSTD_LIB)
 		-LDFLAGS "$(CURDIR)/$(ZSTD_LIB)" \
 		$(RTL_DIR)/zstd_in_ram.sv \
 		$(RTL_DIR)/zstd_huf_enc.sv \
+		$(RTL_DIR)/zstd_seq_fse.sv \
+		$(RTL_DIR)/sdram_hash_arb.sv \
 		$(RTL_DIR)/zstd_lane.sv \
 		$(RTL_DIR)/flac_enc.sv \
 		$(RTL_DIR)/sha1_stream.sv \

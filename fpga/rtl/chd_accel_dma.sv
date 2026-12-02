@@ -46,12 +46,12 @@
 //   0x0000_0022 : CMD_SHA1_FINAL -> finalizes SHA-1 -> Words 6..8=digest
 //   0x0000_0030 : CMD_VIDEO_WRITE-> arg0[15:0]=word_count (1..600 -> DMA +0x45000 to text_vram;
 //                                   0 -> return to built-in hardware splash screen)
-//   0x0000_0031 : CMD_READ_OSD   -> resp_val0 = {12'd0, osd_status[23:16], trig_extract, trig_cancel,
+//   0x0000_0031 : CMD_READ_OSD   -> resp_val0 = {4'd0, osd_status[31:16], trig_extract, trig_cancel,
 //                                                joy_edge[11:0], joy_live[11:0],
 //                                                trig_conv, trig_rip, osd_status[15:0]}
 //                                   (sticky rising-edge triggers & pad presses auto-cleared on read)
-//   0x0000_0032 : CMD_WRITE_OSD  -> arg0[23:0] pushed to MiSTer Core OSD via hps_io.status_set
-//                                   (masks out momentary reset/trigger bits [0],[8],[12],[14],[21])
+//   0x0000_0032 : CMD_WRITE_OSD  -> arg0[31:0] pushed to MiSTer Core OSD via hps_io.status_set
+//                                   (masks out momentary reset/trigger bits [0],[8],[12],[14],[21] & [31:30])
 //   0x0000_0040 : CMD_FLAC_ENCODE-> arg0[15:0]=frames_per_hunk (1 or 2 x 2352 stereo samples),
 //                                   arg1[3:0]=slot_mask (1..4 audio hunks in slots 0..3)
 //                                   resp_val0={out_len3,out_len2,out_len1,out_len0}
@@ -61,10 +61,12 @@
 module chd_accel_dma #(
     parameter [28:0] MAILBOX_WORD_BASE = 29'h0600_0000, // 0x3000_0000 >> 3
     parameter  [7:0] VER_MAJ           = 8'd1,
-    parameter  [7:0] VER_MIN           = 8'd8,
+    parameter  [7:0] VER_MIN           = 8'd9,
     parameter int    NUM_LANES         = 4,             // 1..4 parallel Zstd lanes
-    parameter  [7:0] CAPS_FLAGS        = 8'h7F,         // b0..5 + b6=zstd_high_comp (Huffman+Lazy)
-    parameter [15:0] POLL_INTERVAL     = 16'd128        // ~1.28 us @ 100 MHz
+    parameter  [7:0] CAPS_FLAGS        = 8'h7F,         // b0..5 + b6=zstd_high_comp; b7=sdram_chains (dynamic)
+    parameter [15:0] POLL_INTERVAL     = 16'd128,       // ~1.28 us @ 100 MHz
+    parameter bit    USE_SDRAM_CHAINS  = 1'b0,          // 1 = 64K x 16-deep SDRAM hash chains
+    parameter bit    SDRAM_SKIP_CLEAR  = 1'b0           // 1 = skip 21 ms clear (sim only)
 ) (
     input  logic        clk,
     input  logic        reset,
@@ -80,10 +82,20 @@ module chd_accel_dma #(
     output logic [7:0]  ddram_be,
     output logic        ddram_we,
 
+    // Optional external 16-bit SDRAM controller interface (active when USE_SDRAM_CHAINS=1)
+    input  logic        sd_init_done,
+    input  logic        sd_ok,
+    output logic        sd_req,
+    output logic        sd_we,
+    output logic [18:0] sd_addr,
+    output logic [31:0] sd_wdata,
+    input  logic        sd_ack,
+    input  logic [31:0] sd_rdata,
+
     // MiSTer Core OSD switches, unified gamepad/PS2 state, OSD writeback & HDMI VRAM port
-    input  logic [23:0] osd_status,
+    input  logic [31:0] osd_status,
     input  logic [11:0] joy_state,
-    output logic [23:0] osd_set_val,
+    output logic [31:0] osd_set_val,
     output logic        osd_set_tgl,
     output logic        vram_wr_en,
     output logic [9:0]  vram_wr_addr,
@@ -120,7 +132,9 @@ module chd_accel_dma #(
     localparam [28:0] WORD_VID_BASE  = MAILBOX_WORD_BASE + 29'd35328; // +0x45000
 
     localparam [7:0]  NUM_LANES_U8   = NUM_LANES[7:0];
-    localparam [63:0] WORD0_IDENT    = {VER_MAJ, VER_MIN, NUM_LANES_U8, CAPS_FLAGS, MAGIC_CHDZ};
+    logic             sdram_ready;
+    wire [7:0]        dyn_caps       = {(USE_SDRAM_CHAINS && sdram_ready), CAPS_FLAGS[6:0]};
+    wire [63:0]       word0_ident    = {VER_MAJ, VER_MIN, NUM_LANES_U8, dyn_caps, MAGIC_CHDZ};
 
     assign ddram_be = 8'hFF;
 
@@ -153,13 +167,61 @@ module chd_accel_dma #(
     logic [15:0] lane_out_len    [0:3];
     logic [14:0] lane_out_rd_addr;
     logic [7:0]  lane_out_rd_data[0:3];
+    logic [3:0]  lane_sd_req;
+    logic [3:0]  lane_sd_we;
+    logic [16:0] lane_sd_addr    [0:3];
+    logic [31:0] lane_sd_wdata   [0:3];
+    logic [3:0]  lane_sd_ack;
+    logic [31:0] lane_sd_rdata;
+
+    generate
+        if (USE_SDRAM_CHAINS) begin : gen_sdram_arb
+            sdram_hash_arb #(
+                .NUM_LANES (4),
+                .SKIP_CLEAR(SDRAM_SKIP_CLEAR)
+            ) u_sdram_arb (
+                .clk        (clk),
+                .reset      (reset),
+                .init_done  (sd_init_done),
+                .sdram_ok   (sd_ok),
+                .sd_req     (sd_req),
+                .sd_we      (sd_we),
+                .sd_addr    (sd_addr),
+                .sd_wdata   (sd_wdata),
+                .sd_ack     (sd_ack),
+                .sd_rdata   (sd_rdata),
+                .sdram_ready(sdram_ready),
+                .lane_req   (lane_sd_req),
+                .lane_we    (lane_sd_we),
+                .lane_addr  (lane_sd_addr),
+                .lane_wdata (lane_sd_wdata),
+                .lane_ack   (lane_sd_ack),
+                .lane_rdata (lane_sd_rdata)
+            );
+        end else begin : gen_no_sdram_arb
+            /* verilator lint_off UNUSED */
+            wire _unused_sd = &{1'b0, sd_init_done, sd_ok, sd_ack, sd_rdata,
+                                lane_sd_req, lane_sd_we,
+                                lane_sd_addr[0], lane_sd_addr[1], lane_sd_addr[2], lane_sd_addr[3],
+                                lane_sd_wdata[0], lane_sd_wdata[1], lane_sd_wdata[2], lane_sd_wdata[3]};
+            /* verilator lint_on UNUSED */
+            assign sdram_ready   = 1'b0;
+            assign sd_req        = 1'b0;
+            assign sd_we         = 1'b0;
+            assign sd_addr       = 19'd0;
+            assign sd_wdata      = 32'd0;
+            assign lane_sd_ack   = 4'd0;
+            assign lane_sd_rdata = 32'd0;
+        end
+    endgenerate
 
     genvar g;
     generate
         for (g = 0; g < 4; g = g + 1) begin : gen_lanes
             if (g < NUM_LANES) begin : gen_active
                 zstd_lane #(
-                    .MAX_IN_BYTES(20480)
+                    .MAX_IN_BYTES    (20480),
+                    .USE_SDRAM_CHAINS(USE_SDRAM_CHAINS)
                 ) u_lane (
                     .clk         (clk),
                     .rst_n       (rst_n),
@@ -173,13 +235,23 @@ module chd_accel_dma #(
                     .done        (lane_done[g]),
                     .out_len     (lane_out_len[g]),
                     .out_rd_addr (lane_out_rd_addr),
-                    .out_rd_data (lane_out_rd_data[g])
+                    .out_rd_data (lane_out_rd_data[g]),
+                    .sd_req      (lane_sd_req[g]),
+                    .sd_we       (lane_sd_we[g]),
+                    .sd_addr     (lane_sd_addr[g]),
+                    .sd_wdata    (lane_sd_wdata[g]),
+                    .sd_ack      (lane_sd_ack[g]),
+                    .sd_rdata    (lane_sd_rdata)
                 );
             end else begin : gen_stub
                 assign lane_busy[g]        = 1'b0;
                 assign lane_done[g]        = 1'b1;
                 assign lane_out_len[g]     = 16'd0;
                 assign lane_out_rd_data[g] = 8'd0;
+                assign lane_sd_req[g]      = 1'b0;
+                assign lane_sd_we[g]       = 1'b0;
+                assign lane_sd_addr[g]     = 17'd0;
+                assign lane_sd_wdata[g]    = 32'd0;
             end
         end
     endgenerate
@@ -382,7 +454,7 @@ module chd_accel_dma #(
     logic [9:0]  vid_words_rem;
     logic [9:0]  vid_wr_ptr;
     logic [3:0]  vid_bcnt;
-    logic [23:0] osd_sync1, osd_sync2;
+    logic [31:0] osd_sync1, osd_sync2;
     logic        osd_prev_rip, osd_prev_conv, osd_prev_cancel, osd_prev_extract;
     logic        osd_trig_rip, osd_trig_conv, osd_trig_cancel, osd_trig_extract;
     logic [11:0] joy_sync1, joy_sync2, joy_prev, joy_edge;
@@ -630,8 +702,8 @@ module chd_accel_dma #(
             vram_wr_addr      <= 10'd0;
             vram_wr_data      <= 64'd0;
             video_active      <= 1'b0;
-            osd_sync1         <= 24'd0;
-            osd_sync2         <= 24'd0;
+            osd_sync1         <= 32'd0;
+            osd_sync2         <= 32'd0;
             osd_prev_rip      <= 1'b0;
             osd_prev_conv     <= 1'b0;
             osd_prev_cancel   <= 1'b0;
@@ -644,7 +716,7 @@ module chd_accel_dma #(
             joy_sync2         <= 12'd0;
             joy_prev          <= 12'd0;
             joy_edge          <= 12'd0;
-            osd_set_val       <= 24'd0;
+            osd_set_val       <= 32'd0;
             osd_set_tgl       <= 1'b0;
             z_high_comp       <= 1'b0;
             fl_in_wr_en       <= 1'b0;
@@ -740,10 +812,14 @@ module chd_accel_dma #(
                 end
 
                 S_INIT_WR_MAGIC: begin
-                    if (!ddram_we) begin
+                    // In SDRAM-chain builds, wait for boot BIST + head clear (or BIST fail)
+                    // before publishing MAGIC_CHDZ so ARM never observes a transient CAPS=0!
+                    if (USE_SDRAM_CHAINS && !(sd_init_done && (!sd_ok || sdram_ready))) begin
+                        // Hold until SDRAM controller finishes init/BIST and arbiter finishes clear
+                    end else if (!ddram_we) begin
                         ddram_burstcnt <= 8'd1;
                         ddram_addr     <= MAILBOX_WORD_BASE + 29'd0;
-                        ddram_din      <= WORD0_IDENT;
+                        ddram_din      <= word0_ident;
                         ddram_we       <= 1'b1;
                     end else if (!ddram_busy) begin
                         ddram_we <= 1'b0;
@@ -775,7 +851,7 @@ module chd_accel_dma #(
                     if (!ddram_we) begin
                         ddram_burstcnt <= 8'd1;
                         ddram_addr     <= MAILBOX_WORD_BASE + 29'd0;
-                        ddram_din      <= WORD0_IDENT;
+                        ddram_din      <= word0_ident;
                         ddram_we       <= 1'b1;
                     end else if (!ddram_busy) begin
                         ddram_we <= 1'b0;
@@ -880,7 +956,7 @@ module chd_accel_dma #(
                         end
 
                         CMD_ZSTD_BATCH: begin
-                            if (disp_args_bad) begin
+                            if (disp_args_bad || (USE_SDRAM_CHAINS && !sdram_ready)) begin
                                 resp_status <= STATUS_BAD_ARG;
                                 state       <= S_WR_RESP;
                             end else if (disp_mask == 4'd0) begin
@@ -906,7 +982,7 @@ module chd_accel_dma #(
                         end
 
                         CMD_ZSTD_SHA_BATCH: begin
-                            if (zf_args_bad || !sha_active) begin
+                            if (zf_args_bad || !sha_active || (USE_SDRAM_CHAINS && !sdram_ready && (cur_arg0[23:20] != 4'd0))) begin
                                 resp_status <= STATUS_BAD_ARG;
                                 state       <= S_WR_RESP;
                             end else begin
@@ -999,7 +1075,7 @@ module chd_accel_dma #(
                         end
 
                         CMD_READ_OSD: begin
-                            resp_val0        <= {12'd0, osd_sync2[23:16], osd_trig_extract, osd_trig_cancel,
+                            resp_val0        <= {4'd0, osd_sync2[31:16], osd_trig_extract, osd_trig_cancel,
                                                  joy_edge, joy_sync2, osd_trig_conv, osd_trig_rip, osd_sync2[15:0]};
                             osd_trig_rip     <= 1'b0;
                             osd_trig_conv    <= 1'b0;
@@ -1010,9 +1086,9 @@ module chd_accel_dma #(
                         end
 
                         CMD_WRITE_OSD: begin
-                            osd_set_val   <= cur_arg0[23:0] & 24'hDF_AEFE;
+                            osd_set_val   <= cur_arg0[31:0] & 32'h3FDF_AEFE;
                             osd_set_tgl   <= ~osd_set_tgl;
-                            resp_val0     <= {40'd0, cur_arg0[23:0] & 24'hDF_AEFE};
+                            resp_val0     <= {32'd0, cur_arg0[31:0] & 32'h3FDF_AEFE};
                             state         <= S_WR_RESP;
                         end
 

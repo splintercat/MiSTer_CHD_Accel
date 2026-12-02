@@ -6,6 +6,9 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/crc16_ccitt.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/sha1_stream.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/zstd_in_ram.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/zstd_huf_enc.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/zstd_seq_fse.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sdram_ctrl.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/sdram_hash_arb.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/zstd_lane.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/flac_enc.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/chd_accel_dma.sv

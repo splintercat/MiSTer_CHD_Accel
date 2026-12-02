@@ -10,9 +10,19 @@
 #include "telemetry.h"
 
 typedef enum {
-	AUDIO_CODEC_FLAC = 0, // cdfl (ARM FLAC) for AUDIO tracks + cdzs (Zstd) for data tracks
+	AUDIO_CODEC_FLAC = 0, // cdfl (FPGA HW LPC-12 FLAC / ARM libFLAC) for AUDIO + cdzs for data
 	AUDIO_CODEC_ZSTD = 1  // cdzs (Zstd) for all tracks
 } chd_audio_codec_t;
+
+typedef enum {
+	COMP_MODE_HIGH        = 0, // FPGA High (L6, Custom FSE + Lazy2 + Huffman, no SDRAM)
+	COMP_MODE_FAST        = 1, // FPGA Fast (L3, max speed, no SDRAM)
+	COMP_MODE_ULTRA_SDRAM = 2, // FPGA Ultra SDRAM (64K x 16-deep chains, reloads chd_accel_sdram.rbf)
+	COMP_MODE_HYBRID      = 3, // Hybrid: FPGA HW SHA-1/CRC16/FLAC LPC-12 + ARM libzstd (L1..L19)
+	COMP_MODE_ARCHIVAL    = 4, // Hybrid Archival preset (ARM libzstd L12 + FPGA HW SHA-1/CRC16/FLAC)
+	COMP_MODE_MAX         = 5, // Hybrid Max preset (ARM libzstd L19 + FPGA HW SHA-1/CRC16/FLAC)
+	COMP_MODE_COUNT       = 6
+} chd_comp_mode_t;
 
 typedef void (*chd_progress_cb)(const char *phase, uint32_t done_hunks, uint32_t total_hunks,
                                 const chd_telemetry_t *telem, void *userdata);
@@ -21,8 +31,9 @@ typedef int  (*chd_cancel_cb)(void *userdata);
 typedef struct {
 	chd_audio_codec_t audio_codec;
 	uint32_t          frames_per_hunk; // 8 (standard 19584 B) or 4 (MiSTer fast-seek 9792 B)
-	int               high_comp;       // 1 = High (FPGA Huff+Lazy / SW L6), 0 = Fast (L3)
-	int               zstd_level;      // 1..9 (default 6 in High, 3 in Fast)
+	chd_comp_mode_t   comp_mode;       // Unified compression mode (auto-synced with zstd_level)
+	int               high_comp;       // 1 = High/Ultra/Hybrid, 0 = Fast (derived from comp_mode)
+	int               zstd_level;      // 1..19 (auto-updated by comp_mode; editing level -> Hybrid)
 	int               verify_after;        // 1 = full libchdr read-back + SHA-1 check (required for safe delete)
 	int               delete_originals;    // 1 = delete .cue + exclusively-referenced .bin files on verified success
 	int               delete_if_chd_exists;// 1 = when output .chd already exists, verify it and delete originals if valid
@@ -30,6 +41,15 @@ typedef struct {
 	chd_cancel_cb     cancel_cb;           // optional: returns non-zero to cancel running job & delete .tmp
 	void             *cancel_userdata;
 } chd_convert_opts_t;
+
+// Unified Compression Mode <-> Zstd Level auto-sync helpers (shared by CLI, TUI, Core OSD & tests)
+int         chd_comp_mode_default_level(chd_comp_mode_t mode);
+int         chd_comp_mode_is_hybrid(chd_comp_mode_t mode);
+void        chd_comp_mode_apply(chd_convert_opts_t *opts, chd_comp_mode_t mode);
+void        chd_comp_level_apply(chd_convert_opts_t *opts, int level);
+const char *chd_comp_mode_name(chd_comp_mode_t mode);
+const char *chd_comp_mode_short(chd_comp_mode_t mode);
+int         chd_comp_mode_parse(const char *s, chd_comp_mode_t *out);
 
 typedef enum {
 	CONVERT_OK = 0,

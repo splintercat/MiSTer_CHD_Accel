@@ -3,14 +3,19 @@
 
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #define ACCEL_HW_LOCK_PATH "/var/run/chd_accel_hw.lock"
+#define ACCEL_STD_RBF_PATH "/media/fat/Scripts/.chd_accel/chd_accel.rbf"
+#define ACCEL_SD_RBF_PATH  "/media/fat/Scripts/.chd_accel/chd_accel_sdram.rbf"
+#define MISTER_CMD_FIFO    "/dev/MiSTer_cmd"
 
 #include "zstd.h"
 
@@ -25,6 +30,7 @@
 #define CAPS_FLAC           0x10U
 #define CAPS_FUSED_ZSTD_SHA 0x20U
 #define CAPS_ZSTD_HIGH_COMP 0x40U
+#define CAPS_SDRAM_CHAINS   0x80U
 
 #define CMD_NOP           0x00000000U
 #define CMD_PING_XOR      0x00000001U
@@ -343,9 +349,10 @@ int accel_init_ex(accel_backend_t *b, int zstd_level, int force_sw) {
 	b->lock_fd    = -1;
 	b->mem_fd     = -1;
 	b->force_sw   = force_sw;
-	b->high_comp  = 1; // Default: High Compression (FPGA Huff+Lazy / SW L6)
+	b->hybrid_mode= 0;
+	b->high_comp  = 1; // Default: High Compression (FPGA Custom FSE+Huff+Lazy2 / SW L6)
 	if (zstd_level < 1) zstd_level = 6;
-	if (zstd_level > 9) zstd_level = 9;
+	if (zstd_level > 19) zstd_level = 19;
 	b->zstd_level = zstd_level;
 	b->zstd_cctx  = ZSTD_createCCtx();
 	if (!b->zstd_cctx) return -1;
@@ -358,24 +365,161 @@ int accel_init(accel_backend_t *b, int zstd_level) {
 	return accel_init_ex(b, zstd_level, 0);
 }
 
+void accel_set_modes(accel_backend_t *b, int force_sw, int hybrid_mode) {
+	if (!b) return;
+	b->force_sw    = force_sw ? 1 : 0;
+	b->hybrid_mode = (!b->force_sw && hybrid_mode) ? 1 : 0;
+	if (!b->fpga_detected || b->force_sw) {
+		b->fpga_has_zstd         = 0;
+		b->fpga_has_sha1         = 0;
+		b->fpga_has_flac         = 0;
+		b->fpga_has_fused        = 0;
+		b->fpga_has_high_comp    = 0;
+		b->fpga_has_sdram_chains = 0;
+	} else {
+		int hw_zstd = (b->fpga_lanes > 0 && (b->fpga_flags & CAPS_ZSTD_BATCH)) ? 1 : 0;
+		b->fpga_has_sha1         = (b->fpga_flags & CAPS_SHA1_CRC16) ? 1 : 0;
+		b->fpga_has_flac         = (b->fpga_flags & CAPS_FLAC) ? 1 : 0;
+		b->fpga_has_sdram_chains = (hw_zstd && (b->fpga_flags & CAPS_SDRAM_CHAINS)) ? 1 : 0;
+		// In Hybrid mode, keep FPGA HW SHA-1/CRC16/FLAC active while routing Zstd to dual-core ARM libzstd!
+		if (b->hybrid_mode) {
+			b->fpga_has_zstd      = 0;
+			b->fpga_has_fused     = 0;
+			b->fpga_has_high_comp = 0;
+		} else {
+			b->fpga_has_zstd      = hw_zstd;
+			b->fpga_has_fused     = (hw_zstd && b->fpga_has_sha1 &&
+			                         (b->fpga_flags & CAPS_FUSED_ZSTD_SHA)) ? 1 : 0;
+			b->fpga_has_high_comp = (hw_zstd &&
+			                         (b->fpga_flags & CAPS_ZSTD_HIGH_COMP)) ? 1 : 0;
+		}
+	}
+}
+
 void accel_set_force_sw(accel_backend_t *b, int force_sw) {
 	if (!b) return;
-	b->force_sw = force_sw ? 1 : 0;
-	if (!b->fpga_detected || b->force_sw) {
-		b->fpga_has_zstd      = 0;
-		b->fpga_has_sha1      = 0;
-		b->fpga_has_flac      = 0;
-		b->fpga_has_fused     = 0;
-		b->fpga_has_high_comp = 0;
-	} else {
-		b->fpga_has_zstd      = (b->fpga_lanes > 0 && (b->fpga_flags & CAPS_ZSTD_BATCH)) ? 1 : 0;
-		b->fpga_has_sha1      = (b->fpga_flags & CAPS_SHA1_CRC16) ? 1 : 0;
-		b->fpga_has_flac      = (b->fpga_flags & CAPS_FLAC) ? 1 : 0;
-		b->fpga_has_fused     = (b->fpga_has_zstd && b->fpga_has_sha1 &&
-		                         (b->fpga_flags & CAPS_FUSED_ZSTD_SHA)) ? 1 : 0;
-		b->fpga_has_high_comp = (b->fpga_has_zstd &&
-		                         (b->fpga_flags & CAPS_ZSTD_HIGH_COMP)) ? 1 : 0;
+	accel_set_modes(b, force_sw, b->hybrid_mode);
+}
+
+int accel_reload_bitstream(accel_backend_t *b, int want_sdram,
+                           char *msg_out, size_t msg_sz) {
+	if (msg_out && msg_sz > 0) msg_out[0] = '\0';
+#if defined(__arm__) || defined(__aarch64__)
+	if (!b || !b->fpga_detected) {
+		if (msg_out && msg_sz > 0) snprintf(msg_out, msg_sz, "FPGA not active");
+		return -1;
 	}
+	int have_sdram = (b->fpga_flags & CAPS_SDRAM_CHAINS) ? 1 : 0;
+	if (want_sdram == have_sdram) {
+		return 0; // Already running the requested .rbf variant!
+	}
+
+	const char *rbf_path = want_sdram ? ACCEL_SD_RBF_PATH : ACCEL_STD_RBF_PATH;
+	struct stat st;
+	if (stat(rbf_path, &st) != 0) {
+		if (msg_out && msg_sz > 0) snprintf(msg_out, msg_sz, "Missing %s", rbf_path);
+		return -1;
+	}
+
+	// Snapshot current 32-bit OSD settings so we can restore them after core reload
+	uint32_t saved_osd = 0;
+	int have_osd = (accel_read_osd(b, &saved_osd, NULL) == 0);
+
+	// Non-blocking write to /dev/MiSTer_cmd (fails fast if Main_MiSTer is paused in Scripts menu)
+	int cfd = open(MISTER_CMD_FIFO, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+	if (cfd < 0) {
+		if (msg_out && msg_sz > 0) {
+			snprintf(msg_out, msg_sz, "Core reload unavailable (Main_MiSTer paused in Scripts menu)");
+		}
+		return -1;
+	}
+	char cmd[256];
+	int clen = snprintf(cmd, sizeof(cmd), "load_core %s\n", rbf_path);
+	ssize_t wr = write(cfd, cmd, (size_t)clen);
+	close(cfd);
+	if (wr != clen) {
+		if (msg_out && msg_sz > 0) snprintf(msg_out, msg_sz, "Failed writing load_core to /dev/MiSTer_cmd");
+		return -1;
+	}
+
+	// Wait for FPGA reconfiguration + SDRAM boot BIST (~0.4..3.5s)
+	volatile uint64_t *w = (volatile uint64_t *)(void *)b->ddr_map;
+	int saved_force_sw = b->force_sw;
+	int saved_hybrid   = b->hybrid_mode;
+	usleep(350000);
+	int ready = 0;
+	for (int tries = 0; tries < 40; tries++) {
+		__sync_synchronize();
+		uint64_t ident = w[0];
+		if ((uint32_t)(ident & 0xFFFFFFFFU) == MAGIC_CHDZ) {
+			uint64_t hb0 = w[1];
+			usleep(5000);
+			__sync_synchronize();
+			uint64_t hb1 = w[1];
+			if (hb1 > hb0) {
+				uint8_t flags = (uint8_t)((ident >> 32) & 0xFFU);
+				// Confirm transition completed (or wait if still seeing old flags on first few polls)
+				if (tries >= 3 || (((flags & CAPS_SDRAM_CHAINS) != 0) == (want_sdram != 0))) {
+					b->fpga_flags   = flags;
+					b->fpga_lanes   = (uint8_t)((ident >> 40) & 0xFFU);
+					b->fpga_ver_min = (uint8_t)((ident >> 48) & 0xFFU);
+					b->fpga_ver_maj = (uint8_t)((ident >> 56) & 0xFFU);
+					b->cmd_seq      = (uint32_t)(w[4] >> 32);
+					b->last_hb      = hb1;
+					b->fpga_has_video = (flags & CAPS_HDMI_TEXT) ? 1 : 0;
+					ready = 1;
+					break;
+				}
+			}
+		}
+		usleep(120000);
+	}
+	if (!ready) {
+		if (msg_out && msg_sz > 0) snprintf(msg_out, msg_sz, "Timed out waiting for %s", rbf_path);
+		return -1;
+	}
+
+	accel_set_modes(b, saved_force_sw, saved_hybrid);
+	if (have_osd) {
+		accel_write_osd(b, saved_osd);
+	}
+
+	if (want_sdram && !(b->fpga_flags & CAPS_SDRAM_CHAINS)) {
+		// SDRAM boot BIST failed (bare board without SDRAM module) -> safely reload standard .rbf!
+		if (msg_out && msg_sz > 0) {
+			snprintf(msg_out, msg_sz, "No SDRAM module detected (BIST failed); falling back to High (L6)");
+		}
+		int rfd = open(MISTER_CMD_FIFO, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+		if (rfd >= 0) {
+			int rlen = snprintf(cmd, sizeof(cmd), "load_core %s\n", ACCEL_STD_RBF_PATH);
+			if (write(rfd, cmd, (size_t)rlen) > 0) { /* best-effort */ }
+			close(rfd);
+			usleep(500000);
+			for (int t = 0; t < 25; t++) {
+				__sync_synchronize();
+				uint64_t ident = w[0];
+				if ((uint32_t)(ident & 0xFFFFFFFFU) == MAGIC_CHDZ) {
+					b->fpga_flags = (uint8_t)((ident >> 32) & 0xFFU);
+					b->cmd_seq    = (uint32_t)(w[4] >> 32);
+					b->last_hb    = w[1];
+					break;
+				}
+				usleep(100000);
+			}
+			accel_set_modes(b, saved_force_sw, saved_hybrid);
+		}
+		return -2;
+	}
+
+	if (msg_out && msg_sz > 0) {
+		snprintf(msg_out, msg_sz, "Loaded %s", want_sdram ? "chd_accel_sdram.rbf (SDRAM 64K chains)" : "chd_accel.rbf (Standard)");
+	}
+	return 0;
+#else
+	(void)b; (void)want_sdram;
+	if (msg_out && msg_sz > 0) snprintf(msg_out, msg_sz, "Host build (no FPGA)");
+	return -1;
+#endif
 }
 
 typedef struct {
@@ -1043,7 +1187,7 @@ int accel_read_osd_pad(accel_backend_t *b,
 	if (fpga_exec_cmd(b, CMD_READ_OSD, 0, 0, &resp) != 0) return -1;
 	if (osd_out) {
 		uint32_t lo = (uint32_t)(resp & 0xFFFFU);
-		uint32_t hi = (uint32_t)((resp >> 44) & 0xFFU);
+		uint32_t hi = (uint32_t)((resp >> 44) & 0xFFFFU);
 		*osd_out = lo | (hi << 16);
 	}
 	if (trigs_out) {
@@ -1070,7 +1214,9 @@ int accel_write_osd(accel_backend_t *b, uint32_t osd_val) {
 	if (!b || !b->fpga_has_video || !b->ddr_map) return -1;
 	if (b->fpga_ver_maj < 1 || (b->fpga_ver_maj == 1 && b->fpga_ver_min < 4)) return -1;
 	if (b->inflight_active) return -1;
-	uint64_t arg0 = (uint64_t)(osd_val & 0x00DFAEFEU);
+	uint32_t mask = (b->fpga_ver_maj > 1 || (b->fpga_ver_maj == 1 && b->fpga_ver_min >= 9))
+	                    ? 0x3FDFAEFEU : 0x00DFAEFEU;
+	uint64_t arg0 = (uint64_t)(osd_val & mask);
 	return fpga_exec_cmd(b, CMD_WRITE_OSD, arg0, 0, NULL);
 #else
 	(void)b; (void)osd_val;

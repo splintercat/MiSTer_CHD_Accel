@@ -4,7 +4,26 @@ All notable changes to `mister-chd-accel` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [1.9] - 2026-12-01
+
+### Added
+
+- **Cyclone V FPGA `v1.9` Custom/RLE FSE sequences, 2-step lazy matching, and backward match extension (`fpga/rtl/zstd_seq_fse.sv`, `fpga/rtl/zstd_lane.sv`, `sim/tb_zstd_lane.cpp`)**:
+  - Added `zstd_seq_fse.sv` (`~650 ALMs`, `1 M10K` per lane across all 4 parallel Zstd lanes): full RFC 8878 sequence FSE builder supporting **Predefined**, **RLE**, and **Custom FSE-64 (`tableLog=6`)** modes independently per stream (`LL`, `OF`, `ML`), with exact NCount header encoding and pipelined bit-cost comparison against Predefined tables so Custom/RLE is emitted only when strictly smaller.
+  - Upgraded `zstd_lane.sv` High Compression mode with **2-step lazy match lookahead** (`ip+1` and `ip+2`), **backward match extension** (`match_pos - 1` into pending literals), and offset-cost-aware tie-breaking.
+- **Optional SDRAM Ultra Long-Chain Bitstream (`chd_accel_sdram.rbf`) with Hardware Boot BIST & Auto-Fallback (`fpga/rtl/sdram_ctrl.sv`, `fpga/rtl/sdram_hash_arb.sv`, `fpga/chd_accel_sdram.qsf`, `fpga/chd_accel.sv`, `fpga/rtl/chd_accel_dma.sv`, `sim/sdram_chains_tb_top.sv`, `sim/tb_sdram_chains.cpp`)**:
+  - Shipped dual Cyclone V `.rbf` bitstreams in `Scripts/.chd_accel/`:
+    - **`chd_accel.rbf` (Standard, NO SDRAM required)**: Keeps all `SDRAM_*` pins tri-stated (`'Z'`), uses on-chip 2-way M10K hash tables, and runs on any SuperStationᵒⁿᵉ / DE10-Nano / MiSTer Pi without SDRAM installed. Closed 100 MHz timing at `40,094 / 41,910 ALMs (96%)`, `488 / 553 M10Ks (88%)`, `65 / 112 DSPs (58%)`, `+0.239 ns` `h2f_user0_clk` setup slack (`102.45 MHz` Fmax, `TNS = 0.000`), `+0.333 ns` `pll_hdmi` slack (`TNS = 0.000`).
+    - **`chd_accel_sdram.rbf` (Optional SDRAM Ultra, `USE_SDRAM_CHAINS=1`, `CAPS_SDRAM_CHAINS=0x80`)**: Replaces the 32 M10Ks of on-chip hash tables with a 100 MHz 16-bit SDR SDRAM controller (universal 32/64/128 MB addressing using Col `A[8:0]`, CAS=3, Burst-2, 7.5 µs refresh, 2-stage negedge read capture, and 2-word hardware boot BIST `sdram_ok`) + 4-lane fair round-robin bank-isolated arbiter (`1 bank/lane`, 2 MiB total) supporting **64K-bucket × 16-deep linked hash chains**. Closed 100 MHz timing at `40,189 / 41,910 ALMs (96%)`, `456 / 553 M10Ks (82%)`, `65 / 112 DSPs (58%)`, `+0.068 ns` `h2f_user0_clk` setup slack (`100.68 MHz` Fmax, `TNS = 0.000`), `+0.204 ns` `pll_hdmi` slack (`TNS = 0.000`).
+  - CLI, scripts, TUI, and Core OSD automatically load `chd_accel_sdram.rbf` when `Ultra (SDRAM)` is selected (calling out `(Reload)` in the OSD/TUI) and reload `chd_accel.rbf` automatically if hardware BIST reports no SDRAM present (`sdram_ok == 0`), falling back cleanly to `High (FPGA L6)`.
+- **DSP-Accelerated Hardware FLAC LPC-12 Predictor (`fpga/rtl/flac_enc.sv`, `sim/tb_flac_enc.cpp`)**:
+  - Upgraded `flac_enc.sv` with a Pass-2B **LPC-12** evaluator using Cyclone V DSP blocks (`22 DSPs`): 6-stage pipelined Welch window + 13-lag autocorrelation (`R[0..12]`), pipelined Q24 Levinson-Durbin solver (`orders 1..12` with `2^-18` ridge regularization and AIC/MDL order selection), RFC 9639 Subset-safe quantization (`12-bit` for 16-bit channels, `11-bit` for 17-bit Side -> strictly `<= 32-bit` math), shared 12-tap pipelined DSP FIR residual scan, and exact 8-partition Rice-8 cost comparison (emits LPC only when strictly smaller than FIXED and VERBATIM).
+  - Verified bit-exact in `dr_flac` (`redbook_formants_lpc12` shrinks from `7,544 B / 80.2%` to `6,099 B / 64.8%`, `-19.2%`).
+- **Hybrid FPGA+ARM Mode (`L1..L19`), Unified 6-Mode Compression Picker & Bidirectional Auto-Sync (`sw/src/chd_writer.h`, `sw/src/chd_writer.c`, `sw/src/accel_backend.h`, `sw/src/accel_backend.c`, `sw/src/tui.h`, `sw/src/tui.c`, `sw/src/main.c`, `sw/src/chd_probe.c`, `sw/scripts/chd_converter.sh`, `sw/scripts/chd_ripper.sh`, `sw/tests/test_security.c`)**:
+  - Added **Hybrid (`FPGA+ARM`)**, **Archival (`Hybrid L12`)**, and **Max (`Hybrid L19`)** modes running dual-core ARMv7 NEON `libzstd` at any level `1..19` overlapped with FPGA HW SHA-1, 4× HW CRC-16, and HW FLAC LPC-12.
+  - Expanded MiSTer Core OSD to **32-bit** (`O[24:22]` Compression Mode, `O[29:25]` Zstd Level `1..19`, `CMD_WRITE_OSD` mask `0x3FDF_AEFE`) with bidirectional auto-sync across CLI, TUI, and Core OSD: changing **Compression Mode** auto-updates **Zstd Level** (`Fast->3`, `High->6`, `Ultra->9`, `Archival->12`, `Max->19`, `Hybrid->keep`), while directly adjusting **Zstd Level** auto-switches Compression Mode to **`Hybrid`**.
+  - Added CLI flags `--high`, `--fast`, `--ultra` / `--sdram-chains`, `--hybrid`, `--archival`, `--max`, `--compression <mode>`, `--level 1..19`, plus `chd_probe --require-sdram` / `--require-standard` and `[SDRAM-CHAINS]` capability reporting.
+  - Added `test_v19_comp_modes_and_osd()` in `sw/tests/test_security.c` covering all 6 modes, level auto-sync, 32-bit OSD pack/unpack, and fallback behavior.
 
 ### Security
 

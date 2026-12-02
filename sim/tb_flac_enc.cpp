@@ -238,6 +238,27 @@ int main(int argc, char **argv) {
         ok &= verify_case(dut, "chd_8frame_hunk_2x2352", pcm, 2);
     }
 
+    // 8. Rich multi-harmonic Redbook CD music (LPC-12 showcase: 6 formants 220..6800 Hz + light noise)
+    {
+        std::vector<int16_t> pcm(BLOCK_SAMPLES * 2);
+        uint32_t rng = 0x9E3779B9U;
+        for (int i = 0; i < BLOCK_SAMPLES; i++) {
+            double t = (double)i / 44100.0;
+            rng = rng * 1664525U + 1013904223U;
+            double m = 9000.0 * std::sin(2.0 * M_PI *  261.63 * t)
+                     + 7000.0 * std::sin(2.0 * M_PI * 1046.50 * t)
+                     + 5500.0 * std::sin(2.0 * M_PI * 2349.32 * t)
+                     + 4200.0 * std::sin(2.0 * M_PI * 4186.01 * t)
+                     + 3000.0 * std::sin(2.0 * M_PI * 6592.55 * t);
+            double s = 2200.0 * std::sin(2.0 * M_PI * 1760.00 * t)
+                     + 1600.0 * std::sin(2.0 * M_PI * 3520.00 * t);
+            int16_t n = (int16_t)((int32_t)(int16_t)(rng >> 16) / 64);
+            pcm[i * 2 + 0] = (int16_t)(m + s + n);
+            pcm[i * 2 + 1] = (int16_t)(m - s - n);
+        }
+        ok &= verify_case(dut, "redbook_formants_lpc12", pcm, 1);
+    }
+
     delete dut;
     if (!ok) return 1;
     std::printf("ALL FLAC_ENC VERILATOR + DR_FLAC BIT-EXACT TESTS PASSED!\n");
