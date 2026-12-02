@@ -23,9 +23,11 @@ struct SdramChipModel {
     bool wr_burst_word1 = false;
     int  wr_bank = 0, wr_row = 0, wr_col = 0;
 
-    // CAS=3 Read pipeline (3-stage shift register driven on rising SDRAM_CLK)
-    bool     rd_oe_pipe[3]   = {false, false, false};
-    uint16_t rd_data_pipe[3] = {0, 0, 0};
+    // CAS=3 Read pipeline (up to 4-stage shift register driven on rising SDRAM_CLK;
+    // extra_io_delay=1 models real Cyclone V tCO_clk + tAC + t_in_iob ~ 10.75 ns!)
+    int      extra_io_delay  = 0;
+    bool     rd_oe_pipe[4]   = {false, false, false, false};
+    uint16_t rd_data_pipe[4] = {0, 0, 0, 0};
     bool     rd_burst_word1  = false;
     int      rd_bank = 0, rd_row = 0, rd_col = 0;
 
@@ -35,13 +37,14 @@ struct SdramChipModel {
 
     SdramChipModel() : mem(4 * 512 * 512, 0) {}
 
-    void reset(bool is_present) {
+    void reset(bool is_present, int io_delay = 0) {
         present = is_present;
+        extra_io_delay = io_delay;
         std::fill(mem.begin(), mem.end(), 0);
         for (int b = 0; b < 4; b++) active_row[b] = -1;
         wr_burst_word1 = false;
         rd_burst_word1 = false;
-        for (int i = 0; i < 3; i++) { rd_oe_pipe[i] = false; rd_data_pipe[i] = 0; }
+        for (int i = 0; i < 4; i++) { rd_oe_pipe[i] = false; rd_data_pipe[i] = 0; }
         cur_oe = false;
         cur_data = 0xFFFF;
     }
@@ -58,9 +61,12 @@ struct SdramChipModel {
             return;
         }
 
-        // Advance CAS=3 read pipeline (data driven after this rising edge = tAC)
-        cur_oe   = rd_oe_pipe[2];
-        cur_data = rd_data_pipe[2];
+        // Advance CAS=3 read pipeline (extra_io_delay=1 shifts eye by +10 ns for real Cyclone V silicon)
+        int tap = (extra_io_delay > 0) ? 3 : 2;
+        cur_oe   = rd_oe_pipe[tap];
+        cur_data = rd_data_pipe[tap];
+        rd_oe_pipe[3]   = rd_oe_pipe[2];
+        rd_data_pipe[3] = rd_data_pipe[2];
         rd_oe_pipe[2]   = rd_oe_pipe[1];
         rd_data_pipe[2] = rd_data_pipe[1];
         rd_oe_pipe[1]   = rd_oe_pipe[0];
@@ -235,9 +241,25 @@ int main(int argc, char **argv) {
     std::printf("[PASS] Bare-board (no SDRAM) BIST detection: init_done=1 sdram_ok=0 sdram_ready=0 (%d cyc)\n", wait);
 
     // -------------------------------------------------------------------------
-    // Test 2: Populated 16-bit SDR SDRAM -> BIST pass + 64K x 16-deep Zstd!
+    // Test 2a: Real Cyclone V silicon I/O round-trip (+10 ns -> tap 5) BIST!
     // -------------------------------------------------------------------------
-    sdram.reset(true);
+    sdram.reset(true, 1);
+    dut->reset = 1;
+    for (int i = 0; i < 6; i++) tick(dut, sdram);
+    dut->reset = 0;
+    wait = 0;
+    while (!dut->sdram_ready && wait < 5000) { tick(dut, sdram); wait++; }
+    if (!dut->init_done || !dut->sdram_ok || !dut->sdram_ready) {
+        std::fprintf(stderr, "[FAIL] Silicon-delay (+10ns) SDRAM BIST: init_done=%d sdram_ok=%d sdram_ready=%d\n",
+                     dut->init_done, dut->sdram_ok, dut->sdram_ready);
+        return 1;
+    }
+    std::printf("[PASS] Real-silicon (+10ns I/O) SDRAM BIST & Ready: init_done=1 sdram_ok=1 sdram_ready=1 (%d cyc)\n", wait);
+
+    // -------------------------------------------------------------------------
+    // Test 2b: Ideal 0-ns SDR SDRAM (auto-calibrates tap 5->4) + 64K x 16-deep Zstd!
+    // -------------------------------------------------------------------------
+    sdram.reset(true, 0);
     dut->reset = 1;
     for (int i = 0; i < 6; i++) tick(dut, sdram);
     dut->reset = 0;

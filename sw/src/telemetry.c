@@ -32,6 +32,7 @@ void telemetry_add(chd_telemetry_t *dst, const chd_telemetry_t *src) {
 	dst->disk_write_bg_ns += src->disk_write_bg_ns;
 	dst->disk_sync_ns     += src->disk_sync_ns;
 	dst->verify_ns        += src->verify_ns;
+	dst->is_extract       |= src->is_extract;
 	dst->raw_bytes_in  += src->raw_bytes_in;
 	dst->chd_bytes_out += src->chd_bytes_out;
 	dst->total_hunks   += src->total_hunks;
@@ -147,7 +148,7 @@ void telemetry_print_report(FILE *out, const char *title, const chd_telemetry_t 
 	double out_mb    = (double)t->chd_bytes_out / (1024.0 * 1024.0);
 	double ratio     = (t->raw_bytes_in > 0) ? (100.0 * (double)t->chd_bytes_out / (double)t->raw_bytes_in) : 0.0;
 	double conv_s    = (double)conv_ns / 1e9;
-	double speed_mbs = (conv_s > 0.0) ? (in_mb / conv_s) : 0.0;
+	double speed_mbs = (conv_s > 0.0) ? ((t->is_extract ? out_mb : in_mb) / conv_s) : 0.0;
 
 	double dom_pct = 0.0;
 	const char *dom = telemetry_bottleneck_label(t, &dom_pct);
@@ -155,12 +156,22 @@ void telemetry_print_report(FILE *out, const char *title, const chd_telemetry_t 
 	fprintf(out, "--------------------------------------------------------------------\n");
 	fprintf(out, "  Telemetry: %.55s\n", title);
 	fprintf(out, "--------------------------------------------------------------------\n");
-	fprintf(out, "  Size         : %.2f MiB -> %.2f MiB (%.1f%% of raw)\n", in_mb, out_mb, ratio);
+	if (t->is_extract) {
+		fprintf(out, "  Size         : %.2f MiB (.chd) -> %.2f MiB (extracted, %.1f%%)\n", in_mb, out_mb, ratio);
+	} else {
+		fprintf(out, "  Size         : %.2f MiB -> %.2f MiB (%.1f%% of raw)\n", in_mb, out_mb, ratio);
+	}
 	fprintf(out, "  Hunks        : %u total (cdzs=%u, cdfl=%u, self=%u, raw=%u)\n",
 	        t->total_hunks, t->hunks_cdzs, t->hunks_cdfl, t->hunks_self, t->hunks_none);
-	fprintf(out, "  Throughput   : %.2f MiB/s (conv %.1fs, ver %.1fs, wall %.1fs)\n",
-	        speed_mbs, conv_s, (double)t->verify_ns / 1e9, wall_s);
-	fprintf(out, "  Bottleneck   : %s (%.1f%% of conversion time)\n", dom, dom_pct);
+	if (t->is_extract) {
+		fprintf(out, "  Throughput   : %.2f MiB/s out (extract %.1fs, wall %.1fs)\n",
+		        speed_mbs, conv_s, wall_s);
+		fprintf(out, "  Bottleneck   : %s (%.1f%% of extraction time)\n", dom, dom_pct);
+	} else {
+		fprintf(out, "  Throughput   : %.2f MiB/s (conv %.1fs, ver %.1fs, wall %.1fs)\n",
+		        speed_mbs, conv_s, (double)t->verify_ns / 1e9, wall_s);
+		fprintf(out, "  Bottleneck   : %s (%.1f%% of conversion time)\n", dom, dom_pct);
+	}
 	fprintf(out, "  Breakdown    :\n");
 	if (t->disk_read_bg_ns > 0) {
 		double rbg_s = (double)t->disk_read_bg_ns / 1e9;
@@ -180,7 +191,9 @@ void telemetry_print_report(FILE *out, const char *title, const chd_telemetry_t 
 	} else {
 		fprintf(out, "    Disk Write : %6.2fs (%5.1f%%)\n", (double)t->disk_write_ns / 1e9, 100.0 * (double)t->disk_write_ns / (double)conv_ns);
 	}
-	fprintf(out, "    ARM Zstd   : %6.2fs (%5.1f%%)\n", (double)t->zstd_arm_ns   / 1e9, 100.0 * (double)t->zstd_arm_ns   / (double)conv_ns);
+	fprintf(out, "    %-10s : %6.2fs (%5.1f%%)\n",
+	        t->is_extract ? "ARM Decode" : "ARM Zstd",
+	        (double)t->zstd_arm_ns / 1e9, 100.0 * (double)t->zstd_arm_ns / (double)conv_ns);
 	fprintf(out, "    ARM FLAC   : %6.2fs (%5.1f%%)\n", (double)t->flac_arm_ns   / 1e9, 100.0 * (double)t->flac_arm_ns   / (double)conv_ns);
 	fprintf(out, "    ARM SHA-1  : %6.2fs (%5.1f%%)\n", (double)t->sha1_arm_ns   / 1e9, 100.0 * (double)t->sha1_arm_ns   / (double)conv_ns);
 	fprintf(out, "    ARM ECC    : %6.2fs (%5.1f%%)\n", (double)t->prep_ecc_ns   / 1e9, 100.0 * (double)t->prep_ecc_ns   / (double)conv_ns);

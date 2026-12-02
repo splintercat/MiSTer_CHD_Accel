@@ -503,20 +503,36 @@ static void test_chd_extract_roundtrip_and_safety(const char *tmp) {
 	                       mix_chd, sizeof(mix_chd), err, sizeof(err)) == CONVERT_OK,
 	      "convert mixed Mode2+ECC+FLAC disc to CHD");
 
-	// Extract 1a: Single BIN+CUE
+	// Extract 1a: Single BIN+CUE directly into the same folder as the .chd file
 	chd_extract_opts_t eopts;
 	memset(&eopts, 0, sizeof(eopts));
 	eopts.format    = EXTRACT_FMT_CUE_SINGLE;
 	eopts.overwrite = 0;
 	char out_pri[CUE_PATH_MAX] = {0};
 	chd_extract_fmt_t act_fmt = EXTRACT_FMT_ISO;
+	// Original mix_disc.cue/.bin are still in dir_mix -> overwrite=0 must skip!
+	CHECK(chd_extract_disc(mix_chd, &eopts, &accel, &telem, NULL, NULL,
+	                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_SKIPPED_EXISTS,
+	      "in-place extract must skip when original .cue/.bin already exist and overwrite=0");
+	REQUIRE(unlink(mix_cue) == 0);
+	REQUIRE(unlink(mix_bin) == 0);
+
 	CHECK(chd_extract_disc(mix_chd, &eopts, &accel, &telem, NULL, NULL,
 	                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_OK,
-	      "extract mixed CHD to single BIN+CUE");
+	      "extract mixed CHD in-place to single BIN+CUE");
 	CHECK(act_fmt == EXTRACT_FMT_CUE_SINGLE, "single BIN+CUE format preserved");
+	CHECK(strcmp(out_pri, mix_cue) == 0,
+	      "in-place extraction must write .cue directly into the .chd folder (no nested subfolder)");
+	{
+		struct stat sub_st;
+		char nested_sub[640];
+		snprintf(nested_sub, sizeof(nested_sub), "%s/mix_disc", dir_mix);
+		CHECK(stat(nested_sub, &sub_st) != 0,
+		      "in-place extraction must not create a nested per-disc subfolder");
+	}
 
 	char ext_bin_p[640];
-	snprintf(ext_bin_p, sizeof(ext_bin_p), "%s/mix_disc/mix_disc.bin", dir_mix);
+	snprintf(ext_bin_p, sizeof(ext_bin_p), "%s/mix_disc.bin", dir_mix);
 	size_t ext_len = 0;
 	uint8_t *ext_buf = read_entire_file(ext_bin_p, &ext_len);
 	CHECK(ext_buf != NULL && ext_len == (size_t)tot_f * 2352U &&
@@ -529,7 +545,7 @@ static void test_chd_extract_roundtrip_and_safety(const char *tmp) {
 	                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_SKIPPED_EXISTS,
 	      "extract must skip existing output when overwrite=0");
 
-	// Extract 1b: Split per-track BIN+CUE (Redump style)
+	// Extract 1b: Split per-track BIN+CUE (Redump style) in-place alongside .chd
 	eopts.format    = EXTRACT_FMT_CUE_SPLIT;
 	eopts.overwrite = 1;
 	CHECK(chd_extract_disc(mix_chd, &eopts, &accel, &telem, NULL, NULL,
@@ -539,7 +555,7 @@ static void test_chd_extract_roundtrip_and_safety(const char *tmp) {
 	size_t off = 0;
 	for (int t = 0; t < 3; t++) {
 		char tp[640];
-		snprintf(tp, sizeof(tp), "%s/mix_disc/mix_disc (Track %02d).bin", dir_mix, t + 1);
+		snprintf(tp, sizeof(tp), "%s/mix_disc (Track %02d).bin", dir_mix, t + 1);
 		size_t tl = 0;
 		uint8_t *tb = read_entire_file(tp, &tl);
 		CHECK(tb != NULL && tl == (size_t)tf[t] * 2352U &&
@@ -596,7 +612,7 @@ static void test_chd_extract_roundtrip_and_safety(const char *tmp) {
 	                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_ERROR,
 	      "chd_extract_disc must reject symlinked .chd");
 
-	// 2b. Mid-extraction cancel: removes .tmp.* + empty folder + keeps source .chd even with delete_chd=1!
+	// 2b. Mid-extraction cancel: removes .tmp.*, preserves parent folder & source .chd even with delete_chd=1!
 	test_cancel_state_t ecs = { 0, 1 };
 	eopts.format          = EXTRACT_FMT_ISO;
 	eopts.overwrite       = 1;
@@ -604,13 +620,15 @@ static void test_chd_extract_roundtrip_and_safety(const char *tmp) {
 	eopts.cancel_cb       = test_cancel_after_n;
 	eopts.cancel_userdata = &ecs;
 	struct stat st;
-	char iso_out_dir[640];
-	snprintf(iso_out_dir, sizeof(iso_out_dir), "%s/data_only", dir_iso);
+	char iso_out_file[640];
+	snprintf(iso_out_file, sizeof(iso_out_file), "%s/data_only.iso", dir_iso);
 	CHECK(chd_extract_disc(iso_chd, &eopts, &accel, &telem, NULL, NULL,
 	                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_CANCELLED,
 	      "mid-extraction cancel must return EXTRACT_CANCELLED");
-	CHECK(stat(iso_out_dir, &st) != 0,
-	      "mid-extraction cancel must remove newly created empty output folder");
+	CHECK(stat(iso_out_file, &st) != 0,
+	      "mid-extraction cancel must not leave partial final .iso output");
+	CHECK(stat(dir_iso, &st) == 0 && S_ISDIR(st.st_mode),
+	      "mid-extraction cancel must keep parent .chd directory intact");
 	CHECK(count_any_tmp_files(dir_iso) == 0,
 	      "mid-extraction cancel must leave zero .tmp.* files");
 	CHECK(stat(iso_chd, &st) == 0,
@@ -665,7 +683,7 @@ static void test_chd_extract_roundtrip_and_safety(const char *tmp) {
 	// 2f. Pre-existing .bin overwrite protection when overwrite == 0 (even if .cue is absent!)
 	{
 		char mix_cue_out[640];
-		snprintf(mix_cue_out, sizeof(mix_cue_out), "%s/mix_disc/mix_disc.cue", dir_mix);
+		snprintf(mix_cue_out, sizeof(mix_cue_out), "%s/mix_disc.cue", dir_mix);
 		REQUIRE(unlink(mix_cue_out) == 0);
 		// Put a sentinel string into mix_disc.bin so we can verify it is not clobbered
 		const char *sentinel = "KEEP_EXISTING_BIN_SENTINEL";
@@ -704,7 +722,7 @@ static void test_chd_extract_roundtrip_and_safety(const char *tmp) {
 		                       out_pri, sizeof(out_pri), &act_fmt, err, sizeof(err)) == EXTRACT_OK,
 		      "extraction of .chd with leading dot and FAT-illegal chars must succeed via sanitization");
 		char expected_cue[640];
-		snprintf(expected_cue, sizeof(expected_cue), "%s/Bad_Name_Test/Bad_Name_Test.cue", dir_san);
+		snprintf(expected_cue, sizeof(expected_cue), "%s/Bad_Name_Test.cue", dir_san);
 		CHECK(strcmp(out_pri, expected_cue) == 0,
 		      "sanitized extraction path must strip leading dot and replace : and ? with _");
 		CHECK(stat(expected_cue, &st) == 0,

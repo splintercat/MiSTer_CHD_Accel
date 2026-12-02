@@ -433,6 +433,12 @@ int accel_reload_bitstream(accel_backend_t *b, int want_sdram,
 		}
 		return -1;
 	}
+	// Clear stale MAGIC_CHDZ before triggering load_core so we never mistake the
+	// previous core's live mailbox for the newly loaded bitstream!
+	volatile uint64_t *w = (volatile uint64_t *)(void *)b->ddr_map;
+	w[0] = 0ULL;
+	__sync_synchronize();
+
 	char cmd[256];
 	int clen = snprintf(cmd, sizeof(cmd), "load_core %s\n", rbf_path);
 	ssize_t wr = write(cfd, cmd, (size_t)clen);
@@ -442,13 +448,12 @@ int accel_reload_bitstream(accel_backend_t *b, int want_sdram,
 		return -1;
 	}
 
-	// Wait for FPGA reconfiguration + SDRAM boot BIST (~0.4..3.5s)
-	volatile uint64_t *w = (volatile uint64_t *)(void *)b->ddr_map;
+	// Wait for FPGA reconfiguration + SDRAM boot BIST + 26 ms head clear (~0.4..5.0s)
 	int saved_force_sw = b->force_sw;
 	int saved_hybrid   = b->hybrid_mode;
-	usleep(350000);
+	usleep(450000);
 	int ready = 0;
-	for (int tries = 0; tries < 40; tries++) {
+	for (int tries = 0; tries < 50; tries++) {
 		__sync_synchronize();
 		uint64_t ident = w[0];
 		if ((uint32_t)(ident & 0xFFFFFFFFU) == MAGIC_CHDZ) {
@@ -458,21 +463,18 @@ int accel_reload_bitstream(accel_backend_t *b, int want_sdram,
 			uint64_t hb1 = w[1];
 			if (hb1 > hb0) {
 				uint8_t flags = (uint8_t)((ident >> 32) & 0xFFU);
-				// Confirm transition completed (or wait if still seeing old flags on first few polls)
-				if (tries >= 3 || (((flags & CAPS_SDRAM_CHAINS) != 0) == (want_sdram != 0))) {
-					b->fpga_flags   = flags;
-					b->fpga_lanes   = (uint8_t)((ident >> 40) & 0xFFU);
-					b->fpga_ver_min = (uint8_t)((ident >> 48) & 0xFFU);
-					b->fpga_ver_maj = (uint8_t)((ident >> 56) & 0xFFU);
-					b->cmd_seq      = (uint32_t)(w[4] >> 32);
-					b->last_hb      = hb1;
-					b->fpga_has_video = (flags & CAPS_HDMI_TEXT) ? 1 : 0;
-					ready = 1;
-					break;
-				}
+				b->fpga_flags   = flags;
+				b->fpga_lanes   = (uint8_t)((ident >> 40) & 0xFFU);
+				b->fpga_ver_min = (uint8_t)((ident >> 48) & 0xFFU);
+				b->fpga_ver_maj = (uint8_t)((ident >> 56) & 0xFFU);
+				b->cmd_seq      = (uint32_t)(w[4] >> 32);
+				b->last_hb      = hb1;
+				b->fpga_has_video = (flags & CAPS_HDMI_TEXT) ? 1 : 0;
+				ready = 1;
+				break;
 			}
 		}
-		usleep(120000);
+		usleep(100000);
 	}
 	if (!ready) {
 		if (msg_out && msg_sz > 0) snprintf(msg_out, msg_sz, "Timed out waiting for %s", rbf_path);
@@ -491,11 +493,13 @@ int accel_reload_bitstream(accel_backend_t *b, int want_sdram,
 		}
 		int rfd = open(MISTER_CMD_FIFO, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
 		if (rfd >= 0) {
+			w[0] = 0ULL;
+			__sync_synchronize();
 			int rlen = snprintf(cmd, sizeof(cmd), "load_core %s\n", ACCEL_STD_RBF_PATH);
 			if (write(rfd, cmd, (size_t)rlen) > 0) { /* best-effort */ }
 			close(rfd);
 			usleep(500000);
-			for (int t = 0; t < 25; t++) {
+			for (int t = 0; t < 40; t++) {
 				__sync_synchronize();
 				uint64_t ident = w[0];
 				if ((uint32_t)(ident & 0xFFFFFFFFU) == MAGIC_CHDZ) {

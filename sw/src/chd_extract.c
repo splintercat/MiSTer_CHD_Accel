@@ -2213,18 +2213,13 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 	}
 	if (actual_fmt_out) *actual_fmt_out = eff_fmt;
 
-	// Build per-disc sibling output folder: `<chd_dir>/<disc_name>/`
-	char out_dir[CUE_PATH_MAX];
-	if (safe_join_path(chd_dir, disc_name, out_dir, sizeof(out_dir)) != 0) {
-		snprintf(errbuf, errlen, "Output folder path exceeds limit");
-		fast_chd_close(&fc);
-		return EXTRACT_ERROR;
-	}
-
+	// Output directly into the same folder as the .chd file (mirrors compression placement)
+	char pri_rel[300];
 	char primary_final[CUE_PATH_MAX];
-	int pn = snprintf(primary_final, sizeof(primary_final), "%s/%s.%s",
-	                  out_dir, disc_name, (eff_fmt == EXTRACT_FMT_ISO) ? "iso" : "cue");
-	if (pn < 0 || (size_t)pn >= sizeof(primary_final)) {
+	int pn = snprintf(pri_rel, sizeof(pri_rel), "%s.%s",
+	                  disc_name, (eff_fmt == EXTRACT_FMT_ISO) ? "iso" : "cue");
+	if (pn < 0 || (size_t)pn >= sizeof(pri_rel) ||
+	    safe_join_path(chd_dir, pri_rel, primary_final, sizeof(primary_final)) != 0) {
 		snprintf(errbuf, errlen, "Output file path exceeds limit");
 		fast_chd_close(&fc);
 		return EXTRACT_ERROR;
@@ -2242,7 +2237,6 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 	int  created_files               = 0;
 	int  committed_files             = 0;
 	int  cue_tmp_created             = 0;
-	int  created_out_dir             = 0;
 
 	ext_writer_t ew;
 	int ew_alloc_ok = 0;
@@ -2266,13 +2260,13 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 			rn = snprintf(bin_rel[f], 300, "%s.bin", disc_name);
 		}
 		if (rn < 0 || rn >= 300 ||
-		    safe_join_path(out_dir, bin_rel[f], data_final[f], CUE_PATH_MAX) != 0) {
+		    safe_join_path(chd_dir, bin_rel[f], data_final[f], CUE_PATH_MAX) != 0) {
 			snprintf(errbuf, errlen, "Output data filename exceeds path limit");
 			goto cleanup;
 		}
 	}
 
-	// Overwrite check on primary output AND all data files before creating directories or temp files
+	// Overwrite check on primary output AND all data files before creating temp files
 	if (!opts->overwrite) {
 		struct stat pst;
 		if (lstat(primary_final, &pst) == 0) {
@@ -2287,22 +2281,8 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 		}
 	}
 
-	// Create per-disc sibling folder if needed
-	{
-		struct stat dst_st;
-		if (lstat(out_dir, &dst_st) != 0) {
-			if (mkdir(out_dir, 0755) != 0 && errno != EEXIST) {
-				snprintf(errbuf, errlen, "Cannot create folder '%s': %s", out_dir, strerror(errno));
-				goto cleanup;
-			}
-			created_out_dir = 1;
-		} else if (!S_ISDIR(dst_st.st_mode)) {
-			snprintf(errbuf, errlen, "Output folder path '%s' exists and is not a directory", out_dir);
-			goto cleanup;
-		}
-	}
-
-	telem_out->raw_bytes_in = hdr->logicalbytes;
+	telem_out->is_extract   = 1;
+	telem_out->raw_bytes_in = fc.file_size;
 	telem_out->total_hunks  = hdr->hunkcount;
 
 	if (ext_writer_alloc(&ew) != 0) {
@@ -2636,14 +2616,35 @@ chd_extract_result_t chd_extract_disc(const char *chd_path,
 		cue_tmp[0] = '\0';
 		cue_tmp_created = 0;
 	}
-	fsync_dir_path(out_dir);
+	fsync_dir_path(chd_dir);
 
 	// Update final telemetry (lock-safe read before closing CHD reader thread)
+	telem_out->is_extract       = 1;
+	telem_out->raw_bytes_in     = fc.file_size;
 	telem_out->disk_read_ns     = fc.disk_read_ns;
 	telem_out->disk_read_bg_ns  = fast_chd_get_bg_read_ns(&fc);
 	telem_out->zstd_arm_ns      = fc.arm_decode_ns;
 	telem_out->chd_bytes_out    = total_written;
-	telem_out->hunks_cdzs       = hdr->hunkcount;
+	telem_out->hunks_cdzs       = 0;
+	telem_out->hunks_cdfl       = 0;
+	telem_out->hunks_self       = 0;
+	telem_out->hunks_none       = 0;
+	if (hdr->version == 5 && hdr->rawmap != NULL && hdr->mapentrybytes == 12) {
+		for (uint32_t hi = 0; hi < hdr->hunkcount; hi++) {
+			uint8_t ctype = hdr->rawmap[(size_t)hi * 12U];
+			if (ctype < 4U) {
+				uint32_t codec = hdr->compression[ctype];
+				if (codec == CHD_CODEC_CD_FLAC) telem_out->hunks_cdfl++;
+				else                            telem_out->hunks_cdzs++;
+			} else if (ctype == 5U /* COMPRESSION_SELF */) {
+				telem_out->hunks_self++;
+			} else {
+				telem_out->hunks_none++;
+			}
+		}
+	} else {
+		telem_out->hunks_cdzs = hdr->hunkcount;
+	}
 	telem_out->end_ns           = telemetry_now_ns();
 
 	if (progress_cb) {
@@ -2694,13 +2695,8 @@ cleanup:
 	if (cue_tmp_created && cue_tmp[0] != '\0') {
 		unlink(cue_tmp);
 	}
-	if (created_files > 0 || cue_tmp_created || created_out_dir) {
-		fsync_dir_path(out_dir);
-	}
-	if (created_out_dir) {
-		if (rmdir(out_dir) == 0) {
-			fsync_dir_path(chd_dir);
-		}
+	if (created_files > 0 || cue_tmp_created) {
+		fsync_dir_path(chd_dir);
 	}
 	free(vbuf[0]);
 	free(vbuf[1]);

@@ -144,15 +144,15 @@ When the user enables **"Delete originals on success"**, data safety is paramoun
 - Walk the selected directory recursively (depth-first, sorted alphabetically, capped at `CUE_MAX_SCAN_DEPTH = 32`, skipping symlinks).
 - For **conversion**, match `*.cue` and `*.iso` (case-insensitive, since FAT32/exFAT on MiSTer is case-insensitive); for **extraction**, match `*.chd` (case-insensitive).
 - Deduplicate referenced `.bin` tracks so multi-track Redbook dumps (`Game (Track 01).bin`, `Game (Track 02).bin`, ...) are treated as a single disc job.
-- Conversion writes `<disc_name>.chd` alongside the original `.cue`/`.iso` (optical ripping supports MiSTer drive priority, `--drive`, and `--dest` placement; extraction writes into a sibling `<chd_dir>/<disc_name>/` folder).
+- Conversion writes `<disc_name>.chd` alongside the original `.cue`/`.iso`, and extraction symmetrically writes `<disc_name>.cue`/`.bin`/`.iso` directly alongside the `.chd` file (optical ripping supports MiSTer drive priority, `--drive`, and `--dest` placement).
 
 ---
 
 ## 8. CHD Extraction Output Naming & Sanitization
 
-When extracting `.chd` archives (`--extract`, TUI Extractor page, or Core OSD `P3`), outputs are placed in a sibling per-disc folder `<chd_dir>/<sanitized_disc_name>/`:
+When extracting `.chd` archives (`--extract`, TUI Extractor page, or Core OSD `P3`), outputs are placed directly in the same folder as the `.chd` file (`<chd_dir>/<sanitized_disc_name>.cue`/`.bin`/`.iso`):
 
-- **Expected filename sanitization:** To stay compatible with MiSTer FAT32/exFAT filesystems and prevent hidden directories or invalid `.cue` `FILE "..."` directives, `<disc_name>` is automatically sanitized:
-  - Leading and trailing dots (`.`) are stripped (e.g., `.Hidden.chd` becomes `Hidden/`).
+- **Expected filename sanitization:** To stay compatible with MiSTer FAT32/exFAT filesystems and prevent hidden files or invalid `.cue` `FILE "..."` directives, `<disc_name>` is automatically sanitized:
+  - Leading and trailing dots (`.`) are stripped (e.g., `.Hidden.chd` extracts as `Hidden.cue` + `Hidden.bin`).
   - Control characters (`< 0x20`), path separators (`/`, `\`), double quotes (`"`), and FAT/exFAT illegal characters (`:`, `*`, `?`, `<`, `>`, `|`) are replaced with `_`.
 - **Overwrite safety:** When `--overwrite` is not set, extraction skips the disc if **either** the primary `.cue`/`.iso` file **or** any target `.bin` data file already exists, and uses atomic non-clobbering commits (`link()`+`unlink()` on POSIX filesystems, with `lstat()`+`rename()` fallback on FAT/exFAT).

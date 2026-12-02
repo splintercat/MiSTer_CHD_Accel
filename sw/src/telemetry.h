@@ -28,8 +28,9 @@ typedef struct {
 	uint64_t verify_ns;
 
 	// Byte / hunk counters
-	uint64_t raw_bytes_in;
-	uint64_t chd_bytes_out;
+	int      is_extract;       // 0 = compression (raw -> .chd), 1 = extraction (.chd -> .bin/.iso)
+	uint64_t raw_bytes_in;     // Compression: raw disc bytes | Extraction: input .chd file bytes
+	uint64_t chd_bytes_out;    // Compression: output .chd bytes | Extraction: extracted output bytes
 	uint32_t total_hunks;
 	uint32_t hunks_done;
 	uint32_t hunks_cdzs;

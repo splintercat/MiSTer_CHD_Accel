@@ -169,11 +169,11 @@ Actual post-fit results on **`5CSEBA6U23I7`** (MiSTer `sys/` shell + `chd_accel_
 
 | Resource | `chd_accel.rbf` (Standard, No SDRAM) | `chd_accel_sdram.rbf` (SDRAM Ultra) | Available (`5CSEBA6U23I7`) |
 | :--- | :---: | :---: | :---: |
-| **Logic (ALMs)** | **40,094 (96%)** | **40,189 (96%)** | 41,910 |
+| **Logic (ALMs)** | **40,094 (96%)** | **41,155 (98%)** | 41,910 |
 | **Embedded RAM (M10K Blocks)** | **488 (88%)** | **456 (82%)** | 553 |
 | **DSP Blocks** | **65 (58%)** | **65 (58%)** | 112 |
-| **`h2f_user0_clk` (100 MHz)** | **+0.239 ns** (`102.45 MHz`, `TNS = 0.000`) | **+0.068 ns** (`100.68 MHz`, `TNS = 0.000`) | 100.00 MHz target |
-| **`pll_hdmi` (HDMI Scaler)** | **+0.333 ns** (`TNS = 0.000`) | **+0.204 ns** (`TNS = 0.000`) | Timing-clean |
+| **`h2f_user0_clk` (100 MHz)** | **+0.239 ns** (`102.45 MHz`, `TNS = 0.000`) | **+0.143 ns** (`101.45 MHz`, `TNS = 0.000`) | 100.00 MHz target |
+| **`pll_hdmi` (HDMI Scaler)** | **+0.333 ns** (`TNS = 0.000`) | **+0.239 ns** (`TNS = 0.000`) | Timing-clean |
 
 ### 5.4 Memory Architecture Split: HPS DDR3 vs. Optional FPGA SDRAM
 

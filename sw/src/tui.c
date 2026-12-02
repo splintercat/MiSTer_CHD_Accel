@@ -2207,7 +2207,7 @@ static int run_page_extract(input_ctx_t *in, chd_app_config_t *cfg,
 			else          tui_printf("   %s  %-62.62s\033[0m\n", color, labels[i]);
 		}
 		tui_printf("--------------------------------------------------------------------\n");
-		tui_printf("  Extracts to <chd_dir>/<disc_name>/ (ISO auto-falls back on audio).\n");
+		tui_printf("  Extracts alongside each .chd (ISO auto-falls back on audio).\n");
 		tui_flush();
 
 		nav_key_t k = tui_wait_event(in, cfg, accel, &need_rescan, 1);

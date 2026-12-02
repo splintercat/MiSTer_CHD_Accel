@@ -28,7 +28,7 @@ If you downloaded a prebuilt `mister-chd-accel-v*.zip` release archive (no Docke
 | **Target Hardware** | **SuperStationᵒⁿᵉ + SuperDock** (Cyclone V SE `5CSEBA6U23I7`, 1 GB HPS DDR3, HDMI + ADV7125 analog video, USB SSD + optical drive); compatible with **any DE10-Nano / MiSTer Pi** — **no external SDRAM module is required** (`chd_accel.rbf` uses only on-chip M10K BRAM + HPS DDR3), while systems with 32/64/128 MB SDRAM can optionally enable **`Ultra (SDRAM)`** (`chd_accel_sdram.rbf`, auto-loaded with hardware BIST fallback) |
 | **Launch & UI** | Dual Cyclone V bitstreams (**`chd_accel.rbf`** standard + **`chd_accel_sdram.rbf`** optional SDRAM Ultra, auto-switched as needed) + **single ARM binary** powering: (1) MiSTer Scripts `chd_converter.sh` & `chd_ripper.sh` with native 80×30 FPGA HDMI/CRT TUI (Home, Ripper, Batch Converter, **CHD Extractor**), (2) direct `_Utility -> chd_accel` launch via optional `chd_watcher.sh` with 32-bit Core OSD **P1 (Rip)**, **P2 (Convert)**, & **P3 (Extract CHD)** sub-menus, and (3) SSH `--cli` / `--rip` / `--extract` modes (auto-restores `menu.rbf` on exit) |
 | **FPGA Acceleration** | 4 parallel **Zstd** compression lanes with **Custom/RLE FSE sequences + Huffman literals + 2-step lazy matching + backward match extension** (plus optional **64K × 16-deep SDRAM hash chains** in `chd_accel_sdram.rbf`), **DSP-accelerated FLAC LPC-12 (`cdfl`)** encoder, and streaming **SHA-1 + 4× CRC-16** engine over 64-bit DDR3 burst DMA; unified 6-mode compression (**Fast**, **High**, **Ultra SDRAM**, **Hybrid L1–L19**, **Archival L12**, **Max L19**) plus `--sw` fallback |
-| **CHD Extraction** | Fast dual-core ARM NEON + FPGA HW SHA-1/CRC-16 CHD v3–v5 extractor (`--extract` / TUI / Core OSD P3) supporting all codecs (`cdzs`/`cdfl`/`cdzl`/`cdlz`/etc.) into per-disc sibling folders (`<dir>/<disc>/`) as **single `.bin`+`.cue`** (default), **split Redump per-track `.bin`+`.cue`**, or **2048B `.iso`** (auto-fallback to `.bin`+`.cue` on multi-track/audio), with FAT/exFAT-safe output name sanitization and optional verified `--delete-chd` |
+| **CHD Extraction** | Fast dual-core ARM NEON + FPGA HW SHA-1/CRC-16 CHD v3–v5 extractor (`--extract` / TUI / Core OSD P3) supporting all codecs (`cdzs`/`cdfl`/`cdzl`/`cdlz`/etc.) directly into the same folder as each `.chd` file (mirroring compression) as **single `.bin`+`.cue`** (default), **split Redump per-track `.bin`+`.cue`**, or **2048B `.iso`** (auto-fallback to `.bin`+`.cue` on multi-track/audio), with FAT/exFAT-safe output name sanitization and optional verified `--delete-chd` |
 | **CHD Codec Pipeline** | `cdzs` (CD Zstd) for data tracks; hardware-accelerated **FLAC (`cdfl`)** or **Zstd (`cdzs`)** for Redbook CD audio tracks (with fast reusable ARM `libFLAC` fallback) |
 | **SuperDock Ripping** | Direct `/dev/sr0` → FPGA → `.chd` streaming (no temp `.bin`), console auto-ID (PSX, Saturn, MegaCD, TGFX16-CD, NeoGeo-CD, 3DO, CD-i) + Audio CD metadata (CD-Text, MusicBrainz DiscID/TOC, GnuDB → `AudioCD/Artist - Album`), online Redump lookup + local cache, per-game subfolder placement |
 | **Safe Deletion** | Optional deletion of `.cue`/`.bin`/`.iso` files **only after** atomic write + full read-back CHD verification passes |
@@ -154,10 +154,14 @@ Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches 
 # Batch convert and delete originals after verified CHD creation, plus verify & clean up originals for already-existing CHDs
 /media/fat/Scripts/chd_converter.sh --cli /media/usb0/games/PSX --delete --delete-existing
 
-# Extract .chd archive(s) into per-disc sibling folders (<chd_dir>/<disc_name>/) with FPGA HW SHA-1/CRC-16 verify
+# Extract .chd archive(s) directly alongside each .chd file with FPGA HW SHA-1/CRC-16 verify
 /media/fat/Scripts/chd_converter.sh --extract /media/usb0/games/PSX/Game.chd                        # Single .bin + .cue (default)
 /media/fat/Scripts/chd_converter.sh --extract /media/usb0/games/PSX --extract-format split          # Redump per-track .bin + .cue
 /media/fat/Scripts/chd_converter.sh --extract /media/usb0/games/PSX --extract-format iso            # 2048B .iso (auto-fallback on audio)
+
+# Non-destructive multi-mode CHD benchmark suite (extracts if needed, runs modes, prints Markdown table, restores original .chd & cleans up)
+/media/fat/Scripts/chd_converter.sh --test "/media/usb0/games/PSX/Armored Core (USA)"                                   # Default: fast,high,ultra,sw
+/media/fat/Scripts/chd_converter.sh --test "/media/usb0/games/PSX/Armored Core (USA)" --test-modes high,ultra,archival  # Custom mode list (fast,high,ultra,hybrid,archival,max,sw,l1..l19)
 /media/fat/Scripts/chd_converter.sh --extract /media/usb0/games/PSX/Game.chd --sw --delete-chd      # Software fallback + delete verified .chd
 
 # Identify an inserted SuperDock optical disc (console, serial, Redump title, destination folder)
@@ -173,10 +177,11 @@ Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches 
 /media/fat/Scripts/chd_ripper.sh --dest /media/usb0/my_rips
 ```
 
-> **Filename Sanitization (Expected Renaming Behavior):** To ensure extracted folders and `.cue`/`.bin`/`.iso` files (as well as ripped `.chd` names) are valid on MiSTer FAT32/exFAT SD cards and USB drives and never create hidden directories or malformed `.cue` entries, characters that are illegal on FAT/exFAT or unsafe in paths/CUE sheets (`:`, `*`, `?`, `<`, `>`, `|`, `"`, `/`, `\`, and ASCII control characters) are automatically replaced with `_`, and leading/trailing dots (`.`) are stripped. For example, `.Game: Part 1?.chd` extracts into `Game_ Part 1_/Game_ Part 1_.cue`.
+> **Filename Sanitization (Expected Renaming Behavior):** To ensure extracted `.cue`/`.bin`/`.iso` files (as well as ripped `.chd` names) are valid on MiSTer FAT32/exFAT SD cards and USB drives and never create hidden files or malformed `.cue` entries, characters that are illegal on FAT/exFAT or unsafe in paths/CUE sheets (`:`, `*`, `?`, `<`, `>`, `|`, `"`, `/`, `\`, and ASCII control characters) are automatically replaced with `_`, and leading/trailing dots (`.`) are stripped. For example, `.Game: Part 1?.chd` extracts alongside it as `Game_ Part 1_.cue` + `Game_ Part 1_.bin`.
 
 ## Documentation Index
 
+- **[Performance & Compression Benchmarks](docs/PERFORMANCE.md)** — Real SuperStationᵒⁿᵉ hardware benchmarks comparing `v1.9 --high` (no SDRAM), `--ultra` (`SDRAM-64K`), Hybrid `--archival`/`--max`, and ARM `--sw` across data-heavy and Redbook CDDA audio-heavy discs.
 - **[System & FPGA Architecture](docs/ARCHITECTURE.md)** — How the Scripts-menu TUI keeps HDMI alive while loading the `.rbf`, HPS-to-FPGA bridge & DDR3 DMA design, Cyclone V LE/BRAM budget, parallel Zstd RTL microarchitecture, and hardware SHA-1 offload.
 - **[CHD v5 & Conversion Pipeline](docs/CHD_SPEC_AND_PIPELINE.md)** — Exact `chdman createcd` compatibility spec, `cdzs` hunk framing, CD sector/subcode layout, FLAC vs Zstd audio handling, and crash-safe source deletion.
 - **[Linux Host Tools (Debian / Ubuntu / Mint)](docs/HOST_TOOLS_LINUX.md)** — Docker setup (including Debian, Ubuntu, and Linux Mint `UBUNTU_CODENAME` instructions), Intel installer retrieval, and optional native tools (`chdman`, GTKWave).

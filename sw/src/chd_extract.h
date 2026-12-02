@@ -57,8 +57,9 @@ int chd_fast_verify_file(const char *chd_path,
                          void *cancel_userdata,
                          char *errbuf, size_t errlen);
 
-// Extract a CHD (v3..v5, all codecs: cdzs/cdfl/cdzl/cdlz/etc.) into a per-disc sibling folder
-// `<chd_dir>/<disc_name>/` as CUE+BIN (single or split) or 2048B ISO (auto-fallback to CUE+BIN).
+// Extract a CHD (v3..v5, all codecs: cdzs/cdfl/cdzl/cdlz/etc.) directly into the same folder
+// as the .chd file (`<chd_dir>/`) as CUE+BIN (single or split) or 2048B ISO (auto-fallback to
+// CUE+BIN), mirroring how compression writes `<disc_name>.chd` alongside source `.cue`/`.iso`.
 // Verifies full rawsha1 (FPGA HW SHA-1+CRC-16 by default, ARM SW fallback with --sw) before
 // atomic rename & optional --delete-chd. Cleans up all .tmp files on cancel or error.
 chd_extract_result_t chd_extract_disc(const char *chd_path,
