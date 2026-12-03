@@ -641,6 +641,8 @@ run_chd_test() {
     # Step 3: Run each requested compression mode
     local step_num=1
     local total_modes="${#modes[@]}"
+    local baseline_mib=""
+    local baseline_label=""
     for m in "${modes[@]}"; do
         echo
         echo ">>> [TEST ${step_num}/${total_modes}] Mode: ${m}"
@@ -695,6 +697,12 @@ run_chd_test() {
                 t_out_disp="${t_out} MiB"
                 if [[ "${orig_chd_bytes}" -gt 0 ]]; then
                     delta="$(awk -v o="${t_out}" -v b="${orig_chd_bytes}" 'BEGIN { d = o - (b / 1048576.0); printf "%+.2f MiB", d }')"
+                elif [[ -z "${baseline_mib}" ]]; then
+                    baseline_mib="${t_out}"
+                    baseline_label="${m}"
+                    delta="baseline"
+                else
+                    delta="$(awk -v o="${t_out}" -v b="${baseline_mib}" 'BEGIN { printf "%+.2f MiB", o - b }')"
                 fi
             fi
             rows+=("${display_mode}|${t_out_disp}|${t_rat}|${delta}|${t_spd}|${t_conv}|${t_ver}|${t_wall}|${t_bn}")
@@ -717,7 +725,9 @@ run_chd_test() {
         echo "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |"
         echo "| **Orig \`.chd\`** | ${orig_mib} MiB | ${orig_rat} | baseline | — | — | — | — | — |"
     else
-        echo "| Mode | Output Size | Ratio | Delta | Speed | Conv | Verify | Wall | Bottleneck |"
+        local delta_hdr="Delta"
+        [[ -n "${baseline_label}" ]] && delta_hdr="vs. ${baseline_label}"
+        echo "| Mode | Output Size | Ratio | ${delta_hdr} | Speed | Conv | Verify | Wall | Bottleneck |"
         echo "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |"
     fi
     for r in "${rows[@]}"; do
