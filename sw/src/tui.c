@@ -320,6 +320,8 @@ typedef enum {
 	NAV_DOWN,
 	NAV_LEFT,
 	NAV_RIGHT,
+	NAV_PGUP,
+	NAV_PGDN,
 	NAV_SELECT,
 	NAV_BACK,
 	NAV_QUIT,
@@ -625,6 +627,12 @@ static nav_key_t input_poll_raw(input_ctx_t *in, int timeout_ms) {
 						if (seq[1] == 'B') return NAV_DOWN;
 						if (seq[1] == 'C') return NAV_RIGHT;
 						if (seq[1] == 'D') return NAV_LEFT;
+						if (seq[1] == '5' || seq[1] == '6') {
+							unsigned char tilde = 0;
+							if (poll(&ep, 1, 25) > 0 && read(STDIN_FILENO, &tilde, 1) == 1 && tilde == '~') {
+								return (seq[1] == '5') ? NAV_PGUP : NAV_PGDN;
+							}
+						}
 					}
 					return NAV_NONE;
 				}
@@ -660,6 +668,10 @@ static nav_key_t input_poll_raw(input_ctx_t *in, int timeout_ms) {
 					case BTN_DPAD_LEFT:  return NAV_LEFT;
 					case KEY_RIGHT:
 					case BTN_DPAD_RIGHT: return NAV_RIGHT;
+					case KEY_PAGEUP:
+					case BTN_TL:         return NAV_PGUP;
+					case KEY_PAGEDOWN:
+					case BTN_TR:         return NAV_PGDN;
 					case BTN_SOUTH:      // PlayStation Cross / Xbox A
 					case BTN_TRIGGER:
 					case KEY_ENTER:
@@ -835,6 +847,22 @@ static int cmp_dir_name(const void *a, const void *b) {
 	return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
+static int browse_folder_push(char ***entries, int *count, int *cap, const char *name) {
+	if (*count >= 8192) return -1;
+	if (*count >= *cap) {
+		int new_cap = (*cap == 0) ? 128 : (*cap * 2);
+		if (new_cap > 8192) new_cap = 8192;
+		char **tmp = (char **)realloc(*entries, (size_t)new_cap * sizeof(char *));
+		if (!tmp) return -1;
+		*entries = tmp;
+		*cap = new_cap;
+	}
+	char *dup = strdup(name);
+	if (!dup) return -1;
+	(*entries)[(*count)++] = dup;
+	return 0;
+}
+
 static int browse_folder(input_ctx_t *in, chd_app_config_t *cfg, accel_backend_t *accel,
                          char *cur_dir, size_t cur_dir_sz) {
 	int sel = 0;
@@ -842,11 +870,12 @@ static int browse_folder(input_ctx_t *in, chd_app_config_t *cfg, accel_backend_t
 	const int max_vis = 14;
 
 	for (;;) {
-		char *entries[512];
+		char **entries = NULL;
 		int count = 0;
-		entries[count++] = strdup("[USE THIS FOLDER]");
+		int cap = 0;
+		(void)browse_folder_push(&entries, &count, &cap, "[USE THIS FOLDER]");
 		if (strcmp(cur_dir, "/") != 0) {
-			entries[count++] = strdup("..");
+			(void)browse_folder_push(&entries, &count, &cap, "..");
 		}
 
 		DIR *d = opendir(cur_dir);
@@ -854,13 +883,13 @@ static int browse_folder(input_ctx_t *in, chd_app_config_t *cfg, accel_backend_t
 			struct dirent *ent;
 			char full[CUE_PATH_MAX];
 			int first_sub = count;
-			while ((ent = readdir(d)) != NULL && count < 512) {
+			while ((ent = readdir(d)) != NULL && count < 8192) {
 				if (ent->d_name[0] == '.') continue;
 				snprintf(full, sizeof(full), "%s/%s",
 				         (strcmp(cur_dir, "/") == 0) ? "" : cur_dir, ent->d_name);
 				struct stat st;
 				if (stat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
-					entries[count++] = strdup(ent->d_name);
+					if (browse_folder_push(&entries, &count, &cap, ent->d_name) != 0) break;
 				}
 			}
 			closedir(d);
@@ -869,6 +898,10 @@ static int browse_folder(input_ctx_t *in, chd_app_config_t *cfg, accel_backend_t
 			}
 		}
 
+		if (count <= 0) {
+			free(entries);
+			return 0;
+		}
 		if (sel >= count) sel = count - 1;
 		if (sel < 0) sel = 0;
 		if (sel < scroll) scroll = sel;
@@ -876,7 +909,7 @@ static int browse_folder(input_ctx_t *in, chd_app_config_t *cfg, accel_backend_t
 
 		tui_clear();
 		tui_printf("\033[1;36m====================================================================\033[0m\n");
-		tui_printf("\033[1;36m  Select Target Folder  (D-Pad/Arrows, A/Enter=Open, B/Esc=Done)\033[0m\n");
+		tui_printf("\033[1;36m  Select Target Folder  (Up/Dn=Move, L/R=Page, A=Open, B=Done)\033[0m\n");
 		tui_printf("\033[1;36m====================================================================\033[0m\n");
 		tui_printf("  Current: \033[1;33m%.56s\033[0m\n", cur_dir);
 		tui_printf("--------------------------------------------------------------------\n");
@@ -886,7 +919,7 @@ static int browse_folder(input_ctx_t *in, chd_app_config_t *cfg, accel_backend_t
 			else          tui_printf("     %-62.62s\n", entries[i]);
 		}
 		tui_printf("--------------------------------------------------------------------\n");
-		tui_printf("  Showing %d..%d of %d folders\n", scroll + 1,
+		tui_printf("  Showing %d..%d of %d folders  [L/R: Page Up/Dn]\n", scroll + 1,
 		           (scroll + max_vis < count) ? scroll + max_vis : count, count);
 		tui_flush();
 
@@ -897,7 +930,18 @@ static int browse_folder(input_ctx_t *in, chd_app_config_t *cfg, accel_backend_t
 		if (k == NAV_DAEMON_EXIT) { done = 1; aborted = 1; }
 		else if (k == NAV_UP && sel > 0) sel--;
 		else if (k == NAV_DOWN && sel + 1 < count) sel++;
-		else if (k == NAV_BACK || k == NAV_QUIT) done = 1;
+		else if (k == NAV_LEFT || k == NAV_PGUP) {
+			sel -= max_vis;
+			if (sel < 0) sel = 0;
+			scroll -= max_vis;
+			if (scroll < 0) scroll = 0;
+		} else if (k == NAV_RIGHT || k == NAV_PGDN) {
+			sel += max_vis;
+			if (sel >= count) sel = count - 1;
+			scroll += max_vis;
+			int max_scroll = (count > max_vis) ? (count - max_vis) : 0;
+			if (scroll > max_scroll) scroll = max_scroll;
+		} else if (k == NAV_BACK || k == NAV_QUIT) done = 1;
 		else if (k == NAV_SELECT) {
 			if (sel == 0) {
 				done = 1;
@@ -916,6 +960,7 @@ static int browse_folder(input_ctx_t *in, chd_app_config_t *cfg, accel_backend_t
 		}
 
 		for (int i = 0; i < count; i++) free(entries[i]);
+		free(entries);
 		if (done) return aborted ? -1 : 0;
 	}
 }
