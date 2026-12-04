@@ -270,6 +270,28 @@ if [[ ! -x "${APP_BIN}" ]]; then
     exit 1
 fi
 
+restore_mister_menu() {
+    if [[ ! -f "${MENU_RBF}" ]]; then
+        return 0
+    fi
+    echo "[INFO] Restoring MiSTer menu (${MENU_RBF})..."
+    if send_mister_cmd "load_core ${MENU_RBF}"; then
+        # Wait briefly for Main_MiSTer to actually begin unloading CHDAccel so a back-to-back
+        # CLI invocation cannot probe the dying core and then race menu.rbf's FPGA reload.
+        local tries=20
+        while (( tries > 0 )); do
+            if [[ -f /tmp/CORENAME ]] && [[ "$(tr -d '\r\n' < /tmp/CORENAME 2>/dev/null || true)" != "CHDAccel" ]]; then
+                break
+            fi
+            if [[ -x "${PROBE_BIN}" ]] && ! "${PROBE_BIN}" --quiet 2>/dev/null; then
+                break
+            fi
+            sleep 0.1
+            tries=$((tries - 1))
+        done
+    fi
+}
+
 # Helper: load either standard (chd_accel.rbf) or SDRAM (chd_accel_sdram.rbf) FPGA variant
 ensure_fpga_variant() {
     local want_sdram="$1"
@@ -280,7 +302,11 @@ ensure_fpga_variant() {
         req_flag="--require-sdram"
     fi
     if [[ -x "${PROBE_BIN}" && -f "${target_rbf}" ]]; then
-        if ! "${PROBE_BIN}" --quiet "${req_flag}" 2>/dev/null; then
+        local core_ok=1
+        if [[ -f /tmp/CORENAME ]] && [[ "$(tr -d '\r\n' < /tmp/CORENAME 2>/dev/null || true)" != "CHDAccel" ]]; then
+            core_ok=0
+        fi
+        if [[ "${core_ok}" -eq 0 ]] || ! "${PROBE_BIN}" --quiet "${req_flag}" 2>/dev/null; then
             if send_mister_cmd "load_core ${target_rbf}"; then
                 AUTO_LOADED_FPGA=1
                 wait_for_fpga "${req_flag}" || wait_for_fpga || true
@@ -558,8 +584,7 @@ run_chd_test() {
 
         if [[ "${LOCK_HELD}" -eq 1 && "${KEEP_CORE}" -eq 0 && -f "${MENU_RBF}" ]]; then
             if [[ "${FORCE_RESTORE_MENU}" -eq 1 || "${AUTO_LOADED_FPGA}" -eq 1 || "${CHD_TEST_NEEDS_FPGA}" -eq 1 ]]; then
-                echo "[INFO] Restoring MiSTer menu (${MENU_RBF})..."
-                send_mister_cmd "load_core ${MENU_RBF}" || true
+                restore_mister_menu
             fi
         fi
         release_busy_lock
@@ -872,8 +897,7 @@ on_exit() {
     # (never kick an active TV session out to menu.rbf if we exited due to lock conflict!).
     if [[ "${LOCK_HELD}" -eq 1 && "${KEEP_CORE}" -eq 0 && -f "${MENU_RBF}" ]]; then
         if [[ "${FORCE_RESTORE_MENU}" -eq 1 || "${AUTO_LOADED_FPGA}" -eq 1 || ( "${IS_CLI}" -eq 1 && "${USE_FPGA}" -eq 1 ) ]]; then
-            echo "[INFO] Restoring MiSTer menu (${MENU_RBF})..."
-            send_mister_cmd "load_core ${MENU_RBF}" || true
+            restore_mister_menu
         fi
     fi
     release_busy_lock

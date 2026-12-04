@@ -35,6 +35,9 @@ __pycache__/
 *.py[cod]
 sw/scripts/cache/
 
+# Private local benchmark notes (game-specific logs)
+_PERFORMANCE.md
+
 # Editor swap files
 *.swp
 *.swo

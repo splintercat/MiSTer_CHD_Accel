@@ -160,8 +160,8 @@ Loading **`_Utility -> chd_accel`** directly from the MiSTer Core Menu launches 
 /media/fat/Scripts/chd_converter.sh --extract /media/usb0/games/PSX --extract-format iso            # 2048B .iso (auto-fallback on audio)
 
 # Non-destructive multi-mode CHD benchmark suite (extracts if needed, runs modes, prints Markdown table, restores original .chd & cleans up)
-/media/fat/Scripts/chd_converter.sh --test "/media/usb0/games/PSX/Armored Core (USA)"                                   # Default: fast,high,ultra,sw
-/media/fat/Scripts/chd_converter.sh --test "/media/usb0/games/PSX/Armored Core (USA)" --test-modes high,ultra,archival  # Custom mode list (fast,high,ultra,hybrid,archival,max,sw,l1..l19)
+/media/fat/Scripts/chd_converter.sh --test /media/usb0/games/PSX/Game                                     # Default: fast,high,ultra,sw
+/media/fat/Scripts/chd_converter.sh --test /media/usb0/games/PSX/Game --test-modes high,ultra,archival    # Custom mode list (fast,high,ultra,hybrid,archival,max,sw,l1..l19)
 /media/fat/Scripts/chd_converter.sh --extract /media/usb0/games/PSX/Game.chd --sw --delete-chd      # Software fallback + delete verified .chd
 
 # Identify an inserted SuperDock optical disc (console, serial, Redump title, destination folder)
